@@ -95,3 +95,39 @@ describe('GET /api/worlds/:id/timelines/:timelineId -- authorization boundary', 
     expect(result.timeline?.title).toBe('Age of Heroes')
   })
 })
+
+describe('GET /api/worlds/:id/timelines/:timelineId -- per-record visibility', () => {
+  it('a private timeline: the WHOLE request 404s for a Player -- "a protected list does not secure an unprotected detail route" extended to "a parent must not leak"', async () => {
+    const player = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock.mockResolvedValueOnce({ data: [{ ...erasRowFor(WORLD_ID), visibility: 'private' }] })
+
+    await expect(handler(event(player, WORLD_ID))).rejects.toMatchObject({ statusCode: 404 })
+  })
+
+  it('the same private timeline IS reachable by Owner/GM', async () => {
+    const gm = principal({ [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [{ ...erasRowFor(WORLD_ID), visibility: 'private' }] })
+      .mockResolvedValueOnce({ data: [] }) // events
+
+    const result: any = await handler(event(gm, WORLD_ID))
+    expect(result.timeline.title).toBe('Age of Heroes')
+  })
+
+  it('a private EVENT inside an otherwise-readable (world-visible) timeline is filtered out independently, for a Player', async () => {
+    const player = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [erasRowFor(WORLD_ID)] }) // world-visible timeline
+      .mockResolvedValueOnce({
+        data: [
+          { id: 'ev1', title: 'Public Event', slug: 'public-event', era: TIMELINE_ID, visibility: 'world' },
+          { id: 'ev2', title: 'Secret Event', slug: 'secret-event', era: TIMELINE_ID, visibility: 'private' }
+        ]
+      })
+
+    const result: any = await handler(event(player, WORLD_ID))
+    const titles = result.events.map((e: any) => e.title)
+    expect(titles).toContain('Public Event')
+    expect(titles).not.toContain('Secret Event')
+  })
+})

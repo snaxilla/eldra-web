@@ -1,10 +1,11 @@
 # World-Wide Search — Trace and Implementation Plan
 
 Status: **Plan revised. A bounded security correction this plan's own §2.3 trace uncovered has been
-implemented, tested, and typechecked (§0 below) — separately from, and before, any search code,
-which remains documentation-only.** Every fact below marked *(verified)* was confirmed by reading the
-actual current file; nothing here is inferred from a type name or a doc elsewhere without checking
-the code itself.
+implemented, tested, and typechecked (§0 below), and the full §2.6 read-visibility policy it left
+open has since been implemented and tested under separate, explicit authorization (§0.7 below) —
+both separately from, and before, any search code, which remains documentation-only.** Every fact
+below marked *(verified)* was confirmed by reading the actual current file; nothing here is inferred
+from a type name or a doc elsewhere without checking the code itself.
 
 Companion to [content-source-architecture.md](./content-source-architecture.md) (the Content Pack
 publishing pipeline upstream of what this document searches) and
@@ -96,6 +97,78 @@ reader.
 §0.3's three routes remain unfixed. §2.6 (below) documents that NO per-record `visibility`
 enforcement exists anywhere in the app, corrected or not — membership is necessary, not sufficient,
 and this pass only closes the membership gap.
+
+### 0.7 Full read-visibility policy implemented (separate, later, explicitly-authorized pass —
+superseding §0.6's "remaining exposure" and §2.6's "not implemented by this pass")
+
+Per separate, explicit authorization and an approved product policy (owner's own words, kept
+verbatim: *"GM should be able to search everything, regardless of ownership. Players should only be
+able to search what they have access to"*), §8.3's `may_read` formula is now **implemented**, not
+merely traced. See [ownership-and-permissions.md](./ownership-and-permissions.md) §8.3's own
+implementation note for the full account (the shared `mayReadRecord` policy, the one approved
+narrowing — `public` treated identically to `world`, anonymous/nonmember access to a public World
+stays disabled — the Owner/GM predicate, and the ownership-identity rule). This section records what
+it means for search specifically.
+
+- **All three of §0.3's previously-unfixed routes are now fixed**: `GET /api/worlds/:id/content`,
+  `GET /api/worlds/:id/catalogue` (both gained `requireCapability(principal, 'world.read', …)`; no
+  per-record visibility check was needed for either, because catalogue/content-pack entries carry no
+  visibility or ownership field of their own — `world.read` is their complete gate), `GET
+  /api/map-pins` and `GET /api/map-tiles/:mapId/:z/:x/:y` (both previously carried no World id in
+  their own URL at all; the World is now derived from the referenced map via `/items/maps`, and the
+  map-tile route's `Cache-Control` was corrected from `public` to `private` so a shared/intermediate
+  cache cannot serve a tile across this authorization boundary to a different, unauthorized caller).
+- **Every route in §0.1's list, plus their detail routes from §0.2, now additionally filters by
+  per-record visibility**, not just World membership: `entities.get.ts`, `enemies.get.ts`,
+  `timelines/index.get.ts`, `timelines/[timelineId].get.ts` (both the era itself and its events),
+  `mentions/search.get.ts` (entities, eras, and events independently), `entities/[entityId].get.ts`,
+  and `characters/[characterId]/assembly.get.ts` (via a standalone pre-check,
+  `fetchCharacterVisibilityRecord` in `character-assembly.ts`, deliberately not threaded through
+  `assembleCharacter`'s other ~8 write-action call sites — see the ownership doc's implementation
+  note for why). `GET /api/worlds/:id/maps` and the layer-objects detail route were re-checked and
+  confirmed to need no change: neither carries a visibility/ownership field of its own, so the
+  World-membership check §0.1/§0.2 already added is their complete gate.
+- **§2.6's three "unresolved cases" are now answered by the approved policy, not left open**:
+  1. A private, unowned record (item/spell/location/faction/NPC — always, per §8.4) is readable by a
+     `world.character.edit_any` holder (Owner/GM) only. The approved policy confirms this is exactly
+     right — "GM should be able to search everything" — not an under-specified edge; no third
+     "visible to its creator" case was added.
+  2. `is_member`/`world.read` equivalence: confirmed unchanged — `mayReadRecord` requires
+     `world.read` first, unconditionally, for every visibility branch including Observer.
+  3. Public Worlds / anonymous access: resolved by the approved narrowing in §0.7's own first
+     paragraph — `public` is treated like `world` in this pass, so anonymous/nonmember access to a
+     public World stays disabled regardless of `worlds.visibility`. §8.3's literal
+     "public worlds fall out for free" clause remains unbuilt and is explicitly deferred, not
+     forgotten.
+- **This closes the gap §1 (below) and §3/§6 of this plan depend on.** A future search endpoint's own
+  authorization need not invent anything: it reuses `mayReadRecord` exactly as these routes do, per
+  §6's own recommendation.
+- **Verification**: focused tests added per route/module (`record-visibility.test.ts` — 18 cases —
+  plus new or extended `.auth.test.ts` suites for every route above), full suite 346 files / 6780
+  tests passing, typecheck 895 (identical to the established baseline, confirmed via this repo's own
+  normalized-diff method), lint and `git diff --check` results reported alongside this pass's commit
+  (see the pass's own final report for exact figures — new `@typescript-eslint/no-explicit-any`
+  findings are confined to the inlined `(row: any) => mayReadRecord(...)` filter pattern the Nuxt
+  typed-route hazard in §8.3's implementation note requires, not a new category of problem).
+- **Not verified this pass**: a real browser/integration walkthrough against a running, disposable
+  Directus instance. No safe disposable environment was confirmed available; this was reported as a
+  gap rather than worked around with discovered or guessed credentials.
+
+### 0.8 Boundary-review corrections (separate, later pass)
+
+A subsequent, explicitly-scoped review of §0.7's implementation found and fixed four gaps before this
+plan's own design could be trusted as a foundation for search: fail-closed handling for an
+unrecognized (not merely legacy-empty) visibility value; a latent bypass in
+`getHomebrewSpellCatalogueEntries`'s optional `principal` parameter, now required, with an explicitly
+named `*Unfiltered` escape hatch for the one genuinely internal caller; a confirmed, then fixed, leak
+of a linked private entity's title/summary/image through a map pin's preview
+(`server/utils/map-pins.ts`); and a direct trace confirming `entities.visibility` (never
+`character_sheets.visibility`, which is write-once-never-read) is the sole authority for character
+read access. Full detail, including the one confirmed-and-documented residual exposure (a character's
+own persisted spell ref resolving against a Homebrew spell later marked private) lives in
+[ownership-and-permissions.md](./ownership-and-permissions.md) §8.3's own implementation note — this
+plan's own §2.6/§9 conclusions are unaffected; the policy they point to is simply more precisely
+implemented now.
 
 ---
 
@@ -209,8 +282,15 @@ for this rather than proposing one.
   withdrawn. §2.6 finds the actual authoritative design (`ownership-and-permissions.md` §8.3's
   `may_read`) and the actual capability it names (`world.character.edit_any`, a different one), and
   recommends search defer to it rather than inventing per-record semantics of its own.
+  **Status update: §2.6's own proposal is now implemented — see §0.7.**
 
 ### 2.6 Private visibility — the authoritative policy, traced (not invented)
+
+> **Status: implemented — see §0.7.** Everything below in this section describes the state as traced
+> at the time this plan was written, including the "unresolved cases"; §0.7 records how each was
+> resolved under the subsequently approved product policy. Left in place, unedited, as the trace
+> record this plan's own header promises ("nothing here is inferred... without checking the code
+> itself") — §0.7 is the status update, not a rewrite of this section.
 
 **An authoritative design exists and must be reused, not reinvented.**
 [ownership-and-permissions.md](./ownership-and-permissions.md) §8.3, explicitly "kept verbatim" from
@@ -701,27 +781,36 @@ of the Background-Defaults doc for the full trace of why, unchanged since those 
   disposable access this pass, per CLAUDE.md's own standing constraint and this task's explicit
   instruction not to chase credentials) — worth a quick sanity check against a real bound pack's
   entry count before locking the numbers in.
-- **§6 item 2 (private visibility) is the one real blocker before implementation** — not a style
-  preference, a genuine open question (§2.6's three unresolved cases) that must be answered by a
-  human, not approximated by this plan. §6 items 1 and 3 are already resolved (1 implemented in §0; 3
-  is a disclosed, accepted pre-existing inconsistency, not a decision pending). Everything else in
-  this plan is a direct, evidenced reuse of code that already exists and already works.
+- **§6 item 2 (private visibility) was the one real blocker before implementation — now resolved,
+  see §0.7.** The owner answered §2.6's three unresolved cases with an explicit, approved policy, and
+  that policy is implemented (`server/utils/record-visibility.ts`), applied at every route this plan's
+  own coverage matrix (§2.5) would reuse. §6 items 1 and 3 were already resolved (1 implemented in §0;
+  3 is a disclosed, accepted pre-existing inconsistency, not a decision pending). A future search
+  endpoint's own authorization is therefore a direct reuse of `mayReadRecord`, not a new design
+  question — nothing in §6 remains open.
 
 ---
 
 ## 10. Status
 
-**Two different things happened this round, and they should not be conflated:**
+**Three different things happened across these rounds, and they should not be conflated:**
 
-1. **The security correction (§0) was implemented, tested, and typechecked** — real code, under
-   separate, explicit authorization, scoped exactly to the membership gap §2.3's trace found (five
-   list routes, four detail routes). Full suite 6724 passed, typecheck 895 (identical to baseline),
-   lint consistent with pre-existing style. Not committed, not pushed, no production access, no
-   production provisioning run.
-2. **This search plan itself remains documentation only.** No search route, no search component, no
-   search test was written. §0's own fixes are reused BY this plan (§3, §4.2, §5.6, §7) but exist
-   independently of it and were not written "for" search specifically — they correct a real gap the
-   trace happened to surface.
+1. **The membership-only security correction (§0, commit 3b4f217) was implemented, tested, and
+   typechecked** — real code, under separate, explicit authorization, scoped exactly to the
+   membership gap §2.3's trace found (five list routes, four detail routes). Full suite 6724 passed,
+   typecheck 895 (identical to baseline), lint consistent with pre-existing style.
+2. **The full read-visibility policy (§0.7) was subsequently implemented under its own separate,
+   explicit authorization and an approved product policy** — the shared `mayReadRecord` module,
+   applied across the original nine routes plus content/catalogue/map-pins/map-tiles/character
+   assembly, resolving §2.6's three previously-open questions. Full suite 346 files / 6780 tests
+   passing, typecheck 895 (identical to baseline). See that pass's own final report for its full
+   verification detail (lint, build, `git diff --check`). Neither pass has been committed, pushed, or
+   run against production; no production provisioning was run.
+3. **This search plan itself remains documentation only.** No search route, no search component, no
+   search test was written. §0 and §0.7's own fixes are reused BY this plan (§3, §4.2, §5.6, §7) but
+   exist independently of it and were not written "for" search specifically — they correct real gaps
+   the trace happened to surface, and §0.7 specifically closes the one blocker §9 identified before
+   this plan could move to implementation.
 
 Six concrete revisions were made to the plan itself this round, all traced to a specific flaw rather
 than a style pass: the catalogue ref now carries `entityType` (a real, demonstrated collision risk,

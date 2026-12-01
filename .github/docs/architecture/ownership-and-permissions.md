@@ -623,6 +623,119 @@ and data classification (`public|world|private`) are different vocabularies and 
 **Public worlds** fall out for free: a public world grants `world.read` to unauthenticated principals
 for public entities only. No new mechanism — which is the test of whether the model was right.
 
+> **IMPLEMENTED (read-visibility pass), with one deliberate, product-approved narrowing of the literal
+> formula above.** `server/utils/record-visibility.ts` is this formula's first real implementation:
+> `mayReadRecord(principal, record)` and its helpers `normalizeRecordVisibility` /
+> `isWorldOwnerOrGM`. It is the ONE shared policy module every list, detail, and mentions-search read
+> this pass touches calls — not a per-route reinvention — and it is unit-tested with no Directus
+> dependency (`tests/server/utils/record-visibility.test.ts`, 18 cases).
+>
+> **The one deviation:** the literal formula above lets a `public`-visibility entity fall out to
+> *unauthenticated* principals for free ("Public worlds fall out for free", immediately above). The
+> approved product policy for this pass is narrower: **`public` is treated identically to `world`** —
+> both require `has(principal, 'world.read', entity.world)` first, so an unauthenticated or
+> non-member caller is denied either way. Anonymous/nonmember access to a public World remains
+> disabled in this pass; §8.3's literal public-world clause is design for a later pass, not yet
+> built. `mayReadRecord` enforces `world.read` as its first, unconditional check before branching on
+> visibility at all.
+>
+> **Owner/GM predicate.** `isWorldOwnerOrGM` uses `world.character.edit_any` exactly as the formula
+> above names it — verified directly against `WORLD_ROLE_CAPABILITIES` (§8.7) to be held by exactly
+> `{owner, gm}` and no other role. `world.entity.edit` (held by Worldbuilder too) is never consulted
+> for read authority; this was an invented shortcut proposed and explicitly withdrawn during this
+> work, precisely the mistake §8.4's capability table exists to prevent.
+>
+> **Ownership identity.** `entity.owner === principal.account` is implemented as a direct comparison
+> against `entities.owner_account_id` (§8.4's Phase 4 column) and `Principal.accountId` — the
+> canonical Eldra Account id, never the broader `accountLookupKeys` legacy-compatibility set (§12.1).
+> Unlike `world_memberships.account_id`, `owner_account_id` is a post-Phase-1 column written only
+> through `setCharacterOwner` (`character-ownership.ts`), so it never holds a legacy Directus user id
+> and needs no lookup-keys fallback.
+>
+> **Legacy/null visibility.** Every known write site for `entities.visibility` /
+> `character_sheets.visibility` hardcodes `'world'` (§2.6); `eras.visibility` (timelines) hardcodes
+> `'public'` at its own write sites — a genuinely different literal default, but policy-equivalent
+> under this narrowing, since both `'world'` and `'public'` require only `world.read`.
+> `normalizeRecordVisibility` collapses any value other than the two narrow literals (`'private'`,
+> `'public'`) to `'world'` — never to `'public'` — so an unexpected stored value cannot become *more*
+> visible than the one documented default.
+>
+> **Routes enforced.** The nine routes from the prior World Read Authorization pass (commit 3b4f217),
+> plus `GET /api/worlds/:id/content`, `GET /api/worlds/:id/catalogue` (by extension, through
+> `getWorldGameplayCatalogueWithHomebrewSpells`'s optional `principal` parameter — catalogue/content
+> pack entries carry no visibility or ownership concept of their own, so `world.read` alone is their
+> complete gate), `GET /api/map-pins` and `GET /api/map-tiles/:mapId/:z/:x/:y` (both previously
+> carried no World id at all; the World is now derived from the referenced map, and the map-tile
+> response's `Cache-Control` was corrected from `public` to `private` so a shared/intermediate cache
+> cannot serve a tile across this authorization boundary to a different, unauthorized caller), and
+> `GET /api/worlds/:id/characters/:characterId/assembly` (via the standalone
+> `fetchCharacterVisibilityRecord` pre-check in `character-assembly.ts`, deliberately not threaded
+> through `assembleCharacter`'s other ~8 call sites, which are write actions with their own distinct
+> authorization models).
+>
+> **A deliberate implementation constraint, not a design one:** every route inlines
+> `rows.filter((row: any) => mayReadRecord(principal, {...}))` directly rather than importing a shared
+> generic `filterReadableRecords<T>(...)` helper. A generic helper, once imported into a `server/api/**`
+> route file, was found by direct bisection to corrupt that route's Nuxt-inferred return type in a way
+> that cascaded into breaking an unrelated page's own `useFetch()` type inference for the same route.
+> `record-visibility.ts` therefore exports no such helper; see its own header comment for the full
+> account. This is a Nuxt/TypeScript tooling hazard, not a statement about where filtering logic should
+> live. A FOLLOW-UP experiment (the Round F boundary review below) confirmed the hazard is specific to
+> the generic import itself, not to any non-`any` row type at a filter call site: a narrow local
+> structural interface (e.g. `{ visibility: unknown; owner_account_id?: string | null }`) at every one
+> of these inline filters does NOT reproduce it. Every route's filter now uses such a type instead of
+> `any`, confirmed via the same typecheck-diff methodology.
+>
+> **Round F boundary-review corrections to this implementation** (four, scoped and tested):
+>
+> 1. **Legacy-empty vs. unrecognized visibility are no longer the same case.** `mayReadRecord` used to
+>    collapse any non-`'private'`/`'public'` value — including a value NO write path has ever
+>    produced — to `'world'`. It now distinguishes legacy-empty (`null`/`undefined`/`''`, retained as
+>    `'world'`, matching every traced write site) from an explicit unrecognized value (a typo, a
+>    removed/renamed literal, a non-string), which now **fails closed for ordinary readers** — Owner/GM
+>    read-all is unaffected, since that check runs before visibility is even classified. See
+>    `record-visibility.ts`'s own header and `classifyVisibility` for the full account.
+> 2. **`getHomebrewSpellCatalogueEntries`/`getWorldGameplayCatalogueWithHomebrewSpells` no longer take
+>    an optional `principal`.** An optional parameter that silently defaulted to "unfiltered" was
+>    exactly the shape this review flagged as a latent bypass. `principal` is now required; the one
+>    genuinely internal caller (`character-assembly.ts`'s own catalogue read) calls a separately named,
+>    explicit `*Unfiltered` variant instead of omitting an argument — see homebrew-spell-catalogue.ts's
+>    own header for the audited caller graph and the one confirmed, narrow, documented residual
+>    exposure (a character's own already-persisted spell ref resolving against a Homebrew spell that
+>    has since been marked private). **This limitation is acquired-reference-only and authorizes
+>    nothing broader**: it surfaces one already-recorded reference's own title back to whoever can
+>    already view that one character, never a list, and never a search/enumeration capability over
+>    other private Homebrew spells — the `*Unfiltered` variant must not be reused as a stand-in for
+>    search.
+> 3. **Map pins no longer leak a linked private entity's title/summary/image — on READ *or* WRITE.**
+>    `GET /api/map-pins` gates on `world.read` for the map's own World, but a pin's linked-entity
+>    preview was (independently) assembled with no visibility check at all — confirmed, then fixed, in
+>    `server/utils/map-pins.ts`'s `loadEntityPreview`.
+>
+>    **Superseded design, corrected in a follow-up pass:** `createPin`/`updatePin` originally passed
+>    `principal: null` to skip this filter, justified by "the acting caller already holds
+>    `world.map.edit`." That justification was wrong and was corrected: `world.map.edit`/
+>    `world.entity.edit` authorize editing a *pin*, never reading a *different* record (the linked
+>    entity) — exactly the "an edit capability confers no private-record read authority" rule this
+>    module's own header already states for the read side (§8.3 above). Both write paths now:
+>    - forward the real `principal` to `resolvePin`, so a successful create/update response filters
+>      the linked-entity preview exactly as `listPinsForMap` does;
+>    - validate a **newly** submitted, non-null `entityId` via `mayReadRecord` *before* persistence
+>      (`assertEntityLinkReadable`), rejecting with the same `404 Entity not found in this world`
+>      convention `entity-relationships.ts`'s own `resolveEntityOrThrow` already uses for an invalid
+>      write-body reference;
+>    - leave an **existing, untouched** link alone when an update's body never mentions `entityId` —
+>      the relationship is never auto-deleted merely because it became unreadable by the editor; only
+>      the response's preview of it is withheld, same as a list read. Owner/GM (`world.character.edit_any`)
+>      continues to read and link anything, as the policy requires.
+> 4. **`entities.visibility` vs. `character_sheets.visibility` — traced, not ambiguous.**
+>    `character_sheets.visibility` is written exactly once (creation, hardcoded `'world'`) and never
+>    read anywhere in the repository for any purpose. `fetchCharacterVisibilityRecord` queries
+>    `/items/entities/:id` only; `entities.visibility` is the sole, authoritative field for character
+>    read access, by construction — not by reconciling two sources. Confirmed by a test that would
+>    fail loudly (a strict mock throwing on any unexpected Directus path) had the function ever queried
+>    `/items/character_sheets`.
+
 ## 8.4 Entity ownership (unchanged)
 
 An **Entity may have an owning Account.** Populated only for player characters; absent for items,
@@ -947,7 +1060,10 @@ Admin can assign/reassign/unassign a Player Character's owner through `server/ut
 gated by the new `platform.character.manage` capability (deliberately **not** granted to any role by
 default — it is a fresh grant, not inherited from the existing `platform.settings.manage` bootstrap).
 `world.character.edit_own` is still **not** wired up anywhere — that remains future work, now
-unblocked by the same column but not implemented here.
+unblocked by the same column but not implemented here. The **read** side of ownership — §8.3's
+`may_read`, using the same `owner_account_id` column and the same Owner/GM predicate — **is** now
+wired up, at the routes listed in §8.3's implementation note; this is a read-authorization pass, not
+a character-edit-authority change, and does not touch `edit_own`/`edit_any`'s write-side gating.
 
 **Phase 5 — External providers.** OAuth/OIDC per provider as additional `CredentialVerifier`
 implementations. *Future phase — not started. No provider is configured, chosen, or named in code:*
@@ -975,6 +1091,7 @@ Precise, so nothing in this document is mistaken for working code.
 | Eldra Account / IdentityLink / platform grant | `server/utils/eldra-accounts.ts`, `eldra_accounts` / `eldra_identity_links` / `eldra_platform_grants` |
 | Schema provisioning | `scripts/directus/create-eldra-accounts-schema.mjs` (registered in `bootstrap.mjs`) |
 | Deliberate administrator grant + ownerless-World backfill | `scripts/directus/bootstrap-eldra-platform-admin.mjs` |
+| §8.3 `may_read` policy (with one approved narrowing — see §8.3) | `server/utils/record-visibility.ts`, applied at the 13 read routes listed in §8.3's implementation note |
 
 ### Deliberately not built, and why
 

@@ -93,3 +93,60 @@ describe('GET /api/worlds/:id/entities -- authorization boundary', () => {
     await expect(handler(event(p))).resolves.toBeDefined()
   })
 })
+
+// APPROVED READ-VISIBILITY POLICY pass. Per-record filtering, applied
+// BEFORE the blocks read (so a denied row's blocks are never fetched --
+// asserted directly below, not just claimed).
+describe('GET /api/worlds/:id/entities -- per-record visibility', () => {
+  function entityRow(overrides: Partial<{ id: number; visibility: string | null; owner_account_id: string | null }> = {}) {
+    return { id: 1, title: 'Row', slug: 'row', world_id: WORLD_ID, entity_type: 'location', visibility: null, owner_account_id: null, ...overrides }
+  }
+
+  it('a private record owned by someone else is excluded for an ordinary Player, blocks never fetched for it', async () => {
+    const player = principal({ [WORLD_ID]: ['world.read', 'world.character.edit_own'] })
+    directusServiceRequestMock.mockResolvedValueOnce({
+      data: [entityRow({ id: 1, visibility: 'private', owner_account_id: 'acct-someone-else' })]
+    })
+
+    const result: any[] = await handler(event(player))
+    expect(result.find((r) => r.id === 1)).toBeUndefined()
+    // No entityIds survived the filter, so the block_instances read is
+    // never attempted at all.
+    expect(directusServiceRequestMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('a private, UNOWNED record is excluded for a Player, included for Owner/GM', async () => {
+    const player = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [entityRow({ id: 2, visibility: 'private', owner_account_id: null })] })
+    const playerResult: any[] = await handler(event(player))
+    expect(playerResult.find((r) => r.id === 2)).toBeUndefined()
+
+    const gm = principal({ [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [entityRow({ id: 2, visibility: 'private', owner_account_id: null })] })
+      .mockResolvedValueOnce({ data: [] }) // block_instances, since the GM's row DOES survive
+    const gmResult: any[] = await handler(event(gm))
+    expect(gmResult.find((r) => r.id === 2)).toBeDefined()
+  })
+
+  it('world-entity.edit alone grants NO private-record read bypass (Worldbuilder)', async () => {
+    const worldbuilder = principal({ [WORLD_ID]: ['world.read', 'world.entity.edit', 'world.entity.create'] })
+    directusServiceRequestMock.mockResolvedValueOnce({
+      data: [entityRow({ id: 3, visibility: 'private', owner_account_id: 'acct-someone-else' })]
+    })
+
+    const result: any[] = await handler(event(worldbuilder))
+    expect(result.find((r) => r.id === 3)).toBeUndefined()
+  })
+
+  it('a world-visible (or legacy/null) record is readable by any member, including Observer', async () => {
+    const observer = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [entityRow({ id: 4, visibility: null })] })
+      .mockResolvedValueOnce({ data: [] })
+
+    const result: any[] = await handler(event(observer))
+    expect(result.find((r) => r.id === 4)).toBeDefined()
+  })
+})

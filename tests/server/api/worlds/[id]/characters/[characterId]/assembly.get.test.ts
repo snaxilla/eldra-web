@@ -8,27 +8,37 @@
 // the old "no requireCapability here" rationale was itself a gap, not a
 // design). Every pre-existing test below was updated to pass an authorized
 // principal, so "existing valid response behavior remains intact" is
-// actually exercised, not merely asserted; the new `describe` block at the
-// bottom covers the authorization boundary itself.
+// actually exercised, not merely asserted.
+//
+// APPROVED READ-VISIBILITY POLICY pass: the route now also calls
+// `fetchCharacterVisibilityRecord` before `assembleCharacter` at all --
+// mocked here too, defaulting to an "owned by the caller" record so every
+// pre-existing test keeps exercising the real assembly path unchanged. The
+// third `describe` block below covers the new visibility-gate behavior
+// specifically.
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { H3Event } from 'h3'
 import type { Principal, WorldCapability } from '../../../../../../../server/utils/authorization'
 
-const { assembleCharacterMock } = vi.hoisted(() => ({
-  assembleCharacterMock: vi.fn()
+const { assembleCharacterMock, fetchCharacterVisibilityRecordMock } = vi.hoisted(() => ({
+  assembleCharacterMock: vi.fn(),
+  fetchCharacterVisibilityRecordMock: vi.fn()
 }))
 
 vi.mock('../../../../../../../server/utils/character-assembly', () => ({
-  assembleCharacter: assembleCharacterMock
+  assembleCharacter: assembleCharacterMock,
+  fetchCharacterVisibilityRecord: fetchCharacterVisibilityRecordMock
 }))
 
 import handler from '../../../../../../../server/api/worlds/[id]/characters/[characterId]/assembly.get'
 
-function principal(worldCaps: Record<string, WorldCapability[]>): Principal {
+const OWNER_ACCOUNT_ID = 'acct-1'
+
+function principal(worldCaps: Record<string, WorldCapability[]>, accountId = OWNER_ACCOUNT_ID): Principal {
   return {
-    accountId: 'acct-1',
-    accountLookupKeys: ['acct-1'],
+    accountId,
+    accountLookupKeys: [accountId],
     platformCapabilities: new Set(),
     worldCapabilities: new Map(Object.entries(worldCaps).map(([world, caps]) => [world, new Set(caps)]))
   }
@@ -45,6 +55,15 @@ function fakeEvent(worldId: string, characterId: string, p: Principal | null = A
 
 beforeEach(() => {
   assembleCharacterMock.mockReset()
+  // Default: the character is owned by AUTHORIZED's own account, visible
+  // to it under the approved policy's "private + owned" branch -- every
+  // pre-existing test below exercises the real assembly path exactly as
+  // it did before this column/check existed.
+  fetchCharacterVisibilityRecordMock.mockReset().mockResolvedValue({
+    worldId: '5',
+    visibility: 'world',
+    ownerAccountId: OWNER_ACCOUNT_ID
+  })
 })
 
 describe('GET /api/worlds/:id/characters/:characterId/assembly', () => {
@@ -109,6 +128,55 @@ describe('GET /api/worlds/:id/characters/:characterId/assembly -- authorization 
   it('member of a DIFFERENT World only: 403 for this World', async () => {
     const p = principal({ '999': ['world.read'] })
     await expect(handler(fakeEvent('5', '42', p))).rejects.toMatchObject({ statusCode: 403 })
+    expect(assembleCharacterMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('GET /api/worlds/:id/characters/:characterId/assembly -- read-visibility policy', () => {
+  it('a private character owned by someone else: 404, real assembly never attempted', async () => {
+    const other = principal({ '5': ['world.read'] }, 'acct-someone-else')
+    fetchCharacterVisibilityRecordMock.mockResolvedValue({
+      worldId: '5',
+      visibility: 'private',
+      ownerAccountId: OWNER_ACCOUNT_ID
+    })
+
+    await expect(handler(fakeEvent('5', '42', other))).rejects.toMatchObject({ statusCode: 404 })
+    expect(assembleCharacterMock).not.toHaveBeenCalled()
+  })
+
+  it('a private character owned by the caller: assembly proceeds', async () => {
+    fetchCharacterVisibilityRecordMock.mockResolvedValue({
+      worldId: '5',
+      visibility: 'private',
+      ownerAccountId: OWNER_ACCOUNT_ID
+    })
+    assembleCharacterMock.mockResolvedValue({ available: true, blueprint: {} })
+
+    const result = await handler(fakeEvent('5', '42'))
+    expect(result).toEqual({ available: true, blueprint: {} })
+    expect(assembleCharacterMock).toHaveBeenCalledWith('5', '42')
+  })
+
+  it('a private, UNOWNED character: denied for an ordinary Player, allowed for Owner/GM', async () => {
+    fetchCharacterVisibilityRecordMock.mockResolvedValue({
+      worldId: '5',
+      visibility: 'private',
+      ownerAccountId: null
+    })
+
+    const player = principal({ '5': ['world.read', 'world.character.edit_own'] }, 'acct-player')
+    await expect(handler(fakeEvent('5', '42', player))).rejects.toMatchObject({ statusCode: 404 })
+    expect(assembleCharacterMock).not.toHaveBeenCalled()
+
+    assembleCharacterMock.mockResolvedValue({ available: true, blueprint: {} })
+    const gm = principal({ '5': ['world.read', 'world.character.edit_any'] }, 'acct-gm')
+    await expect(handler(fakeEvent('5', '42', gm))).resolves.toEqual({ available: true, blueprint: {} })
+  })
+
+  it('no visibility record resolvable (character genuinely absent): 404, matching the pre-existing not-found shape', async () => {
+    fetchCharacterVisibilityRecordMock.mockResolvedValue(null)
+    await expect(handler(fakeEvent('5', '999'))).rejects.toMatchObject({ statusCode: 404 })
     expect(assembleCharacterMock).not.toHaveBeenCalled()
   })
 })

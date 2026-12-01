@@ -77,3 +77,33 @@ describe('GET /api/worlds/:id/enemies -- authorization boundary', () => {
     expect(directusServiceRequestMock).toHaveBeenCalled()
   })
 })
+
+describe('GET /api/worlds/:id/enemies -- per-record visibility', () => {
+  function entityRow(overrides: Partial<{ id: number; visibility: string | null; owner_account_id: string | null }> = {}) {
+    return { id: 1, title: 'Enemy', slug: 'enemy', entity_type: 'enemy', visibility: null, owner_account_id: null, ...overrides }
+  }
+
+  it('a private, unowned enemy (a GM-only secret monster) is excluded for a Player -- only the one list call runs, no statblock/actions/profile reads for it', async () => {
+    const player = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock.mockResolvedValueOnce({
+      data: [entityRow({ visibility: 'private', owner_account_id: null })]
+    })
+
+    const result: any[] = await handler(event(player))
+    expect(result.find((r: any) => r.id === 1)).toBeUndefined()
+    expect(directusServiceRequestMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('the same private, unowned enemy IS included for Owner/GM', async () => {
+    const gm = principal({ [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [entityRow({ visibility: 'private', owner_account_id: null })] })
+      .mockResolvedValueOnce({ data: [] }) // statblocks
+      .mockResolvedValueOnce({ data: [] }) // actions
+      .mockResolvedValueOnce({ data: [] }) // monster_profiles
+      .mockResolvedValueOnce({ data: [] }) // block_instances
+
+    const result: any[] = await handler(event(gm))
+    expect(result.find((r: any) => r.id === 1)).toBeDefined()
+  })
+})

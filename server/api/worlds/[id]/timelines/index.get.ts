@@ -1,5 +1,12 @@
 import { requireCapability } from '../../../../utils/authorization'
 import { directusServiceRequest } from '../../../../utils/directus'
+import { mayReadRecord } from '../../../../utils/record-visibility'
+
+// See entities.get.ts's own identical comment -- a narrow structural type
+// here, confirmed not to reproduce the Nuxt typed-route inference hazard.
+interface EraVisibilityRow {
+  visibility: unknown
+}
 
 function cleanText(value: any) {
   return String(value ?? '').replace(/\s+/g, ' ').trim()
@@ -54,9 +61,24 @@ export default defineEventHandler(async (event) => {
     }
   })
 
-  const timelines = Array.isArray(res?.data)
-    ? res.data.map((row: any) => normalizeTimeline(row, worldId))
-    : []
+  // READ-VISIBILITY POLICY pass. Timelines (`eras`) have no ownership
+  // concept at all (always GM-authored, never player-owned) -- a private
+  // era is Owner/GM-only, with no owner branch to fall back to, exactly
+  // §8.4's "private + unowned" case. `eras.visibility` defaults to
+  // `'public'` at every write site (index.post.ts, [timelineId].patch.ts,
+  // events.post.ts), NOT `'world'` like entities -- a genuinely different
+  // documented legacy default, preserved here rather than overwritten:
+  // `normalizeRecordVisibility` collapsing an unexpected value to `'world'`
+  // internally produces the IDENTICAL access decision `'public'` would
+  // (this pass treats the two identically, record-visibility.ts's own
+  // header), so this does not relabel what eras actually default to, it
+  // only decides readability from it.
+  const allRows = Array.isArray(res?.data) ? res.data : []
+  const readableRows = allRows.filter((row: EraVisibilityRow) => mayReadRecord(principal, {
+    worldId,
+    visibility: row.visibility
+  }))
+  const timelines = readableRows.map((row: any) => normalizeTimeline(row, worldId))
 
   return {
     worldId,

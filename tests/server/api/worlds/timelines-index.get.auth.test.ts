@@ -67,3 +67,36 @@ describe('GET /api/worlds/:id/timelines -- authorization boundary', () => {
     expect(directusServiceRequestMock).toHaveBeenCalled()
   })
 })
+
+describe('GET /api/worlds/:id/timelines -- per-record visibility', () => {
+  it('a private timeline (eras have no ownership concept -- Owner/GM only) is excluded for a Player', async () => {
+    const player = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock.mockResolvedValueOnce({
+      data: [{ id: 't1', name: 'Secret History', slug: 'w5-secret-history', visibility: 'private' }]
+    })
+
+    const result: any = await handler(event(player))
+    expect(result.timelines).toHaveLength(0)
+  })
+
+  it('the same private timeline IS included for Owner/GM', async () => {
+    const gm = principal({ [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
+    directusServiceRequestMock.mockResolvedValueOnce({
+      data: [{ id: 't1', name: 'Secret History', slug: 'w5-secret-history', visibility: 'private' }]
+    })
+
+    const result: any = await handler(event(gm))
+    expect(result.timelines).toHaveLength(1)
+    expect(result.timelines[0].title).toBe('Secret History')
+  })
+
+  it('a timeline with no own ownership field cannot be made readable by world.entity.edit alone', async () => {
+    const worldbuilder = principal({ [WORLD_ID]: ['world.read', 'world.entity.edit'] })
+    directusServiceRequestMock.mockResolvedValueOnce({
+      data: [{ id: 't1', name: 'Secret History', slug: 'w5-secret-history', visibility: 'private' }]
+    })
+
+    const result: any = await handler(event(worldbuilder))
+    expect(result.timelines).toHaveLength(0)
+  })
+})

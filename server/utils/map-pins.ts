@@ -1,3 +1,6 @@
+import type { Principal } from './authorization'
+import { mayReadRecord } from './record-visibility'
+
 type ResolvedPinRecord = {
   id: string
   mapId: string
@@ -137,13 +140,36 @@ function extractLocationCore(blocks: any[] = []) {
   }
 }
 
-async function loadEntityPreview(entityId: number | null) {
+// READ-VISIBILITY POLICY pass, Round F boundary review -- a pin's linked
+// entity used to be previewed (title/summary/image) with NO visibility
+// check at all. Since `GET /api/map-pins` is gated only on `world.read`
+// for the map's own World (pins themselves have no visibility concept --
+// see map-pins/index.get.ts's own comment), an unreadable linked entity's
+// title/summary/image was exposed to every World member through the pin
+// preview, even one a GM deliberately marked private. `principal` is
+// REQUIRED (not optional) here -- the exact "optional parameter becomes a
+// bypass when omitted" shape this review's own item 2 corrected elsewhere
+// -- and `null` is only ever passed explicitly, by the two write-path
+// callers below, each with its own comment justifying why filtering does
+// not apply there.
+async function loadEntityPreview(entityId: number | null, principal: Principal | null) {
   if (!entityId) return null
 
   const entityJson = await dxFetch(`/items/entities/${entityId}?fields=*`)
   const entity = entityJson?.data
 
   if (!entity) return null
+
+  if (principal && !mayReadRecord(principal, {
+    worldId: entity.world_id,
+    visibility: entity.visibility,
+    ownerAccountId: entity.owner_account_id
+  })) {
+    // Same effect as "no linked entity" -- the pin itself (and any of its
+    // own, pin-level title/summary/image fields) is still returned;
+    // only the entity-derived preview/fallback is withheld.
+    return null
+  }
 
   const blocksJson = await dxFetch(
     `/items/block_instances?filter[entity_id][_eq]=${entityId}&sort=sort&fields=*`
@@ -159,6 +185,35 @@ async function loadEntityPreview(entityId: number | null) {
     summary: extractEntitySummary(entity, blocks),
     image_url: extractEntityImageUrl(entity, blocks),
     location_core: extractLocationCore(blocks),
+  }
+}
+
+// READ-VISIBILITY POLICY pass, Round F follow-up correction -- `createPin`/
+// `updatePin` used to pass `null` to `resolvePin`, justified by "the
+// caller already holds `world.map.edit`." That justification was wrong:
+// an edit capability authorizes changing a pin's OWN fields, never
+// reading a DIFFERENT record (the linked entity) that this policy may
+// deny for reasons independent of map-editing authority -- exactly the
+// "`world.entity.edit` grants no private-record read authority" rule
+// `record-visibility.ts`'s own header already states for the read side.
+// Called BEFORE persistence, only when a caller is explicitly setting
+// `entityId` to a new, non-null value (a genuinely NEW link attempt) --
+// never for an update that leaves an existing link untouched. Throws the
+// SAME 404 convention `entity-relationships.ts`'s own `resolveEntityOrThrow`
+// already uses for an invalid/inaccessible entity reference in a write
+// body, rather than a 403 -- consistent with every read route in this
+// policy pass that denies with 404, never leaking whether a record exists
+// but is merely unreadable versus genuinely absent.
+async function assertEntityLinkReadable(entityId: number, principal: Principal): Promise<void> {
+  const entityJson = await dxFetch(`/items/entities/${entityId}?fields=id,world_id,visibility,owner_account_id`)
+  const entity = entityJson?.data
+
+  if (!entity || !mayReadRecord(principal, {
+    worldId: entity.world_id,
+    visibility: entity.visibility,
+    ownerAccountId: entity.owner_account_id
+  })) {
+    throw createError({ statusCode: 404, statusMessage: 'Entity not found in this world' })
   }
 }
 
@@ -193,12 +248,12 @@ function normalizeBoolean(value: any) {
   return Boolean(value)
 }
 
-async function resolvePin(item: any): Promise<ResolvedPinRecord> {
+async function resolvePin(item: any, principal: Principal | null): Promise<ResolvedPinRecord> {
   const entityId = item?.entity_id ? Number(item.entity_id) : null
   const linkedMapId = item?.linked_map_id ? String(item.linked_map_id) : null
 
   const [entity, linkedMap] = await Promise.all([
-    loadEntityPreview(entityId),
+    loadEntityPreview(entityId, principal),
     loadLinkedMapPreview(linkedMapId),
   ])
 
@@ -238,7 +293,7 @@ async function resolvePin(item: any): Promise<ResolvedPinRecord> {
   }
 }
 
-export async function listPinsForMap(mapId: string): Promise<ResolvedPinRecord[]> {
+export async function listPinsForMap(mapId: string, principal: Principal): Promise<ResolvedPinRecord[]> {
   const params = new URLSearchParams()
   params.set('filter[map_id][_eq]', mapId)
   params.append('fields[]', 'id')
@@ -260,7 +315,7 @@ export async function listPinsForMap(mapId: string): Promise<ResolvedPinRecord[]
   const json = await dxFetch(`/items/map_pins?${params.toString()}`)
   const items = Array.isArray(json?.data) ? json.data : []
 
-  return await Promise.all(items.map(resolvePin))
+  return await Promise.all(items.map((item: any) => resolvePin(item, principal)))
 }
 
 export async function createPin(data: {
@@ -276,7 +331,16 @@ export async function createPin(data: {
   summary?: string | null
   image?: string | null
   inheritFromEntity?: boolean
-}) {
+}, principal: Principal) {
+  const linkEntityId = data.entityId || null
+
+  // A NEW pin always creates a NEW link (there is no prior relationship
+  // to "leave untouched") -- so any non-null `entityId` here is validated
+  // before persistence.
+  if (linkEntityId) {
+    await assertEntityLinkReadable(linkEntityId, principal)
+  }
+
   const json = await dxFetch('/items/map_pins', {
     method: 'POST',
     body: JSON.stringify({
@@ -287,7 +351,7 @@ export async function createPin(data: {
       color: data.color || null,
       pin_type: data.pinType || null,
       icon: data.icon || null,
-      entity_id: data.entityId || null,
+      entity_id: linkEntityId,
       linked_map_id: data.linkedMapId || null,
       summary: data.summary || null,
       image: data.image || null,
@@ -295,7 +359,7 @@ export async function createPin(data: {
     })
   })
 
-  return await resolvePin(json?.data)
+  return await resolvePin(json?.data, principal)
 }
 
 export async function updatePin(pinId: string, data: Partial<{
@@ -310,7 +374,7 @@ export async function updatePin(pinId: string, data: Partial<{
   summary: string | null
   image: string | null
   inheritFromEntity: boolean
-}>) {
+}>, principal: Principal) {
   const body: any = {}
 
   if (data.title !== undefined) body.title = data.title
@@ -325,12 +389,25 @@ export async function updatePin(pinId: string, data: Partial<{
   if (data.image !== undefined) body.image = data.image
   if (data.inheritFromEntity !== undefined) body.inherit_from_entity = data.inheritFromEntity
 
+  // ONLY a genuinely NEW link attempt (`entityId` explicitly present and
+  // non-null) is validated before persistence. `entityId === undefined`
+  // (every other field-only edit) never reaches here -- the pin's
+  // EXISTING relationship, whatever it is, is left completely untouched,
+  // even if that linked entity has since become unreadable by this
+  // principal; `resolvePin` below (now principal-aware) will simply omit
+  // its preview from the response, exactly as a list read would, without
+  // deleting or modifying the underlying `entity_id` column.
+  // `entityId === null` is an explicit UNLINK -- nothing to validate.
+  if (data.entityId) {
+    await assertEntityLinkReadable(data.entityId, principal)
+  }
+
   const json = await dxFetch(`/items/map_pins/${pinId}`, {
     method: 'PATCH',
     body: JSON.stringify(body)
   })
 
-  return await resolvePin(json?.data)
+  return await resolvePin(json?.data, principal)
 }
 
 export async function deletePin(pinId: string): Promise<void> {

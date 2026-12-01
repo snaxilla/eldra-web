@@ -1,6 +1,16 @@
 import { requireCapability } from '../../../utils/authorization'
 import { directusServiceRequest } from '../../../utils/directus'
 import { getCatalogueBackedEnemyRows } from '../../../utils/catalogue-entity-bridge'
+import { mayReadRecord } from '../../../utils/record-visibility'
+
+// See entities.get.ts's own identical comment -- a narrow structural type
+// here, confirmed (by direct typecheck experiment) not to reproduce the
+// Nuxt typed-route inference hazard record-visibility.ts's own header
+// documents; only importing a GENERIC helper function did.
+interface EntityVisibilityRow {
+  visibility: unknown
+  owner_account_id?: string | null
+}
 
 // Exported for direct Vitest coverage (same convention as
 // server/api/worlds/[id]/maps/upload.post.ts's own MAX_MAP_UPLOAD_BYTES
@@ -89,11 +99,21 @@ export default defineEventHandler(async (event) => {
         ]
       },
       sort: 'title',
-      fields: 'id,title,slug,summary,entity_type,image'
+      fields: 'id,title,slug,summary,entity_type,image,visibility,owner_account_id'
     }
   })
 
-  const entities = Array.isArray(entitiesRes?.data) ? entitiesRes.data : []
+  // READ-VISIBILITY POLICY pass -- filtered before computing `entityIds`,
+  // so a denied enemy's statblock/actions/profile are never fetched. Every
+  // returned row is already known to belong to `worldId` (the Directus
+  // query's own `world_id` filter above), so that value is passed directly
+  // rather than requesting a redundant `world_id` field.
+  const allEntities = Array.isArray(entitiesRes?.data) ? entitiesRes.data : []
+  const entities = allEntities.filter((row: EntityVisibilityRow) => mayReadRecord(principal, {
+    worldId,
+    visibility: row.visibility,
+    ownerAccountId: row.owner_account_id
+  }))
   const entityIds = entities.map((row: any) => row.id).filter(Boolean)
 
   // Catalogue-backed rows (Content Pack Browsers Regression Repair) --

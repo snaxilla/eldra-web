@@ -38,6 +38,13 @@ export default defineEventHandler(async (event) => {
   }
   requireCapability(principal, 'world.map.edit', { kind: 'world', worldId })
 
+  // READ-VISIBILITY POLICY pass, Round F follow-up correction --
+  // `principal` is forwarded so a newly-linked entity this caller cannot
+  // read is rejected before persistence, and so the response never
+  // previews a linked entity's title/summary/image this caller may not
+  // see -- `world.map.edit` authorizes editing THIS pin, never reading a
+  // DIFFERENT record. See map-pins.ts's own `assertEntityLinkReadable`
+  // and `resolvePin`.
   return await createPin({
     mapId: String(body.mapId),
     title: String(body.title || 'Untitled Pin'),
@@ -51,5 +58,5 @@ export default defineEventHandler(async (event) => {
     summary: normalizeString(body.summary),
     image: normalizeString(body.image),
     inheritFromEntity: body.inheritFromEntity !== false,
-  })
+  }, principal)
 })

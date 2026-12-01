@@ -46,6 +46,8 @@ export default defineEventHandler(async (event) => {
   }
   requireCapability(principal, 'world.map.edit', { kind: 'world', worldId })
 
+  // READ-VISIBILITY POLICY pass, Round F follow-up correction -- see
+  // index.post.ts's own identical comment.
   return await updatePin(pinId, {
     title: normalizeString(body.title),
     x: body.x !== undefined ? Number(body.x) : undefined,
@@ -58,5 +60,5 @@ export default defineEventHandler(async (event) => {
     summary: normalizeString(body.summary),
     image: normalizeString(body.image),
     inheritFromEntity: body.inheritFromEntity !== undefined ? body.inheritFromEntity === true : undefined,
-  })
+  }, principal)
 })

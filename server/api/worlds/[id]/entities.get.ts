@@ -2,10 +2,24 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { requireCapability } from '../../../utils/authorization'
 import { directusServiceRequest } from '../../../utils/directus'
+import { mayReadRecord } from '../../../utils/record-visibility'
 import { getCatalogueBackedEntityRows } from '../../../utils/catalogue-entity-bridge'
 import { resolveDerivedImageUrl } from '../../../../app/lib/content-presentation/effective-image'
 import { collectionSummaryDisplayType, collectionSummaryFacet, collectionSummaryMetaLines } from '../../../utils/entity-collection-summary'
 import { buildClassArticleMarkdownFromBlocks, buildSpeciesArticleMarkdownFromBlocks } from '../../../../app/lib/world-entity-collection/catalogue-article-markdown'
+
+// Narrow structural type for the inline visibility filter below -- confirmed
+// (by direct typecheck experiment, see record-visibility.ts's own header)
+// that a non-`any` row type at a `mayReadRecord` filter call site does NOT
+// reproduce the Nuxt typed-route inference hazard; only importing a
+// GENERIC helper function did. `world_id` is read directly from each row
+// here (unlike enemies.get.ts's World-prefiltered query), so it is part of
+// this type too.
+interface LegacyEntityVisibilityRow {
+  world_id: string | number
+  visibility: unknown
+  owner_account_id?: string | null
+}
 
 const CLASS_DATA_DIR = '/opt/eldra/datasets/5etools-src/data/class'
 const RACE_FLUFF_FILE = '/opt/eldra/datasets/5etools-src/data/fluff-races.json'
@@ -340,6 +354,7 @@ export default defineEventHandler(async (event) => {
         'entity_type',
         'status',
         'visibility',
+        'owner_account_id',
         'summary',
         'created_at',
         'updated_at',
@@ -348,7 +363,21 @@ export default defineEventHandler(async (event) => {
     }
   })
 
-  const legacyRows = Array.isArray(entitiesRes?.data) ? entitiesRes.data : []
+  // READ-VISIBILITY POLICY pass -- filtered BEFORE computing `entityIds`,
+  // so a denied row's blocks are never fetched at all (the expensive part
+  // of this route, not the cheap entity list read) and a denied row can
+  // never contribute a title/summary/count to the response. Catalogue
+  // -backed rows (species/class/item/spell/feat, appended below) have no
+  // visibility/ownership concept at all -- see record-visibility.ts's own
+  // header and this pass's architecture-doc update for why that is a
+  // traced design, not an oversight, and are never passed through this
+  // filter.
+  const allLegacyRows = Array.isArray(entitiesRes?.data) ? entitiesRes.data : []
+  const legacyRows = allLegacyRows.filter((row: LegacyEntityVisibilityRow) => mayReadRecord(principal, {
+    worldId: row.world_id,
+    visibility: row.visibility,
+    ownerAccountId: row.owner_account_id
+  }))
   const entityIds = legacyRows.map((row: any) => row.id).filter(Boolean)
 
   let blocks: any[] = []

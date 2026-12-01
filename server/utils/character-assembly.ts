@@ -71,7 +71,7 @@ import { isRollPerfVerbose } from './roll-perf-flag'
 import { type ContentCatalogueEntry, type WorldGameplayCatalogue } from './world-content-catalogue'
 import { legacyAliasKey } from './world-effective-content'
 import type { EffectiveLegacyAlias } from './world-effective-content'
-import { getWorldGameplayCatalogueWithHomebrewSpells } from './homebrew-spell-catalogue'
+import { getWorldGameplayCatalogueWithHomebrewSpellsUnfiltered } from './homebrew-spell-catalogue'
 import { ABILITY_SCORES_BLOCK_KEY } from './character-ability-scores'
 import { RULES_CHOICES_BLOCK_KEY } from './character-rules-choices'
 import { INVENTORY_BLOCK_KEY } from './character-inventory'
@@ -302,7 +302,7 @@ export type CharacterAssemblyResult =
 
 // Published-Pack Load Reduction Pass -- `assembleCharacter`'s own
 // `available: true` branch, PLUS the `WorldGameplayCatalogue` it already
-// fetched via `getWorldGameplayCatalogueWithHomebrewSpells` to build the
+// fetched via `getWorldGameplayCatalogueWithHomebrewSpellsUnfiltered` to build the
 // blueprint. `assembleCharacterWithCatalogue` is the only place that
 // catalogue is returned -- `assembleCharacter` itself still returns plain
 // `CharacterAssemblyResult`, unchanged, because its result is serialized
@@ -477,9 +477,54 @@ function resolveFeats(
   }))
 }
 
+// READ-VISIBILITY POLICY pass. A standalone, deliberately separate
+// pre-check -- NOT folded into assembleCharacterWithCatalogue itself,
+// because that function has eight call sites (character-actions.ts,
+// character-derived.ts, character-progression-plan.ts,
+// character-recovery.ts, character-resource-actions.ts, choices.put.ts,
+// this module's own helpers, and the assembly route), most of them WRITE
+// actions already gated by their own, different capability checks
+// (world.character.edit_own/edit_any for the acting character) upstream.
+// Threading a `principal` parameter through all eight to add a READ gate
+// would risk interacting with authorization models this task does not
+// trace or own. Used by exactly one caller today: the assembly route,
+// which is the one place "check read permission before assembling
+// private character data" was actually asked for.
+//
+// Mirrors assembleCharacterWithCatalogue's own opening entity fetch
+// (same collection, same id) but requests the two additional fields the
+// read-visibility policy needs and does none of the heavy resolution
+// work below it -- so a denied character never triggers the catalogue
+// read, block reads, or any other part of this module's real work.
+export async function fetchCharacterVisibilityRecord(
+  worldId: string | number,
+  characterId: string | number
+): Promise<{ worldId: string; visibility: unknown; ownerAccountId: string | null } | null> {
+  let entity: any = null
+  try {
+    const entityRes: any = await directusServiceRequest(`/items/entities/${characterId}`, {
+      method: 'GET',
+      query: { fields: 'id,world_id,visibility,owner_account_id' }
+    })
+    entity = entityRes?.data || null
+  } catch {
+    entity = null
+  }
+
+  if (!entity || String(entity.world_id) !== String(worldId)) {
+    return null
+  }
+
+  return {
+    worldId: String(entity.world_id),
+    visibility: entity.visibility,
+    ownerAccountId: entity.owner_account_id ? String(entity.owner_account_id) : null
+  }
+}
+
 // The canonical entry point for this module's real work. Composes one
 // entity read, one block_instances read, and
-// getWorldGameplayCatalogueWithHomebrewSpells (itself getWorldContentCatalogue
+// getWorldGameplayCatalogueWithHomebrewSpellsUnfiltered (itself getWorldContentCatalogue
 // plus this World's Homebrew spells, additively merged -- see
 // homebrew-spell-catalogue.ts) -- no other I/O. Returns the catalogue it
 // fetched alongside the blueprint -- see CharacterAssemblyWithCatalogueResult's
@@ -646,7 +691,31 @@ export async function assembleCharacterWithCatalogue(
   // would appear in search but resolve as 'missing' right after it's
   // added, since resolveSpells below matches purely against this array.
   // See homebrew-spell-catalogue.ts's own header.
-  const catalogue = await getWorldGameplayCatalogueWithHomebrewSpells(worldId)
+  //
+  // READ-VISIBILITY POLICY pass (Round F boundary review) -- deliberately
+  // the UNFILTERED variant, no principal available or threaded this deep
+  // (see this function's own header for why). This is SAFE here, but
+  // narrowly: `catalogue` itself is discarded by `assembleCharacter`'s
+  // thin public wrapper and never serialized as a list to any HTTP
+  // response; the one field with a visibility concept, `.spells`, is only
+  // ever matched ONE-TO-ONE against THIS character's own already-
+  // persisted spell refs by `resolveSpells` below (never enumerated) --
+  // see that function's own definition.
+  // CONFIRMED RESIDUAL EXPOSURE (documented, not fixed, per this review's
+  // own scope): if this character's persisted spell/feat/item/species/
+  // class/subclass/background ref happens to match a Homebrew spell
+  // entity that is CURRENTLY private and not owned by/visible to this
+  // caller (e.g. legitimately selected while world-visible, then later
+  // marked private by its author or a GM), that spell's own title/
+  // metadata still resolves and appears in THIS character's own sheet --
+  // visible only to whoever can already view this one character (its
+  // owner or Owner/GM, per `fetchCharacterVisibilityRecord`'s own gate).
+  // This is not a list/search exposure (no other private record is
+  // enumerable through it) and is scoped to Homebrew SPELLS specifically
+  // -- every other catalogue category here comes from Platform Content
+  // Packs (ownership-and-permissions.md §7.5), which carry no visibility/
+  // ownership concept at all.
+  const catalogue = await getWorldGameplayCatalogueWithHomebrewSpellsUnfiltered(worldId)
   if (verbose) {
     const tAfterCatalogue = performance.now()
     console.log(

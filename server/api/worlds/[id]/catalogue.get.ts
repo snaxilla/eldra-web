@@ -21,11 +21,17 @@
 // published-pack spell, is returned exactly as getWorldContentCatalogue
 // produced it.
 //
-// No requireCapability here, matching GET /api/worlds/:id/content,
-// GET /api/worlds/:id/content-packs, and GET /api/worlds/:id/rules/summary's
-// own shared precedent -- reading a World's configuration is not gated the
-// way writing it is.
+// READ-VISIBILITY POLICY pass. The comment that used to be here ("No
+// requireCapability here, matching GET /api/worlds/:id/content...") was
+// itself the gap, not a design -- see entities.get.ts's own corrected
+// header. `requireCapability` added below. Published-pack catalogue
+// entries have no visibility/ownership concept (see content.get.ts's own
+// comment); the ADDITIVE Homebrew spell merge this route performs DOES
+// read real `entities` rows, and is filtered by the SAME shared policy --
+// see homebrew-spell-catalogue.ts's own `getHomebrewSpellCatalogueEntries`,
+// updated in this same pass.
 
+import { requireCapability } from '../../../utils/authorization'
 import { getWorldGameplayCatalogueWithHomebrewSpells } from '../../../utils/homebrew-spell-catalogue'
 
 export default defineEventHandler(async (event) => {
@@ -35,5 +41,11 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, statusMessage: 'Missing world id' })
   }
 
-  return await getWorldGameplayCatalogueWithHomebrewSpells(worldId)
+  const principal = event.context.principal ?? null
+  if (!principal) {
+    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
+  }
+  requireCapability(principal, 'world.read', { kind: 'world', worldId })
+
+  return await getWorldGameplayCatalogueWithHomebrewSpells(worldId, principal)
 })

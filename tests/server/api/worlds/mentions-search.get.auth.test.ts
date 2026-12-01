@@ -68,3 +68,34 @@ describe('GET /api/worlds/:id/mentions/search -- authorization boundary', () => 
     expect(directusServiceRequestMock).toHaveBeenCalled()
   })
 })
+
+describe('GET /api/worlds/:id/mentions/search -- per-record visibility', () => {
+  it('a private entity owned by someone else never appears in mentions for a Player', async () => {
+    const player = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [{ id: 1, title: 'Secret Note', slug: 'secret-note', entity_type: 'location', visibility: 'private', owner_account_id: 'acct-someone-else' }] }) // entities
+      .mockResolvedValueOnce({ data: [] }) // eras
+
+    const result: any = await handler(event(player))
+    expect(result.mentions.find((m: any) => m.title === 'Secret Note')).toBeUndefined()
+  })
+
+  it('a private timeline never appears in mentions for a Player, included for Owner/GM', async () => {
+    const player = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [] }) // entities
+      .mockResolvedValueOnce({ data: [{ id: 't1', name: 'Secret History', slug: 'w5-secret-history', visibility: 'private' }] }) // eras
+
+    const playerResult: any = await handler(event(player))
+    expect(playerResult.mentions.find((m: any) => m.title === 'Secret History')).toBeUndefined()
+
+    const gm = principal({ [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [] }) // entities
+      .mockResolvedValueOnce({ data: [{ id: 't1', name: 'Secret History', slug: 'w5-secret-history', visibility: 'private' }] }) // eras
+      .mockResolvedValueOnce({ data: [] }) // events (era IS readable now, so this query runs)
+
+    const gmResult: any = await handler(event(gm))
+    expect(gmResult.mentions.find((m: any) => m.title === 'Secret History')).toBeDefined()
+  })
+})

@@ -35,7 +35,8 @@
 
 import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { requireCapability } from '../../../../../utils/authorization'
-import { assembleCharacter } from '../../../../../utils/character-assembly'
+import { assembleCharacter, fetchCharacterVisibilityRecord } from '../../../../../utils/character-assembly'
+import { mayReadRecord } from '../../../../../utils/record-visibility'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -50,6 +51,19 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
   requireCapability(principal, 'world.read', { kind: 'world', worldId })
+
+  // READ-VISIBILITY POLICY pass -- "check read permission before
+  // assembling private character data." `fetchCharacterVisibilityRecord`
+  // is the SAME cheap entity lookup `assembleCharacterWithCatalogue`
+  // itself opens with, called here standalone so a denied character
+  // never triggers the real assembly work (catalogue read, block reads,
+  // resolution) below it. Same 404 shape either a missing or an
+  // unreadable character already produces -- never a 403 that would
+  // confirm "this character exists, you just can't see it."
+  const visibilityRecord = await fetchCharacterVisibilityRecord(worldId, characterId)
+  if (!visibilityRecord || !mayReadRecord(principal, visibilityRecord)) {
+    throw createError({ statusCode: 404, statusMessage: 'Character not found in this world' })
+  }
 
   const result = await assembleCharacter(worldId, characterId)
 

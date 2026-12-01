@@ -76,6 +76,8 @@
 // general "Homebrew everywhere" change.
 
 import { directusServiceRequest } from './directus'
+import type { Principal } from './authorization'
+import { mayReadRecord } from './record-visibility'
 import { getWorldContentCatalogue, type ContentCatalogueEntry, type WorldGameplayCatalogue } from './world-content-catalogue'
 
 export const HOMEBREW_SPELL_PACKAGE_ID = 'eldra.homebrew'
@@ -102,8 +104,51 @@ function worldValue(worldId: string | number) {
 // Spells catalogue entirely; it should just mean "no Homebrew spells shown
 // this read," the same degrade-gracefully posture
 // world-content-catalogue.ts's own per-entry resolvers already use.
+//
+// READ-VISIBILITY POLICY pass, CORRECTED (Round F boundary review) --
+// `principal` used to be OPTIONAL here, which is exactly the shape the
+// review flagged: "an optional parameter must not become a bypass when
+// omitted." A future caller that simply forgot to pass one would get the
+// full, unfiltered list with no compiler error. The contract is now
+// explicit instead: THIS function always filters and REQUIRES a real
+// `Principal` (used by `catalogue.get.ts`, the Add Spell picker's own
+// user-facing endpoint). The one genuinely internal caller
+// (`character-assembly.ts`'s own catalogue read, deep inside an
+// already-authorized character assembly) calls the separate, loudly-named
+// `getHomebrewSpellCatalogueEntriesUnfiltered` below instead of omitting
+// an argument -- so "unfiltered" is something a caller must opt into by
+// name, not something that happens by forgetting a parameter.
 export async function getHomebrewSpellCatalogueEntries(
+  worldId: string | number,
+  principal: Principal
+): Promise<ContentCatalogueEntry[]> {
+  return getHomebrewSpellCatalogueEntriesImpl(worldId, principal)
+}
+
+// INTERNAL/UNFILTERED -- returns every Homebrew spell in the World
+// regardless of visibility or ownership. Audited callers (Round F): ONLY
+// `getWorldGameplayCatalogueWithHomebrewSpellsUnfiltered` below, itself
+// called ONLY by `character-assembly.ts`'s internal catalogue read. That
+// call's own result is NEVER serialized to an HTTP response as a list --
+// `assembleCharacter`'s thin public wrapper discards the `catalogue`
+// field entirely, and `assembleCharacterWithCatalogue`'s own `resolveSpells`
+// only matches this ONE character's own already-persisted spell refs
+// against it (one-to-one, never an enumeration) -- see that module's own
+// comment at its call site for the full accounting, including the one
+// confirmed residual exposure this narrow use still carries.
+// Do NOT call this from a route that returns its result (or a derived
+// list of it) directly to a client -- that is exactly the shape
+// `getHomebrewSpellCatalogueEntries` above exists to require a principal
+// for instead.
+export async function getHomebrewSpellCatalogueEntriesUnfiltered(
   worldId: string | number
+): Promise<ContentCatalogueEntry[]> {
+  return getHomebrewSpellCatalogueEntriesImpl(worldId, null)
+}
+
+async function getHomebrewSpellCatalogueEntriesImpl(
+  worldId: string | number,
+  principal: Principal | null
 ): Promise<ContentCatalogueEntry[]> {
   try {
     const entitiesRes: any = await directusServiceRequest('/items/entities', {
@@ -116,13 +161,21 @@ export async function getHomebrewSpellCatalogueEntries(
           ]
         },
         limit: -1,
-        fields: 'id,title,slug,system_key'
+        fields: 'id,title,slug,system_key,visibility,owner_account_id'
       }
     })
 
     const rows: any[] = Array.isArray(entitiesRes?.data) ? entitiesRes.data : []
 
-    return rows
+    const readableRows = principal
+      ? rows.filter((row) => mayReadRecord(principal, {
+        worldId,
+        visibility: row.visibility,
+        ownerAccountId: row.owner_account_id
+      }))
+      : rows
+
+    return readableRows
       .filter((row) => cleanText(row?.slug))
       .map((row) => ({
         packageId: HOMEBREW_SPELL_PACKAGE_ID,
@@ -146,11 +199,37 @@ export async function getHomebrewSpellCatalogueEntries(
 // getWorldContentCatalogue already produced is kept exactly as-is; Homebrew
 // spells are appended after. A World with no Homebrew spells gets back
 // precisely what getWorldContentCatalogue itself would have returned.
+//
+// `principal` is REQUIRED here -- see `getHomebrewSpellCatalogueEntries`'s
+// own header for why this was changed from optional. Called by
+// `catalogue.get.ts`, which has already thrown 401 on a missing principal
+// before reaching this call, so the non-null type is enforced by the
+// compiler, not merely documented.
 export async function getWorldGameplayCatalogueWithHomebrewSpells(
+  worldId: string | number,
+  principal: Principal
+): Promise<WorldGameplayCatalogue> {
+  const catalogue = await getWorldContentCatalogue(worldId)
+  const homebrewSpells = await getHomebrewSpellCatalogueEntries(worldId, principal)
+
+  if (homebrewSpells.length) {
+    catalogue.spells = [...catalogue.spells, ...homebrewSpells]
+  }
+
+  return catalogue
+}
+
+// INTERNAL/UNFILTERED counterpart -- see
+// `getHomebrewSpellCatalogueEntriesUnfiltered`'s own header. The ONLY
+// caller is `character-assembly.ts`'s internal catalogue read; do not add
+// a second one without first confirming (as that module's own comment
+// does) that the result never reaches an HTTP response as a list of
+// catalogue entries.
+export async function getWorldGameplayCatalogueWithHomebrewSpellsUnfiltered(
   worldId: string | number
 ): Promise<WorldGameplayCatalogue> {
   const catalogue = await getWorldContentCatalogue(worldId)
-  const homebrewSpells = await getHomebrewSpellCatalogueEntries(worldId)
+  const homebrewSpells = await getHomebrewSpellCatalogueEntriesUnfiltered(worldId)
 
   if (homebrewSpells.length) {
     catalogue.spells = [...catalogue.spells, ...homebrewSpells]

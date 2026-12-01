@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { requireCapability } from '../../../../utils/authorization'
 import { directusServiceRequest } from '../../../../utils/directus'
+import { mayReadRecord } from '../../../../utils/record-visibility'
 
 const RACE_FLUFF_FILE = '/opt/eldra/datasets/5etools-src/data/fluff-races.json'
 
@@ -187,6 +188,17 @@ export default defineEventHandler(async (event) => {
   const entity = entityRes?.data || null
 
   if (!entity || Number(entity.world_id) !== worldId) {
+    throw createError({
+      statusCode: 404,
+      statusMessage: 'Entity not found in this world'
+    })
+  }
+
+  // READ-VISIBILITY POLICY pass -- same 404 the world-mismatch check
+  // above already uses, deliberately: a 403 here would confirm "this
+  // entity exists, you just can't read it," which the existing
+  // wrong-World case was already careful to avoid leaking.
+  if (!mayReadRecord(principal, { worldId, visibility: entity.visibility, ownerAccountId: entity.owner_account_id })) {
     throw createError({
       statusCode: 404,
       statusMessage: 'Entity not found in this world'

@@ -1,5 +1,19 @@
 import { requireCapability } from '../../../../utils/authorization'
 import { directusServiceRequest } from '../../../../utils/directus'
+import { mayReadRecord } from '../../../../utils/record-visibility'
+
+// See entities.get.ts's own identical comment -- narrow structural types
+// here, confirmed not to reproduce the Nuxt typed-route inference hazard.
+interface EntityVisibilityRow {
+  visibility: unknown
+  owner_account_id?: string | null
+}
+interface EraVisibilityRow {
+  visibility: unknown
+}
+interface EventVisibilityRow {
+  visibility: unknown
+}
 
 function cleanText(value: any) {
   return String(value ?? '').replace(/\s+/g, ' ').trim()
@@ -79,7 +93,7 @@ export default defineEventHandler(async (event) => {
       filter: { world_id: { _eq: worldId } },
       sort: 'title',
       limit: -1,
-      fields: 'id,title,slug,entity_type,summary'
+      fields: 'id,title,slug,entity_type,summary,visibility,owner_account_id'
     }
   })
 
@@ -95,7 +109,22 @@ export default defineEventHandler(async (event) => {
     }
   }).catch(() => ({ data: [] }))
 
-  const eras = Array.isArray(erasRes?.data) ? erasRes.data : []
+  // READ-VISIBILITY POLICY pass -- entities, eras, AND events (independent
+  // of their parent era, same reasoning as timelines/[timelineId].get.ts)
+  // are each filtered through the SAME shared policy before contributing
+  // any title/summary/count to `mentions`. Eras are filtered BEFORE being
+  // used to drive the events query, so an unreadable era's events are
+  // never even fetched -- "prevent related records from exposing an
+  // unreadable parent."
+  const allEntities = Array.isArray(entitiesRes?.data) ? entitiesRes.data : []
+  const entities = allEntities.filter((row: EntityVisibilityRow) => mayReadRecord(principal, {
+    worldId,
+    visibility: row.visibility,
+    ownerAccountId: row.owner_account_id
+  }))
+
+  const allEras = Array.isArray(erasRes?.data) ? erasRes.data : []
+  const eras = allEras.filter((row: EraVisibilityRow) => mayReadRecord(principal, { worldId, visibility: row.visibility }))
   const eraById = new Map<string, any>()
 
   for (const era of eras) {
@@ -116,8 +145,8 @@ export default defineEventHandler(async (event) => {
     }).catch(() => ({ data: [] }))
     : { data: [] }
 
-  const entities = Array.isArray(entitiesRes?.data) ? entitiesRes.data : []
-  const events = Array.isArray(eventsRes?.data) ? eventsRes.data : []
+  const allEvents = Array.isArray(eventsRes?.data) ? eventsRes.data : []
+  const events = allEvents.filter((row: EventVisibilityRow) => mayReadRecord(principal, { worldId, visibility: row.visibility }))
 
   const entitySuggestions = entities
     .map((entity: any) => ({

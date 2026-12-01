@@ -40,7 +40,9 @@ vi.mock('../../../server/utils/character-resource-atomic', () => ({
   readCharacterResourcesAtomic: readCharacterResourcesAtomicMock
 }))
 
-import { assembleCharacter } from '../../../server/utils/character-assembly'
+import { assembleCharacter, fetchCharacterVisibilityRecord } from '../../../server/utils/character-assembly'
+import { mayReadRecord } from '../../../server/utils/record-visibility'
+import type { Principal, WorldCapability } from '../../../server/utils/authorization'
 import { resolveDnd5eSpellMechanics } from '../../../app/lib/spell-mechanics/dnd5e'
 import { spellIdentityOf, validateSpellRequirements } from '../../../app/lib/characters/spell-requirements'
 import type { SpellRequirement } from '../../../app/lib/content-rules/types'
@@ -1112,5 +1114,96 @@ describe('assembleCharacter -- spellcasting', () => {
     const candidate = { identity: spellIdentityOf({ ref: spell!.ref }), known: spell!.known, prepared: spell!.prepared, mechanics: spell!.entry!.spellMechanics ?? null }
     const [validated] = validateSpellRequirements({ requirements: [requirement], characterLevel: 1, spellSlotLevels: [{ level: 3, max: 2, expended: 0 }], candidates: [candidate] })
     expect(validated.satisfied).toBe(true)
+  })
+})
+
+// READ-VISIBILITY POLICY pass, Round F boundary review -- item 3: trace
+// entities.visibility vs. character_sheets.visibility and establish which
+// one controls character read access. TRACED (not assumed): every write
+// site for `character_sheets.visibility` hardcodes `'world'` exactly once
+// at creation (character-sheets.ts's own `createSheetForEntity`); no
+// route anywhere reads it afterward for ANY purpose, access-control or
+// otherwise (grepped the whole repo). `entities.visibility` is the only
+// field any access decision ever reads. `fetchCharacterVisibilityRecord`
+// below is built on that trace: it queries `/items/entities/:id` ONLY --
+// never `/items/character_sheets` -- so `character_sheets.visibility`
+// cannot influence the result even if hand-edited in the Directus admin
+// into a value that contradicts its own entity. These tests prove that
+// directly, using this file's own strict directusServiceRequestMock
+// (throws on any path it does not recognize), rather than merely
+// asserting the function's return value.
+describe('fetchCharacterVisibilityRecord -- entities.visibility is authoritative, character_sheets.visibility is never consulted', () => {
+  it('never queries /items/character_sheets at all -- a contradictory character_sheets row (even if one existed) could not affect the result', async () => {
+    directusServiceRequestMock.mockImplementation(async (path: string) => {
+      if (path === '/items/entities/42') {
+        // World-VISIBLE entity, paired (hypothetically) with a PRIVATE
+        // character_sheets row -- the exact "contradictory records"
+        // case this review asked to be tested.
+        return { data: { id: 42, world_id: 5, visibility: 'world', owner_account_id: null } }
+      }
+      throw new Error(`Unexpected Directus path in test (character_sheets.visibility must never be queried here): ${path}`)
+    })
+
+    const record = await fetchCharacterVisibilityRecord('5', '42')
+
+    expect(record).toEqual({ worldId: '5', visibility: 'world', ownerAccountId: null })
+    // The mock would have thrown (failing this test) had anything here
+    // requested /items/character_sheets -- reaching this line proves it
+    // did not.
+  })
+
+  function principal(accountId: string, worldCaps: Record<string, WorldCapability[]>): Principal {
+    return {
+      accountId,
+      accountLookupKeys: [accountId],
+      platformCapabilities: new Set(),
+      worldCapabilities: new Map(Object.entries(worldCaps).map(([world, caps]) => [world, new Set(caps)]))
+    }
+  }
+
+  const WORLD_ID = '5'
+  const OWNER_ACCOUNT_ID = 'acct-owner'
+
+  // The contradictory-records matrix the review asked for, against the
+  // four roles. Both contradictory shapes resolve IDENTICALLY to the
+  // non-contradictory case, because character_sheets.visibility is
+  // structurally unreachable from this function -- confirmed above, and
+  // demonstrated again here per role.
+  it.each([
+    ['World-visible entity (private sheet is irrelevant, never read)', 'world' as const, null],
+    ['Private, owned entity (world-visible sheet is irrelevant, never read)', 'private' as const, OWNER_ACCOUNT_ID]
+  ])('%s -- Owner reads, another Player does not, Observer follows the entity value, GM always reads', async (_label, entityVisibility, ownerAccountId) => {
+    directusServiceRequestMock.mockImplementation(async (path: string) => {
+      if (path === '/items/entities/42') {
+        return { data: { id: 42, world_id: Number(WORLD_ID), visibility: entityVisibility, owner_account_id: ownerAccountId } }
+      }
+      throw new Error(`Unexpected Directus path in test: ${path}`)
+    })
+
+    const record = await fetchCharacterVisibilityRecord(WORLD_ID, '42')
+    expect(record).not.toBeNull()
+
+    const owner = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: ['world.read', 'world.character.edit_own'] })
+    const otherPlayer = principal('acct-other', { [WORLD_ID]: ['world.read', 'world.character.edit_own'] })
+    const observer = principal('acct-observer', { [WORLD_ID]: ['world.read'] })
+    const gm = principal('acct-gm', { [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
+
+    const ownerCanRead = mayReadRecord(owner, record!)
+    const otherPlayerCanRead = mayReadRecord(otherPlayer, record!)
+    const observerCanRead = mayReadRecord(observer, record!)
+    const gmCanRead = mayReadRecord(gm, record!)
+
+    expect(gmCanRead).toBe(true) // Owner/GM read-all, regardless of entityVisibility
+
+    if (entityVisibility === 'world') {
+      expect(ownerCanRead).toBe(true)
+      expect(otherPlayerCanRead).toBe(true)
+      expect(observerCanRead).toBe(true)
+    } else {
+      // private, owned by OWNER_ACCOUNT_ID
+      expect(ownerCanRead).toBe(true)
+      expect(otherPlayerCanRead).toBe(false)
+      expect(observerCanRead).toBe(false)
+    }
   })
 })

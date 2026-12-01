@@ -1,5 +1,12 @@
 import { requireCapability } from '../../../../utils/authorization'
 import { directusServiceRequest } from '../../../../utils/directus'
+import { mayReadRecord } from '../../../../utils/record-visibility'
+
+// See entities.get.ts's own identical comment -- a narrow structural type
+// here, confirmed not to reproduce the Nuxt typed-route inference hazard.
+interface EventVisibilityRow {
+  visibility: unknown
+}
 
 function cleanText(value: any) {
   return String(value ?? '').replace(/\s+/g, ' ').trim()
@@ -160,6 +167,19 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, statusMessage: 'Timeline not found' })
   }
 
+  // READ-VISIBILITY POLICY pass -- "a protected list does not secure an
+  // unprotected detail route," and "prevent related records from
+  // exposing an unreadable parent": a private, Owner/GM-only timeline
+  // (eras have no ownership concept -- see timelines/index.get.ts's own
+  // comment on the 'public'-vs-'world' legacy-default equivalence) must
+  // deny the WHOLE request, not just quietly omit it from a list. Same
+  // 404 the world-mismatch case already uses, deliberately -- a 403 here
+  // would confirm "this timeline id exists, you just can't see it,"
+  // which the existing wrong-World case already avoids leaking.
+  if (!mayReadRecord(principal, { worldId, visibility: timelineRow.visibility })) {
+    throw createError({ statusCode: 404, statusMessage: 'Timeline not found' })
+  }
+
   const timeline = normalizeTimeline(timelineRow, worldId)
 
   const eventsRes = await directusServiceRequest('/items/events', {
@@ -174,10 +194,19 @@ export default defineEventHandler(async (event) => {
     }
   })
 
-  const events = Array.isArray(eventsRes?.data)
-    ? eventsRes.data
-      .map((row: any) => normalizeEvent(row, timeline))
-      .sort((a: any, b: any) => {
+  // Each event carries its OWN `visibility`, independent of its parent
+  // era's -- a private event inside an otherwise-readable timeline is
+  // filtered out individually, the same no-ownership-concept Owner/GM
+  // -only rule the era itself just used.
+  const allEventRows = Array.isArray(eventsRes?.data) ? eventsRes.data : []
+  const readableEventRows = allEventRows.filter((row: EventVisibilityRow) => mayReadRecord(principal, {
+    worldId,
+    visibility: row.visibility
+  }))
+
+  const events = readableEventRows
+    .map((row: any) => normalizeEvent(row, timeline))
+    .sort((a: any, b: any) => {
         const sortDiff = Number(a.sortOrder || 0) - Number(b.sortOrder || 0)
         if (sortDiff) return sortDiff
 
@@ -186,7 +215,6 @@ export default defineEventHandler(async (event) => {
 
         return String(a.title || '').localeCompare(String(b.title || ''))
       })
-    : []
 
   return {
     worldId,

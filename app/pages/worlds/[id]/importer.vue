@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
+
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -714,6 +716,8 @@ onMounted(async () => {
 </script>
 
 <template>
+  <!-- `display: contents` -- see backgrounds.vue's own identical comment. -->
+  <div class="contents">
   <div data-world-importer-page data-eldra-ambient-ground class="importer-space relative isolate h-full overflow-y-auto bg-[#020712] text-[#efe2bd]">
     <WorldChooserThpace
       mode="sticky"
@@ -1234,6 +1238,9 @@ onMounted(async () => {
         </aside>
       </div>
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>
 

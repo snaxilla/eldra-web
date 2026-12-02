@@ -5,6 +5,7 @@
 // established elsewhere this session for new imports.
 import { canEditWorldTimelines } from '~/lib/eldra/world-timeline-eligibility'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -174,6 +175,11 @@ async function deleteTimeline(timeline: any) {
 </script>
 
 <template>
+  <!-- `display: contents` -- never participates in layout itself; exists
+       only to satisfy Vue's single-template-root convention once a
+       second, independent `WorldSearchFallbackDrawer` sibling
+       (position: fixed, so layout-inert either way) is added below. -->
+  <div class="contents">
   <div class="h-full overflow-y-auto bg-transparent">
     <div class="mx-auto max-w-[1500px] p-6">
       <section class="eldra-ornate-panel eldra-frame-corners eldra-corner-runes rounded-none border p-6 backdrop-blur-xl">
@@ -376,5 +382,8 @@ async function deleteTimeline(timeline: any) {
         </div>
       </section>
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

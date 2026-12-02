@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -186,6 +187,8 @@ async function deleteFile(file: MediaFile) {
 </script>
 
 <template>
+  <!-- `display: contents` -- see backgrounds.vue's own identical comment. -->
+  <div class="contents">
   <div class="h-full overflow-y-auto bg-transparent">
     <div class="mx-auto max-w-[1500px] p-6">
       <section class="eldra-ornate-panel eldra-frame-corners eldra-corner-runes rounded-none border p-6 backdrop-blur-xl">
@@ -365,5 +368,8 @@ async function deleteFile(file: MediaFile) {
         </div>
       </Transition>
     </Teleport>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

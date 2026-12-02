@@ -1,4 +1,12 @@
 <script setup lang="ts">
+// Stays ahead of definePageMeta() rather than adding another instance of
+// this file's own pre-existing "imports after definePageMeta" pattern --
+// the same exception precedent established elsewhere this session for
+// new imports. The other imports below (pre-existing, including an
+// unrelated thumbnail-URL change already in this file before this task)
+// are left exactly where they were.
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
+
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -24,6 +32,21 @@ const enemyTypeFilter = ref('all')
 const enemyCrFilter = ref('all')
 
 const selectedEnemyId = ref<string | null>(null)
+// World-Wide Search pass -- see WorldSearchFallbackDrawer.vue's own
+// header for why this page (its own bespoke inline rail, not the shared
+// WorldEntityContextDrawer) needs a separate fallback drawer for search
+// results, and why the two must close each other to avoid stacking. A
+// `watch`, not a call inside `selectEnemy()` alone -- this page has (at
+// least) two separate write sites for `selectedEnemyId` (the card's own
+// `@click="selectEnemy(enemy)"` AND its "Details" button's own inline
+// `@click.stop="selectedEnemyId = ..."`), and a watch catches every
+// current and future one uniformly, the same reasoning
+// WorldEntityInteractivePage.vue's own `emit('select')` watch already
+// uses for the identical problem.
+const fallbackDrawerRef = ref<{ clear: () => void } | null>(null)
+watch(selectedEnemyId, (id) => {
+  if (id) fallbackDrawerRef.value?.clear()
+})
 const confirmDelete = ref(false)
 const deleting = ref(false)
 const deleteError = ref('')
@@ -487,6 +510,11 @@ async function deleteEnemy() {
 </script>
 
 <template>
+  <!-- `display: contents` -- never participates in layout itself; exists
+       only to satisfy Vue's single-template-root convention once a
+       second, independent `WorldSearchFallbackDrawer` sibling
+       (position: fixed, so layout-inert either way) is added below. -->
+  <div class="contents">
   <div class="h-full overflow-y-auto overflow-x-hidden bg-transparent">
     <div data-enemies-page-shell :data-enemy-rail-open="enemyDetailRailOpen ? 'true' : 'false'" :class="enemyPageShellClass">
       <div class="min-w-0">
@@ -890,6 +918,13 @@ async function deleteEnemy() {
         </div>
       </aside>
     </Transition>
+  </div>
+
+  <WorldSearchFallbackDrawer
+    ref="fallbackDrawerRef"
+    :world-id="worldId"
+    @opened="clearSelectedEnemy"
+  />
   </div>
 </template>
 

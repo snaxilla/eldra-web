@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Principal, WorldCapability } from '../../../server/utils/authorization'
 import {
+  buildReadableVisibilityFilter,
   isWorldOwnerOrGM,
   mayReadRecord,
   normalizeRecordVisibility
@@ -192,4 +193,63 @@ describe('list-filtering is done by callers inlining mayReadRecord, not a shared
     const result = rows.filter((row) => mayReadRecord(p, row))
     expect(result.map((r) => r.id)).toEqual([1, 3])
   })
+})
+
+// World-Wide Search bounded-query pass -- equivalence suite for
+// `buildReadableVisibilityFilter`. A tiny, DELIBERATELY NARROW filter
+// evaluator -- it understands only the exact operator/clause shapes this
+// module's own filter can produce (`_or`, `_and`, `_eq`, `_in`, `_null`
+// on a flat field), never a generic Directus filter engine (out of
+// scope, and unnecessary: the only thing this needs to prove is that
+// THIS module's own filter and `mayReadRecord`'s own decision agree).
+type DbRow = { id?: unknown; visibility: unknown; owner_account_id?: string | null }
+
+function evaluateFilter(filter: Record<string, any> | null, row: DbRow): boolean {
+  if (filter === null) return true // Owner/GM -- no filter clause at all
+
+  if (Array.isArray(filter._or)) return filter._or.some((clause: any) => evaluateFilter(clause, row))
+  if (Array.isArray(filter._and)) return filter._and.every((clause: any) => evaluateFilter(clause, row))
+
+  return Object.entries(filter).every(([field, condition]) => {
+    const value = (row as any)[field]
+    const cond = condition as Record<string, any>
+    if ('_eq' in cond) return value === cond._eq
+    if ('_in' in cond) return cond._in.includes(value)
+    if ('_null' in cond) return cond._null ? value === null : value !== null
+    throw new Error(`evaluateFilter: unsupported condition ${JSON.stringify(cond)}`)
+  })
+}
+
+describe('buildReadableVisibilityFilter -- equivalence with mayReadRecord', () => {
+  const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+  const player = principal(OTHER_ACCOUNT_ID, { [WORLD_ID]: PLAYER_CAPS })
+
+  it('returns null (no filter clause) for an Owner/GM, matching their read-everything authority', () => {
+    expect(buildReadableVisibilityFilter(gm, WORLD_ID)).toBeNull()
+  })
+
+  // One row per representative visibility/ownership case `mayReadRecord`
+  // itself branches on -- every case below is checked for BOTH an
+  // ordinary reader (whose filter clause is non-null) and confirms the
+  // filter's own match decision equals mayReadRecord's.
+  const cases: Array<{ name: string; row: DbRow; ownerAccountIdForMayRead: string | null }> = [
+    { name: 'visibility: world', row: { id: 1, visibility: 'world', owner_account_id: null }, ownerAccountIdForMayRead: null },
+    { name: 'visibility: public', row: { id: 2, visibility: 'public', owner_account_id: null }, ownerAccountIdForMayRead: null },
+    { name: 'visibility: null (legacy-empty)', row: { id: 3, visibility: null, owner_account_id: null }, ownerAccountIdForMayRead: null },
+    { name: 'visibility: "" (legacy-empty)', row: { id: 4, visibility: '', owner_account_id: null }, ownerAccountIdForMayRead: null },
+    { name: 'visibility: private, owned by the reader', row: { id: 5, visibility: 'private', owner_account_id: OTHER_ACCOUNT_ID }, ownerAccountIdForMayRead: OTHER_ACCOUNT_ID },
+    { name: 'visibility: private, owned by someone else', row: { id: 6, visibility: 'private', owner_account_id: 'acct-a-third-party' }, ownerAccountIdForMayRead: 'acct-a-third-party' },
+    { name: 'visibility: private, unowned', row: { id: 7, visibility: 'private', owner_account_id: null }, ownerAccountIdForMayRead: null },
+    { name: 'visibility: an unrecognized value', row: { id: 8, visibility: 'bogus-value', owner_account_id: null }, ownerAccountIdForMayRead: null }
+  ]
+
+  for (const { name, row, ownerAccountIdForMayRead } of cases) {
+    it(`agrees with mayReadRecord for an ordinary reader -- ${name}`, () => {
+      const filter = buildReadableVisibilityFilter(player, WORLD_ID)
+      const filterDecision = evaluateFilter(filter, row)
+      const policyDecision = mayReadRecord(player, { worldId: WORLD_ID, visibility: row.visibility, ownerAccountId: ownerAccountIdForMayRead })
+
+      expect(filterDecision).toBe(policyDecision)
+    })
+  }
 })

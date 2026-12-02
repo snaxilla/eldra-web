@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
+
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -32,6 +34,8 @@ const initialTemplateId = computed(() => String(route.query.templateId || '') ||
 </script>
 
 <template>
+  <!-- `display: contents` -- see backgrounds.vue's own identical comment. -->
+  <div class="contents">
   <div class="game-admin-space relative isolate h-full overflow-y-auto text-[#efe2bd]">
     <div class="relative z-10 mx-auto max-w-[1700px] p-6">
       <section class="eldra-ornate-panel eldra-frame-corners rounded-none border border-[rgba(201,164,90,0.24)] bg-[rgba(10,12,14,0.64)] p-6 backdrop-blur">
@@ -65,5 +69,8 @@ const initialTemplateId = computed(() => String(route.query.templateId || '') ||
         :initial-template-id="initialTemplateId"
       />
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

@@ -1,9 +1,15 @@
 <script setup lang="ts">
 // import/first: every import below is already after definePageMeta() (a
 // pre-existing, unrelated violation on all 49 of them -- not fixed here).
-// This one import stays ahead of it instead of adding a 50th instance.
+// These imports stay ahead of it instead of adding to that count.
 import AdminContentStudioPanel from '~/components/admin/studio/AdminContentStudioPanel.vue'
 import AdminWorldPropertiesPanel from '~/components/admin/AdminWorldPropertiesPanel.vue'
+import {
+  usePendingWorldSearchSelection,
+  useWorldSearchSelectionToken,
+  resolveWorldSearchSelection,
+  isSearchSelectionStillCurrent
+} from '~/composables/useWorldSearchSelection'
 
 definePageMeta({
   layout: 'world-workspace',
@@ -409,6 +415,28 @@ function closeEntityContext() {
   selectedContextEntity.value = null
   contextDrawerOpen.value = false
 }
+
+// World-Wide Search pass -- §5.6's shell-to-page wiring. Reuses THIS
+// page's own existing openEntityContext/closeEntityContext exactly as a
+// direct row click already does; no second drawer, no second "selected"
+// ref.
+const pendingSearchSelection = usePendingWorldSearchSelection()
+const searchSelectionToken = useWorldSearchSelectionToken()
+
+watch(pendingSearchSelection, async (selection) => {
+  if (!selection) return
+
+  const resolved = await resolveWorldSearchSelection(worldId.value, selection.result)
+  if (!isSearchSelectionStillCurrent(selection.requestToken, searchSelectionToken.value)) return
+
+  if (!resolved) {
+    pendingSearchSelection.value = null
+    return
+  }
+
+  openEntityContext(resolved)
+  pendingSearchSelection.value = null
+}, { immediate: true })
 
 function openArticle(entity: any) {
   const id = entityId(entity)
@@ -1466,6 +1494,7 @@ async function refreshAdmin() {
       :world-id="worldId"
       :mode="mode"
       read-more-label="Read More"
+      :hide-read-more="Boolean(selectedContextEntity?.hideReadMore)"
       @close="closeEntityContext"
       @read-more="openArticle"
       @open-mention="openEntityContext"

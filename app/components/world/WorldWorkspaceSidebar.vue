@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import WorldSearchControl from '~/components/world/WorldSearchControl.vue'
+
 const props = defineProps<{
   world: any
   collapsed: boolean
@@ -34,6 +36,12 @@ const props = defineProps<{
   // map-only again, correctly, with no loss of entity-editing reachability
   // anywhere.
   isMapPage: boolean
+  // World-Wide Search pass -- true on the two character-sheet surfaces
+  // (see world-workspace.vue's own `hideWorldSearch` comment for why).
+  // Hides the search control entirely rather than mounting it disabled,
+  // so there is no visible-but-inert entry point left on those two
+  // routes.
+  hideSearch?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -92,6 +100,10 @@ const navItems = computed(() => [
         <div class="text-center">
           <div class="eldra-display text-sm text-eldra-text-strong">Eldra</div>
         </div>
+      </div>
+
+      <div v-if="!hideSearch" class="flex items-center justify-center px-2 pb-3">
+        <WorldSearchControl :world-id="worldId" :collapsed="true" />
       </div>
 
       <div v-if="isMapPage" class="flex flex-col items-center gap-2 px-2 pb-4">
@@ -211,6 +223,10 @@ const navItems = computed(() => [
         <div class="eldra-display mt-4 text-base leading-snug text-eldra-text">
           {{ world?.name }}
         </div>
+      </div>
+
+      <div v-if="!hideSearch" class="px-4 pb-4">
+        <WorldSearchControl :world-id="worldId" :collapsed="false" />
       </div>
 
       <div v-if="isMapPage" class="px-4 pb-4">

@@ -5,6 +5,12 @@
 // elsewhere this session for new imports.
 import { canEditWorldTimelines } from '~/lib/eldra/world-timeline-eligibility'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import {
+  usePendingWorldSearchSelection,
+  useWorldSearchSelectionToken,
+  resolveWorldSearchSelection,
+  isSearchSelectionStillCurrent
+} from '~/composables/useWorldSearchSelection'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -339,6 +345,27 @@ function closeContextDrawer() {
   contextDrawerOpen.value = false
   contextDrawerEntity.value = null
 }
+
+// World-Wide Search pass -- §5.6's shell-to-page wiring. Reuses this
+// page's own existing openMentionContext exactly as a direct mention
+// click already does.
+const pendingSearchSelection = usePendingWorldSearchSelection()
+const searchSelectionToken = useWorldSearchSelectionToken()
+
+watch(pendingSearchSelection, async (selection) => {
+  if (!selection) return
+
+  const resolved = await resolveWorldSearchSelection(worldId.value, selection.result)
+  if (!isSearchSelectionStillCurrent(selection.requestToken, searchSelectionToken.value)) return
+
+  if (!resolved) {
+    pendingSearchSelection.value = null
+    return
+  }
+
+  openMentionContext(resolved)
+  pendingSearchSelection.value = null
+}, { immediate: true })
 
 onMounted(() => {
   resetEventForm()
@@ -765,6 +792,7 @@ onBeforeRouteUpdate(() => confirmDiscardTimelineDetailDraftIfDirty())
       :entity="contextDrawerEntity"
       :world-id="worldId"
       :allow-build-actions="false"
+      :hide-read-more="Boolean(contextDrawerEntity?.hideReadMore)"
       @close="closeContextDrawer"
     />
   </div>

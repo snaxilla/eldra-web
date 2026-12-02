@@ -2,6 +2,7 @@
 import { buildFileFromGallerySelection } from '~/lib/maps/gallery-selection'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 import { canEditWorldMaps } from '~/lib/eldra/world-map-eligibility'
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -273,6 +274,11 @@ function parentOptionsFor(mapId: string) {
 </script>
 
 <template>
+  <!-- `display: contents` -- never participates in layout itself; exists
+       only to satisfy Vue's single-template-root convention once a
+       second, independent `WorldSearchFallbackDrawer` sibling
+       (position: fixed, so layout-inert either way) is added below. -->
+  <div class="contents">
   <div class="h-full overflow-y-auto bg-transparent">
     <div class="mx-auto max-w-[1700px] p-6">
       <section class="eldra-ornate-panel eldra-frame-corners eldra-corner-runes rounded-none border p-6 backdrop-blur-xl">
@@ -567,5 +573,8 @@ function parentOptionsFor(mapId: string) {
         </article>
       </section>
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

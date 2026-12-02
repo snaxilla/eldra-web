@@ -28,6 +28,7 @@
 // only load/save and the surrounding chrome.
 
 import CharacterAbilityScoreEditor from '~/components/characters/builder/CharacterAbilityScoreEditor.vue'
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
 import {
   defaultAssignmentForMethod,
   isCompleteForMethod,
@@ -144,6 +145,12 @@ async function save() {
 </script>
 
 <template>
+  <!-- `display: contents` -- never participates in layout itself; exists
+       only to satisfy Vue's single-template-root convention once a
+       second, independent `WorldSearchFallbackDrawer` sibling
+       (position: fixed, so layout-inert either way, and never touching
+       this page's own editing state) is added below. -->
+  <div class="contents">
   <div class="h-full overflow-y-auto bg-transparent">
     <!-- pb-32 leaves room for the sticky action bar on phones. -->
     <div class="mx-auto max-w-3xl px-4 pb-32 pt-8 sm:px-6">
@@ -234,5 +241,8 @@ async function save() {
         </div>
       </template>
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

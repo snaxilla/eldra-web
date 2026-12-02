@@ -7,6 +7,12 @@ import { canEditWorldEntities } from '~/components/world/worldEntityDirectEditEl
 import { canEditWorldSettings } from '~/lib/eldra/world-settings-eligibility'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
+import {
+  usePendingWorldSearchSelection,
+  useWorldSearchSelectionToken,
+  resolveWorldSearchSelection,
+  isSearchSelectionStillCurrent
+} from '~/composables/useWorldSearchSelection'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -1267,6 +1273,27 @@ function closeContextDrawer() {
   contextDrawerEntity.value = null
 }
 
+// World-Wide Search pass -- §5.6's shell-to-page wiring. Reuses this
+// page's own existing openMentionContext exactly as a direct mention
+// click already does.
+const pendingSearchSelection = usePendingWorldSearchSelection()
+const searchSelectionToken = useWorldSearchSelectionToken()
+
+watch(pendingSearchSelection, async (selection) => {
+  if (!selection) return
+
+  const resolved = await resolveWorldSearchSelection(worldId.value, selection.result)
+  if (!isSearchSelectionStillCurrent(selection.requestToken, searchSelectionToken.value)) return
+
+  if (!resolved) {
+    pendingSearchSelection.value = null
+    return
+  }
+
+  openMentionContext(resolved)
+  pendingSearchSelection.value = null
+}, { immediate: true })
+
 // Map Build mode must stay local to the Map (ARTICLE PAGE BUILDER
 // WITHOUT PLAY/BUILD MODE) -- this page's own Page Builder used to
 // auto-close the instant the World Map's global Play/Build toggle left
@@ -2117,6 +2144,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
       :entity="contextDrawerEntity"
       :world-id="worldId"
       :allow-build-actions="false"
+      :hide-read-more="Boolean(contextDrawerEntity?.hideReadMore)"
       @close="closeContextDrawer"
     />
 

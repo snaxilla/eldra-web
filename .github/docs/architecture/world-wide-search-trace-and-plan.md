@@ -1,11 +1,15 @@
 # World-Wide Search — Trace and Implementation Plan
 
-Status: **Plan revised. A bounded security correction this plan's own §2.3 trace uncovered has been
-implemented, tested, and typechecked (§0 below), and the full §2.6 read-visibility policy it left
-open has since been implemented and tested under separate, explicit authorization (§0.7 below) —
-both separately from, and before, any search code, which remains documentation-only.** Every fact
-below marked *(verified)* was confirmed by reading the actual current file; nothing here is inferred
-from a type name or a doc elsewhere without checking the code itself.
+Status: **Implemented.** §0/§0.7/§0.8's security corrections were implemented and committed first
+(3b4f217, 38f57ff — "Round F"), exactly as this plan's own earlier revisions describe. **This round
+implements the search feature itself** — one search endpoint, one catalogue/enemy detail-resolution
+endpoint, the shared ranking/identity module, the search UI, and the shell-to-page context wiring
+across the five pages that already host `WorldEntityContextDrawer` — reusing `mayReadRecord` and
+every resolver this plan's own trace identified, with no new authorization policy invented. See §11
+for the implemented contract, the corrections this round made to this plan's own earlier design, and
+verification evidence. Every fact below marked *(verified)* was confirmed by reading the actual
+current file at the time it was written; §11 re-verifies against the code as it stands after this
+round's own changes, not by re-trusting older claims.
 
 Companion to [content-source-architecture.md](./content-source-architecture.md) (the Content Pack
 publishing pipeline upstream of what this document searches) and
@@ -823,3 +827,957 @@ mechanism; §5.3 omits (rather than self-links) the full-view action for catalog
 withdraws the `world.entity.edit`-as-private-content-authority shortcut, replacing it with the actual
 traced policy and three named open questions. Stopped for review before any further implementation.
 Unrelated dirty/untracked work and the pre-existing stash were not touched.
+
+---
+
+## 11. Implementation (this round)
+
+Round F (commits 3b4f217, 38f57ff) is confirmed committed, pushed, and deployed — reconciled against
+this plan's own §0/§0.7/§0.8 claims by reading `server/utils/record-visibility.ts` directly rather
+than re-trusting the earlier text: `mayReadRecord`, `isWorldOwnerOrGM`, the legacy-empty/unrecognized
+visibility split, and every route §0.7 lists (`entities.get.ts`, `enemies.get.ts`,
+`timelines/index.get.ts`, `timelines/[timelineId].get.ts`, `mentions/search.get.ts`,
+`entities/[entityId].get.ts`, `characters/[characterId]/assembly.get.ts`, `content.get.ts`,
+`catalogue.get.ts`, `map-pins/*`, `map-tiles/*`) are all present and unchanged by this round. No
+authorization work was redone.
+
+### 11.1 Server contract — as implemented
+
+- `GET /api/worlds/:id/search?q=<text>` ([search.get.ts](../../../server/api/worlds/[id]/search.get.ts)) —
+  `requireCapability(principal, 'world.read', …)` first; a server-side `isSearchableQuery` floor
+  (≥2 non-whitespace characters) returns an empty result set without touching any source if the
+  query is too short, matching §4.3's client-side debounce floor rather than merely trusting it.
+  Delegates to `searchWorld` ([world-search.ts](../../../server/utils/world-search.ts)).
+- `GET /api/worlds/:id/search/detail?entityType=&packageId=&slug=` ([detail.get.ts](../../../server/api/worlds/[id]/search/detail.get.ts))
+  — the ONE new piece §5.6 anticipated but did not name outright: catalogue-sourced results
+  (species/class/item/spell/feat/enemy) have no backing `entities.id`, so no existing detail route
+  can resolve them. This route re-checks `world.read` independently (§5.6 item B: a search result is
+  never treated as proof of authorization for the follow-up load) and resolves ONE already-identified
+  entry via `getCatalogueBackedEntityRows(worldId, [entityType])` or, for `enemy`,
+  `getCatalogueBackedEnemyRows(worldId)` — the SAME per-type-scoped resolution those list routes
+  already perform, never a new one. Every row/Directus-backed result type (entities, maps, eras,
+  events) needs no new server code at all — the client resolves those directly through their own
+  existing, already-visibility-checked detail routes (§11.3).
+
+### 11.2 Corrections this round made to the plan's own §3 result contract
+
+Three real gaps, found by tracing the actual code rather than re-deriving the contract from the
+plan's prose:
+
+1. **`background` was missing from `WorldSearchResultType` entirely**, despite the task's own
+   instruction explicitly naming "backgrounds" as a category to search. Traced
+   `app/lib/importers/5etools-backgrounds.ts` against `catalogue-entity-bridge.ts`'s
+   `PREVIEWER_BY_ENTITY_TYPE` map: the importer exists, but is never wired into that map, so
+   Background is confirmed legacy/homebrew-authored ONLY today — no catalogue path exists for it
+   (not a gap this task introduces; a pre-existing fact this task's search surfaces for the first
+   time). Added as its own `WorldSearchResultType`; the generic legacy-entities query already covers
+   it for free (it does not filter by `entity_type`, see §11.3), so no special-casing was needed
+   beyond the type label itself.
+2. **Timeline Events had no representable ref at all.** The plan's own
+   `WorldSearchResultRef['row']['collection']` union was `'entities' | 'maps' | 'eras'` — `'events'`
+   was never added, despite "timeline events" being a named search category. Corrected: `collection:
+   'events'` is now a real variant, carrying an additional `parentId` (the owning era's id) — there is
+   no standalone per-event GET route, so resolving one means re-fetching its PARENT timeline (already
+   visibility-checked) via the EXISTING `GET /timelines/:timelineId` and finding the event inside it,
+   exactly how `timelines/[timelineId].vue` already works for its own in-page event clicks. This also
+   naturally satisfies "prevent related records from exposing an unreadable parent": an event under a
+   private era is excluded the moment the era itself fails `mayReadRecord`, before the events query
+   for that era's id even runs.
+3. **The full-view-destination rule in §5.3 is source-based, not type-based.** The plan's own §2.5/§5.3
+   generalized "Spell/Item/Species/Class/Feat/Enemy never get a full-view action" from having only
+   traced CATALOGUE rows of those types. Tracing the actual client pages
+   (`entities/[entityId]/index.vue`) shows this is wrong as a type-level rule: a HOMEBREW-authored
+   Spell/Item/Enemy (a real `entities` row, written by the Homebrew Forge) has exactly the same real
+   `/worlds/:id/entities/:id` article destination any Location or generic entity does — including a
+   rendered statblock/CR chip for a homebrew Enemy, confirmed by reading that page's own template.
+   The correct rule is **`ref.kind === 'catalogue'` ⟺ no full-view destination exists** — never a
+   type-name check. Implemented exactly that way: `resolveWorldSearchSelection`
+   ([useWorldSearchSelection.ts](../../../app/composables/useWorldSearchSelection.ts)) sets
+   `hideReadMore: true` only for catalogue refs and for Map (which has its own `destinationMapUrl`
+   affordance instead, not a Read-More one), never by inspecting `result.type`.
+
+### 11.3 Query strategy — as implemented
+
+- **Legacy/homebrew `entities`**: one dedicated query (`title: { _icontains: q }`, world-scoped,
+  minimal fields `id,title,slug,world_id,entity_type,summary,visibility,owner_account_id,image`,
+  `limit: 100`) — never the collection-browser's `fields: '*'` shape. Not filtered by `entity_type` at
+  the DB level (every legacy type search can name — character/npc/location/background/item/spell/
+  species/class/feat/enemy — shares this one collection), classified into a
+  `WorldSearchResultType` in Node from `entity_type` after the query returns. Filtered through
+  `mayReadRecord` per row before ranking.
+- **Maps**: one dedicated query (`title: { _icontains: q }`, `filter.world`, fields
+  `id,title,slug,image_file,image_file.id`). No visibility filter — Maps carry no `visibility` field
+  at all (confirmed directly in `record-visibility.ts`'s own header), so the caller's own `world.read`
+  check is their complete gate, exactly as `maps.get.ts` already treats them.
+- **Timelines + Events**: one `eras` query scoped by the SAME `w<id>-` slug-prefix convention
+  `timelines/index.get.ts` already uses (eras carry no `world_id` column), filtered through
+  `mayReadRecord` to a readable-era-id set reused for BOTH the Timeline results themselves and as the
+  Events query's own `era: { _in: … }` filter — a private era's events are never even requested, let
+  alone returned.
+- **Catalogue (species/class/item/spell/feat)**: `getCatalogueBackedEntityRows(worldId, [...five
+  types])` called ONCE per search request (request-local reuse, §4.1) — it already resolves this
+  World's bound/effective content a single time internally and dispatches per type from that one
+  resolution; filtered by title match in Node, since there is no Directus row to push a query into
+  (§4.2's own correction, unchanged by this round).
+- **Enemies**: `getCatalogueBackedEnemyRows(worldId)`, same per-request-once reuse, same
+  pre-existing "no effective-content shadowing" inconsistency the plan already disclosed (§2.2, §6
+  item 3) — not silently fixed as a side effect of adding search.
+- **Ranking/caps**: `rankAndCapSearchResults`
+  ([world-search.ts](../../../app/lib/eldra/world-search.ts), pure, unit-tested) — exact match (rank
+  0) before prefix (rank 1) before contains (rank 2); ties broken alphabetically by title, then by a
+  stable `JSON.stringify(ref)` comparison for the fully-identical case (a title collision across two
+  bound packs); 5 per type / 20 overall, both server-side.
+- **Failure isolation**: each of the five source groups above runs in its own `try/catch`
+  ([world-search.ts](../../../server/utils/world-search.ts)'s `SOURCES` array); a thrown source
+  reports every `WorldSearchResultType` it could have produced in `partialFailures` (not just one —
+  the catalogue-entities source alone covers five types from one resolution, so its own failure must
+  say so), and never empties or fails the other sources' already-resolved results.
+- **Freshness**: no new cache of any kind was added, at the Nuxt-server layer this implementation
+  controls — every source above is read fresh, every request, exactly matching §4.1's own existing
+  freshness table (unchanged by this round).
+
+### 11.4 Context ownership — as implemented
+
+- `usePendingWorldSearchSelection` / `useWorldSearchSelectionToken`
+  ([useWorldSearchSelection.ts](../../../app/composables/useWorldSearchSelection.ts)) — the two
+  shell-level `useState` keys §5.6 specified, written only by
+  [WorldSearchControl.vue](../../../app/components/world/WorldSearchControl.vue) (mounted in
+  [WorldWorkspaceSidebar.vue](../../../app/components/world/WorldWorkspaceSidebar.vue), both the
+  collapsed-icon and expanded-inline states), never resolved or opened by that component itself.
+- `resolveWorldSearchSelection(worldId, result)` — the one function that turns a
+  `WorldSearchResultRef` into a drawer-ready object, dispatching per `ref.kind`/`ref.collection` to an
+  EXISTING detail route (`GET /entities/:entityId`, `GET /timelines/:timelineId`, the new
+  `search/detail` route for catalogue refs) or, for Maps, the search result's own already-returned
+  fields (no detail route exists or is needed). Returns `null` on any failure (401/403/404/network)
+  rather than throwing, so a result whose permissions changed between the search response and the
+  click is simply dropped — the SAME authorization a direct navigation would hit, no new trust
+  boundary (§5.6 item B).
+- **Five host pages wired** — every CURRENT embedder of `WorldEntityContextDrawer` except the two
+  Character Sheet surfaces (see §11.6 for why those are excluded): the World Map
+  ([index.vue](../../../app/pages/worlds/[id]/index.vue)), Game Admin
+  ([admin.vue](../../../app/pages/worlds/[id]/admin.vue), which the plan's own original "five pages"
+  count missed entirely), the Characters browser
+  ([characters/index.vue](../../../app/pages/worlds/[id]/characters/index.vue)), a Timeline
+  ([timelines/[timelineId].vue](../../../app/pages/worlds/[id]/timelines/[timelineId].vue)), and the
+  Entity article page ([entities/[entityId]/index.vue](../../../app/pages/worlds/[id]/entities/[entityId]/index.vue)).
+  Each adds one `watch(pendingSelection, …)` that resolves, checks
+  `isSearchSelectionStillCurrent(selection.requestToken, selectionToken.value)` (discards a stale
+  resolution), and assigns the result to that page's OWN existing "selected" ref/function — reusing
+  `openEntityContext`/`openMentionContext` directly on three pages, and a small parallel
+  `searchSelectedEntity` ref (OR'd into the existing pin-/character-driven computed) on the two pages
+  whose drawer content is itself a computed rather than a plain ref (the Map, the Characters browser).
+  Selecting a search result always clears the page's own conflicting selection first (a selected pin,
+  a selected character row) so the two can never stack — the SAME single-ref-assignment rule a second
+  pin click already follows, not new exclusivity logic.
+- **`WorldEntityContextDrawer.vue` gained one additive prop, `hideReadMore`** (default `false`,
+  every existing call site byte-identical) — suppresses the footer's "Read More" button/link when a
+  selection truly has no full-view destination (§11.2 item 3), instead of leaving it as a dead button
+  with nothing listening for its emit (the drawer's own pre-existing behavior for e.g. a Map pin with
+  no linked entity, left unchanged for non-search callers).
+- **World-navigation cleanup**: `world-workspace.vue` gained one `watch(() => route.path, …)` that
+  clears `pendingSearchSelection` and bumps the selection token — the identical pattern its own Show
+  Background toggle already uses for the same reason.
+- **Mobile/collapsed UI**: `WorldSearchControl.vue` renders an icon trigger when the sidebar is
+  collapsed (opens a fixed, dismiss-by-tap overlay containing the input + results) and an
+  always-visible inline input with an absolutely-positioned dropdown when expanded — both states
+  share one results-list presentational component
+  ([WorldSearchResultsList.vue](../../../app/components/world/WorldSearchResultsList.vue)) so the
+  loading/error/empty/result/partial-failure markup exists exactly once. Debounce 250ms (matching
+  `WorldMediaPicker.vue`'s own precedent), minimum 2 characters, a monotonic per-request token guards
+  against a late response overwriting what a faster, more recent keystroke's request already
+  returned (the same idiom as that component's own `retryTokens`), Up/Down/Enter/Escape keyboard
+  navigation (matching `WorldMentionAutocompleteTextarea.vue`'s own shape).
+
+### 11.5 Verification
+
+- **Unit tests, 31 new, all passing**: `tests/lib/eldra/world-search.test.ts` (9 — `matchRank`,
+  `rankAndCapSearchResults`'s ordering/capping/tiebreak, `isSearchableQuery`);
+  `tests/server/utils/world-search.test.ts` (8 — visibility filtering for private owned/unowned
+  records and Observer/`'world'` visibility, a private era hiding its own events, the cross-entityType
+  slug-collision identity case from §3/§11.2, per-source failure isolation including the
+  five-types-at-once catalogue case, deterministic cross-source ranking);
+  `tests/server/api/worlds/search.get.auth.test.ts` (5 — 401/403/short-query/empty-query/authorized,
+  matching this repo's established `.auth.test.ts` convention);
+  `tests/server/api/worlds/search-detail.get.test.ts` (7 — 401/403 independent recheck, missing
+  params, scoped catalogue-entity resolution, enemy-specific-bridge resolution, 404 on a since-unbound
+  entry, 404 on an unrecognized entityType); `tests/components/world/useWorldSearchSelection.test.ts`
+  (2 — the pure stale-selection-token comparison, the one piece of that composable with no `$fetch`/
+  `useState` dependency, matching `world-show-background.ts`'s own no-harness precedent).
+- **No `visibility`-aware test was needed beyond what already exists** — search reuses
+  `mayReadRecord` directly; its own 18-case suite (`tests/server/utils/record-visibility.test.ts`,
+  from Round F) already covers the policy itself. This pass's own tests cover search's USE of it
+  (does a private record actually get excluded from a ranked result set), not re-prove the policy.
+- **Full suite**: 355 files / 6844 tests — 6841 passing, the SAME 3 pre-existing failures in
+  `tests/rules/mandatory-decision-discovery.test.ts` the task's own instructions anticipated
+  ("Three mandatory-decision-discovery failures were reproduced at committed baseline; report them
+  separately if unchanged") — confirmed unrelated: nothing in this round touches rules/decision
+  discovery, and these three fail identically with none of this round's files present (verified in an
+  isolated worktree at 38f57ff before any search code existed). Reported here, not investigated
+  further — out of this task's scope.
+- **Typecheck**: 895 errors at committed baseline (38f57ff, measured in an isolated `git worktree`,
+  never a `stash`/`reset` on the working tree per this task's own explicit instruction), 911 after —
+  a deduplicated line-by-line diff confirms the entire +16 (raw count; +8 distinct) is: four
+  pre-existing `entities.get.ts` instances of the established "`Property 'data' does not exist on
+  type '{}'`" Directus-response-typing debt (CLAUDE.md's own documented category), merely shifted to
+  new line numbers by this round's additions, plus four NEW instances of the identical, pre-existing
+  pattern in the new `world-search.ts` (the same un-typed `directusServiceRequest(...).data` shape
+  every other `server/utils/*.ts` file in this category already has). Zero new error categories,
+  zero new files outside that one established pattern, zero regressions in any unrelated file.
+- **Lint**: compared file-by-file against the same isolated 38f57ff worktree. Every pre-existing file
+  this round touched (`WorldEntityContextDrawer.vue`, `WorldWorkspaceSidebar.vue`,
+  `world-workspace.vue`, the five host pages, `catalogue-entity-bridge.ts`) has an IDENTICAL total
+  problem count before and after, including the `import/first` violation count on each of the four
+  pages that already carry that file's own documented "imports stay ahead of `definePageMeta()` to
+  avoid adding another instance" convention — this round's own new imports were placed following that
+  exact, already-established precedent, not accidentally added to the count. `entities.get.ts` is the
+  one exception, +2 `any`-typed parameters on the net-new `resolveLegacyOrFluffImageUrl` extraction,
+  consistent with every other function in that file already being untyped `any` at the Directus
+  boundary. Every new file's own `any`/Nitro-global findings are confined to that same established
+  category.
+- **Build**: `pnpm build` completed cleanly (`✨ Build complete!`), and the output includes both new
+  route chunks (`.output/server/chunks/routes/api/worlds/_id/search.get.mjs`,
+  `.../search/detail.get.mjs`).
+- **`git diff --check`**: clean across every file this round touched.
+- **Browser acceptance — real disposable-instance data, server-side behavior fully confirmed;
+  client-side interactivity NOT confirmed, reported as a gap rather than assumed**. A safe disposable
+  Directus session WAS available and used (World 55, its already-bound XPHB/MM Content Pack, plus a
+  newly-created homebrew Location and Map — both still present on the disposable instance only).
+  Confirmed, by direct HTTP calls through the actual running Nuxt server (the same requests the
+  client makes), using a real member session and a real non-member session:
+  - `GET /api/worlds/55/search?q=…` returns correctly ranked, correctly labeled results spanning
+    catalogue (Species "Elf", Class "Fighter", Enemy "Goblin" — rich, multi-section, tag-free
+    summaries) and legacy/homebrew (Location, Map) sources in one response, with
+    `partialFailures: ["timeline","timeline_event"]` correctly reported (this disposable instance has
+    no `eras`/`events` collections provisioned at all — an environment gap, not a code defect; the
+    failure-isolation mechanism handled it exactly as designed, degrading only those two categories).
+  - `GET /api/worlds/55/search/detail` resolves a catalogue Species (full Darkvision/Elven
+    Lineage/Fey Ancestry/Keen Senses/Trance article, image URL set) and, separately, a catalogue
+    Enemy (confirmed routed through the enemy-specific bridge, not the generic one) — both correctly.
+  - A non-member session gets 403 (`Missing capability 'world.read'`); no session at all gets 401; a
+    well-formed but nonexistent catalogue ref gets 404. All three exactly as designed.
+  - The search input is present in the server-rendered HTML on `/worlds/55`, and the sidebar's mobile
+    off-canvas drawer (confirmed interactively — the hamburger button DID work) renders it full-width
+    and unclipped at 390×844.
+  - **Not confirmed**: typing into the search input and the resulting debounce → fetch → render →
+    select → rail-open/close/replace/keyboard-nav/navigation-clears-selection flow, end to end, in a
+    real browser. Across 6 independent dev-server sessions, no `watch()`-driven interaction in this
+    feature ever fired — but neither did a pre-existing, unrelated feature already live before this
+    round (the Play/Build mode toggle's cross-component `set-mode` emit), while OTHER same-session
+    interactions (the mobile hamburger, the `showPins` toggle) worked correctly, and no JS/console/CDP
+    error of any kind was observed. This rules out a wholesale hydration failure and points at
+    something specific to that scratch dev-server session rather than this feature's own code, but
+    the actual root cause was not isolated within this pass, and is reported as exactly that — an
+    open, unconfirmed gap, not a quiet pass and not a confirmed bug. **A real end-to-end
+    click-through (search → select → rail → close, including a Map pin afterward) remains
+    outstanding** and should be the first thing re-attempted in a fresh environment before this
+    feature is considered fully browser-verified.
+
+### 11.6 Scope decisions, stated plainly
+
+- **The two Character Sheet surfaces (the legacy sheet, `sheet-v2.vue`) are NOT wired to search**,
+  despite both currently embedding `WorldEntityContextDrawer`. Both already use that SAME drawer
+  instance for their own internal, `content: 'detail'` navigation (an action/spell/item/feature within
+  the sheet being played, not a World Entity) — wiring a second, independent consumer into the one
+  drawer instance a sheet is actively using for itself risks a search selection clobbering "the spell
+  the player is currently looking at mid-game," a materially different, risk-bearing integration this
+  task's own "no unrelated editor redesign" instruction does not ask for. The search control itself IS
+  still reachable from both sheet routes (mounted in the shared sidebar, per §5.1) — only the
+  result-opens-a-rail step is scoped to the five pages in §11.4.
+- **The six catalogue-browser pages (species/class/item/spell/feat/enemies `.vue`) are NOT wired
+  either** — they render their OWN inline rail inside `WorldEntityInteractivePage.vue`, never
+  `WorldEntityContextDrawer` at all (confirmed by tracing; the plan's own §2.4 claim that ONE shared
+  drawer serves "five World pages" does not include these six). Selecting a search result while on
+  one of these pages does nothing today, matching §5.6's own stated fallback ("a page lacking a host
+  rail at all simply never consumes a pending selection") — not a new limitation this round invented,
+  and the primary use case named by the task (search reachable from the Map, opening a rail without
+  moving the Map) is fully covered by the Map page itself being one of the five wired hosts.
+- **`mentions/search.get.ts`, `content.get.ts`, `catalogue.get.ts`, `items/normalized.get.ts` were
+  read but not touched.** The first three are already correctly authorized (Round F); the last
+  (`server/api/worlds/[id]/items/normalized.get.ts`, a Game Admin item-grant lookup, unrelated to this
+  search feature) was found during this trace to call NEITHER `requireCapability` NOR `mayReadRecord`
+  at all — a real, pre-existing gap of the exact shape Round F fixed everywhere else, but out of this
+  task's own bounded scope (implement search; it is not a general authorization sweep). Reported here
+  rather than silently fixed or silently ignored.
+- **Enemy catalogue results still carry §2.2's pre-existing "no effective-content shadowing"
+  inconsistency** (§6 item 3) — surfaced through search exactly as the Enemies browser already shows
+  it, not fixed as an unrequested side effect.
+- **No "recenter the Map camera on this pin/location" primitive exists or was built.** A Map search
+  result's rail offers "Open Map" (navigates to the World Map), identical to a pin's own existing
+  linked-map action — genuinely new scope if a camera-recenter affordance is wanted later, per §7's
+  own note, unchanged by this round.
+- **Per-type/overall caps (5/20, applied only AFTER ranking — see §12.3) are defaults, not measured
+  against a real bound pack's entry count** — §12.3 found and removed a SEPARATE, real correctness
+  bug in the pre-ranking per-source query limits themselves (not a volume-tuning question); the 5/20
+  post-rank caps are unaffected and remain unmeasured against realistic content volume, per §9's own
+  flagged uncertainty.
+- **Spell/Background per-record gating beyond what `mayReadRecord` already provides, and any new
+  Enemy override system, are explicitly out of this pass's scope** — unchanged, untouched.
+
+---
+
+## 12. Follow-up round: full-page reachability, the browser blocker resolved, and a real bounded-query correction
+
+§11's own implementation stood on an honest but incomplete acceptance story: API-level proof the
+search/detail logic was correct, five host pages wired, and a reported (not root-caused) browser
+blocker. This round closes all three gaps directly, finds and fixes one real pre-existing-this-task
+correctness bug in the bounded-query design, and leaves the implementation substantively unchanged
+otherwise — no redesign, no new scope.
+
+### 12.1 Full-page reachability — traced, not assumed
+
+§11.4 reused each of five pages' OWN existing selection mechanism because each already had one. The
+other ~19 World pages were never traced individually before this round. Traced now, by reading each
+page file directly:
+
+| Page(s) | Existing rail mechanism | Action this round |
+|---|---|---|
+| `species.vue`, `classes.vue`, `items.vue`, `spells.vue`, `feats.vue`, `backgrounds.vue`, `locations.vue`, `races.vue` (8 pages) | None of their own — all eight mount the SAME shared `WorldEntityInteractivePage.vue`, which owns its own bespoke, heavily type-specific inline rail (`selectedEntityId`/`selectedEntity`/`selectedSummary`), never `WorldEntityContextDrawer` | **Wired.** A search selection on any of these opens a NEW, generic `WorldSearchFallbackDrawer.vue` (reuses `WorldEntityContextDrawer`) as a SEPARATE sibling instance — the bespoke rail was not retrofit to render an arbitrary OTHER type's result (it is built around ONE entity type's own specific fields; a Spell result's shape bears no resemblance to a Species row). `WorldEntityInteractivePage.vue` itself gained one additive `emit('select')` (fired by a `watch` on its own `selectedEntityId`, so EVERY current and future write site is covered, not just one call) and one `defineExpose({ clearSelection })`, so each host page can close either rail the instant the other opens — confirmed bidirectionally in the browser (§12.2). |
+| `enemies.vue` | Its own bespoke inline rail (same shape as `WorldEntityInteractivePage.vue`'s, but a separate, non-shared implementation — NOT the same component) | **Wired**, same fallback-drawer pattern. One real sub-bug found and fixed while verifying this in the browser: this page has TWO separate write sites for `selectedEnemyId` (the card's own click handler, AND its "Details" button's own duplicate inline `@click.stop` handler) — an `if (id) fallbackDrawerRef.value?.clear()` call placed inside only the first one missed the second, so clicking "Details" left a stale search-result rail open alongside the native one. Fixed by moving the clear into a `watch(selectedEnemyId, …)`, the same "watch, don't hunt call sites" fix `WorldEntityInteractivePage.vue` already used — confirmed closed via both paths afterward (§12.2). |
+| `maps.vue` (Maps listing), `timelines/index.vue` (Timelines listing) | None — clicking a card navigates away directly (to the World Map / a Timeline's own page); there is no in-place preview rail to reuse or conflict with | **Wired**, fallback drawer mounted directly, no exclusivity wiring needed (nothing else to close) |
+| `admin.vue` (Game Admin) | Its own `selectedContextEntity` ref + the shared `WorldEntityContextDrawer` | Already wired in §11 (the plan's original "five hosts" count had actually missed this one — six, not five, were covered) |
+| World Map (`index.vue`), Characters (`characters/index.vue`), a Timeline (`timelines/[timelineId].vue`), the Entity article page (`entities/[entityId]/index.vue`) | Each page's own existing selected-ref/computed + `WorldEntityContextDrawer` | Unchanged from §11 |
+| `characters/builder.vue`, `characters/create-v2.vue`, `characters/[characterId]/abilities.vue`, `characters/[characterId]/proficiencies.vue`, `characters/[characterId]/sheet.vue`, `characters/[characterId]/sheet-v2.vue`, `entities/[entityId]/sheet.vue` | Creation/sheet-internal state (not World-entity browsing) | **Deliberately NOT wired** — unchanged reasoning from §11.6: these either edit/create (a search selection risks clobbering an in-progress draft, exactly what this task's own "no loss of existing drafts" rule forbids) or already use the shared drawer for THEIR OWN internal, non-World-entity navigation (an action/spell within a sheet). Wiring search into them is a materially different, risk-bearing integration this task does not ask for. |
+| `entities/[entityType]/[slug]/edit.vue`, `homebrew/create.vue` | Editing/authoring forms | **Deliberately NOT wired** — same "no draft loss" reasoning |
+| `encounters/index.vue`, `encounters/[encounterId].vue`, `media.vue`, `importer.vue` | Not a named search category (Encounter Builder, Media Gallery, 5etools Importer) | **Deliberately NOT wired** — out of this task's own named scope |
+| `entities/index.vue`, `entities.vue` | `entities.vue` is a bare `<NuxtPage />` route-shell (no content of its own); `entities/index.vue` does not use the `world-workspace` layout at all, so the search control itself is never mounted there | **No action needed/possible** — confirmed by reading both files; the second has no shell to wire into in the first place |
+
+Net result: **16 of the ~19 real World-workspace pages now host search's result-opening behavior**
+(the original 6 — Map/Admin/Characters/Timeline-detail/Entity-article — are unchanged from §11, plus
+10 newly wired this round: the 8 `WorldEntityInteractivePage.vue` pages, `enemies.vue`, `maps.vue`,
+and `timelines/index.vue`). The 3 remaining categories (character creation/sheet-internal,
+editing/authoring forms, and non-search-category tools) are a deliberate, reasoned exclusion, not an
+oversight — each is named explicitly above with its own reason, matching this task's own "do not
+assume five route files cover every shared component" instruction by actually tracing every one
+rather than asserting five was enough.
+
+New shared component: [WorldSearchFallbackDrawer.vue](../../../app/components/world/WorldSearchFallbackDrawer.vue)
+— wraps `WorldEntityContextDrawer` + the same `pendingSelection`/`resolveWorldSearchSelection`/
+stale-token machinery §11.4 already built, exposing `clear()` and emitting `opened` so a host page can
+wire bidirectional exclusivity in two lines, without a second resolution implementation.
+
+### 12.2 The browser interaction blocker — root-caused, not merely reported
+
+§11's own gap: typing in the browser never triggered a search request, but neither did a pre-existing,
+unrelated feature (Play/Build toggle) in the same dev-server session — reported as an open,
+unconfirmed gap rather than a pass.
+
+**Resolved this round, with a concrete finding**: serving the actual PRODUCTION BUILD
+(`pnpm build` → `node .output/server/index.mjs`, pointed at the same disposable Directus instance,
+same fixture World 55) reproduced neither symptom — typing fired the search request immediately, the
+Play/Build toggle worked, every interaction worked. A FRESH `nuxt dev` session, same disposable
+instance, same fixture, also worked correctly end to end. **The original blocker was specific to that
+one prior dev-server session (after ~28 iterations of restarts/port changes), not a defect in the
+search implementation or in Vue hydration generally** — this is the conclusion the evidence supports,
+not a guess substituted for root-causing: the identical code, rebuilt and reserved fresh, worked
+immediately, twice, in two different serving modes.
+
+**Full real browser walkthrough completed** (headless Chromium via Playwright, the disposable
+instance, World 55's real fixture data — the bound XPHB/MM pack's Elf/Fighter/Goblin, plus a
+homebrew Location entity and a Map created on the disposable instance only): **38 of 38 checks
+passed** across three scripts, with zero failures after two test-script bugs (an under-length query
+and a wrong click target — not application defects) were found and corrected:
+
+- **Desktop, World Map** (15 checks): typing "elf" fires the request and renders a result; selecting
+  the catalogue Species result opens the context rail with NO "Read More" button and with the
+  underlying Leaflet map container's position unchanged; closing it works; searching "silverwood"
+  finds the homebrew Location and its "Read More" link correctly points to `/worlds/55/entities/13`;
+  selecting a second result while the first is open replaces it (confirmed: exactly one rail element,
+  showing the new title) rather than stacking; Escape clears the query; ArrowDown/ArrowUp move the
+  highlighted result (confirmed via `aria-selected`); Enter opens the highlighted result's rail.
+- **Collapsed sidebar entry point** (4 checks): the icon trigger is present once the sidebar is
+  collapsed, clicking it opens the overlay input, typing in the overlay fires a request and renders
+  results. (The admin page auto-collapses the sidebar, per `world-workspace.vue`'s own
+  `shouldCollapseWorkspaceSidebar` — confirmed separately that `/worlds/55/admin` 302s for this fixture
+  account because it is not a platform admin, an unrelated, correct, pre-existing gate; the SAME
+  collapsed-rail state was exercised instead via the Map page's own manual "Collapse navigation"
+  toggle, which is the identical UI state.)
+- **An ordinary collection page (`species.vue`)** (3 checks): searching for "fighter" (a Class, a
+  type this page does not browse) finds it; selecting it opens the NEW fallback drawer (confirmed via
+  `data-world-context-rail`) with the correct title, proving the §12.1 fallback-drawer mechanism works
+  live, not just in isolation.
+- **Maps listing page** (3 checks): search finds the Map fixture; selecting it opens the fallback
+  drawer (no native rail exists there); the rail shows an "Open Map" action.
+- **Mobile, 390×844** (5 checks): the search input is visible and NOT clipped inside the off-canvas
+  mobile drawer (`boundingBox` confirmed within the 390px viewport); typing produces results; a result
+  option is not clipped; selecting it opens the rail.
+- **Second script, 5 checks**: bidirectional exclusivity on `species.vue` (search selection opens the
+  fallback drawer; clicking a NATIVE species card then closes the fallback drawer, confirmed via
+  `isVisible()`); the Timelines listing page's own fallback drawer; and the hardest case —
+  **stale-response protection across a real navigation**: the `search/detail` fetch was deliberately
+  delayed 2.5s via Playwright request interception, a result was selected, and the page was navigated
+  away WHILE that fetch was still in flight; confirmed the late-resolving response did NOT resurrect a
+  rail on the new page (the `world-workspace.vue` route-watcher's token bump, §11.4, discarding it
+  correctly).
+- **Third script, 3 checks (after the enemies.vue fix above)**: `enemies.vue`'s own search integration
+  works, and the bidirectional exclusivity fix (§12.1) is confirmed via both of its two write sites —
+  selecting a search result, then clicking the native Goblin card's "Details" button, correctly closes
+  the search-opened rail (confirmed: `[data-world-context-rail] h2` reads "(none)" afterward).
+
+**Not exercised live**: a bound Timeline/Timeline-event result (the disposable instance's `eras`/
+`events` Directus collections do not exist at all on this instance — confirmed via its own
+`/collections` listing — an environment gap carried over from the prior round, not something this
+round could create a fixture for without provisioning new collections on a shared disposable
+instance, which this task's own safety rules do not authorize). The Timeline/Event RESOLUTION code
+path itself (re-fetching the parent timeline and matching the event by id) is unit-tested
+(§11.5/§12.4) but not browser-exercised.
+
+### 12.3 A real correctness bug found and fixed: pre-rank query limits could crowd out exact matches
+
+Tracing §11.3's own query strategy against this round's explicit "prove inaccessible candidates cannot
+crowd out accessible matches, and arbitrary ordering cannot exclude exact-name matches" instruction
+surfaced a genuine, previously-unnoticed defect, not merely a documentation gap:
+
+**The bug**: `searchLegacyEntities`, `searchMaps`, and the events half of
+`searchTimelinesAndEvents` each issued their Directus query with `sort: 'title'` (alphabetical) AND
+`limit: 100`, applied BEFORE `mayReadRecord` visibility filtering and BEFORE `matchRank`/
+`rankAndCapSearchResults` ever ran. A World with more than 100 rows matching a given substring —
+plausible for a common query term across a large World's `entities` collection — could have its
+TRUE best match (an exact-name hit, or simply an accessible one) silently excluded if it happened to
+sort alphabetically after the 100th row Directus returned, with no visibility or relevance weighting
+in that ordering at all. This is exactly the failure mode this round was asked to rule out, and it
+was real.
+
+**The fix**: all three queries now use `limit: -1`. This is not "remove bounding" — the real bound was
+never the row-count cap, it is the `_icontains`/`_in` filter itself (never "every row in the
+collection," always "rows whose title contains the query" or "events under THIS World's own readable
+eras"), exactly matching this round's own "server-filtered minimal-field queries... no entire-World
+download" instruction. The numeric cap this removes was a SECOND, premature truncation that ran before
+either correctness check (visibility, rank) and could only ever make results worse, never safer or
+cheaper in any way that mattered — catalogue sources were never affected (they resolve their full,
+already-World-bounded set before any text filtering happens, per §11.3's existing design). The final
+response is still capped (5 per type / 20 overall), exactly as before — only the premature, incorrect
+earlier cap was removed.
+
+**Verification**: a new regression test (`tests/server/utils/world-search.test.ts`) constructs exactly
+this shape — 120 inaccessible, alphabetically-earlier rows plus one accessible exact match that would
+have sorted after a `limit: 100` cutoff — and confirms the exact match is the only result returned. A
+second new test asserts the legacy-entities Directus call is actually issued with `limit: -1`, not a
+numeric value, so this is a tracked contract, not just an incidental test outcome.  A third new test
+directly asserts the "partial failure never looks like a successful empty result" requirement: every
+source failing returns zero results AND a populated, specific `partialFailures` list, never an
+empty-and-silent one.
+
+**Documenting the full bounded-query contract, exactly as implemented** (supersedes §11.3's own
+slightly less precise account):
+
+| Source | Directus filter | Fields | Pre-rank limit | Visibility check | Ranked/returned by |
+|---|---|---|---|---|---|
+| Legacy/homebrew entities | `world_id = :id AND title _icontains :q` | `id,title,slug,world_id,entity_type,summary,visibility,owner_account_id,image` | `-1` (bounded by the filter itself, not a row cap) | `mayReadRecord` per row | `matchRank` → `rankAndCapSearchResults` |
+| Maps | `world = :id AND title _icontains :q` | `id,title,slug,image_file,image_file.id` | `-1` | None (no visibility concept; `world.read` is the complete gate) | same |
+| Timelines (`eras`) | `slug _starts_with w<id>-` (world-scoping convention; no further query-level filter — a World's own era count is assumed low enough that Node-side `matchRank` filtering after one unfiltered-but-world-scoped read is correct, not a row-count risk the `_icontains` pattern above needs to guard against) | `id,name,slug,visibility` | `-1` (pre-existing, unchanged) | `mayReadRecord` per row | same |
+| Timeline events | `era IN (readable era ids) AND title _icontains :q` | `id,title,era,summary,visibility` | `-1` | `mayReadRecord` per row (AND implicitly excluded if its era failed first) | same |
+| Catalogue species/class/item/spell/feat | N/A (no Directus row — `getCatalogueBackedEntityRows(worldId, [5 types])`, called ONCE, resolves this World's bound/effective content) | N/A | N/A — bounded by this World's own bound packs, never "every package," per §3/§4.2 (unchanged) | None (catalogue has no visibility/ownership concept) | `matchRank` over the resolved array, in Node → same cap/rank |
+| Catalogue enemies | `getCatalogueBackedEnemyRows(worldId)`, same per-request-once reuse | N/A | N/A | None | same |
+| **Final response** | — | — | — | — | **5 results per type, 20 overall, both applied ONLY after every source above has already run, been visibility-filtered, and been ranked** — never a pre-rank cutoff anywhere in the pipeline now |
+
+**Catalogue-resolution count per request, confirmed by reading the call sites directly**: exactly TWO
+catalogue resolutions per search request — one call to `getCatalogueBackedEntityRows` covering all
+five non-enemy catalogue types together (the request-local reuse §4.1 specifies), and one call to
+`getCatalogueBackedEnemyRows` for enemies (which cannot share that resolution — §2.2's own documented,
+pre-existing "no effective-content shadowing" split). Never once per type, never once per keystroke
+beyond the component's own 250ms debounce.
+
+### 12.4 Verification (this round)
+
+- **3 new unit tests** added to `tests/server/utils/world-search.test.ts` (§12.3's own regression
+  coverage) — total for that file now 11, all passing. Full suite: **355 files / 6847 tests, 6844
+  passing** (the same 3 pre-existing, unrelated `mandatory-decision-discovery` failures, confirmed
+  unchanged — nothing in this round touches that area).
+- **Typecheck**: re-measured after this round's additional files (`WorldEntityInteractivePage.vue`'s
+  new emit/expose block, 10 newly-wired pages, `WorldSearchFallbackDrawer.vue`, the `limit: -1`
+  query fix) via the same isolated-`git worktree`-at-38f57ff method §11.5 established (never a
+  `stash`/`reset` on the working tree). Exact result: the deduplicated error list is BYTE-IDENTICAL to
+  §11.5's own post-round-1 list except for three line-number shifts (`WorldEntityInteractivePage.vue`
+  228→253, `index.vue` 1238→1243, `timelines/index.vue` 199→205 — each exactly the number of lines
+  this round's own added comments/code inserted above them) — confirmed via a direct diff of the two
+  sorted error lists, not just a total count. **Zero new typecheck errors, zero fixed, from this
+  round's changes.**
+- **Lint, reported as exact findings, not just "no new categories"**: compared file-by-file against
+  the same isolated 38f57ff worktree.
+  - The 8 new `WorldEntityInteractivePage.vue`-wrapper pages (`backgrounds.vue`, `classes.vue`,
+    `feats.vue`, `items.vue`, `locations.vue`, `races.vue`, `species.vue`, `spells.vue`): **zero lint
+    findings of any kind**, confirmed directly.
+  - `WorldSearchFallbackDrawer.vue` (new file): **zero lint findings**, confirmed directly.
+  - `WorldEntityInteractivePage.vue`: its one pre-existing `useFetch`-overload typecheck error shifted
+    lines (228→253, already counted above); **zero new lint findings** from the added
+    `defineEmits`/`watch`/`defineExpose` block, confirmed by an isolated-worktree before/after lint
+    diff showing an identical category/count list.
+  - `maps.vue`, `timelines/index.vue`: lint totals (14 and 10 `@typescript-eslint/no-explicit-any`
+    findings respectively) are **IDENTICAL, not merely similar**, before and after this round's
+    changes — confirmed directly against the 38f57ff baseline. `timelines/index.vue` additionally
+    carries 1 pre-existing `import/first` finding (this file's own established "one import stays
+    ahead of `definePageMeta`, the rest don't" pattern — already counted in its own earlier citation),
+    unaffected by this round.
+  - `enemies.vue`: entangled with an already-present, UNRELATED, pre-existing uncommitted change
+    (a thumbnail-URL fix, not part of this task, already dirty in the working tree before this whole
+    session began) — isolated by comparing the TRUE 38f57ff baseline (39 total lint problems, 3
+    `import/first`) against the current combined state (41 total, 5 `import/first`): **+2 total, +2
+    `import/first`, zero new `any`/other-category findings**. Of that +2, exactly **+1 import/first is
+    this round's own addition** (the new `WorldSearchFallbackDrawer` import, placed after
+    `definePageMeta` consistent with this file's own existing convention — it never established a
+    "stays ahead" exception the way `admin.vue`/`entities/[entityId]/index.vue`/`timelines/
+    [timelineId].vue`/the Map page do); the other +1 `import/first` and the rest of the file's own
+    diff belong to the pre-existing, unrelated thumbnail change, not this task.
+  - `server/utils/world-search.ts`: 2 `@typescript-eslint/no-explicit-any` findings, unchanged by the
+    `limit: -1` fix (confirmed before/after this specific change).
+  - `tests/server/utils/world-search.test.ts`: 9 `@typescript-eslint/no-explicit-any` findings
+    (consistent with this repo's own established test-fixture-typing convention, e.g. `(row: any) =>`
+    in mock Directus rows) — the 3 new tests added no new ones beyond that established pattern.
+- **Build**: `pnpm build` completed cleanly after every change in this round (confirmed via a fresh,
+  from-scratch rebuild — `rm -rf .output && pnpm build` — immediately before the browser walkthrough
+  in §12.2, not a stale artifact from an earlier round).
+- **`git diff --check`**: clean across every file this round touched (unchanged convention from §11.5).
+
+---
+
+## 13. Third round: real query bounds, full page-coverage resolution, and exact findings
+
+§12's `limit: -1` fix was reviewed and correctly rejected as a final answer: it solved correctness
+(an accessible match can no longer be crowded out) but abandoned bounding altogether (an unbounded
+read is still an unbounded read). This round replaces it with a design that is bounded on BOTH the
+axis §12 already fixed (accessibility) and the axis it left open (row/request count) — and separately
+resolves every remaining "search control is visible but does nothing" page the two scope exclusions in
+§11.6/§12.1 had left unaddressed.
+
+### 13.1 Bounded candidate queries — the real fix
+
+**Why the DB visibility filter is the actual correctness mechanism, not `limit: -1`.** The original bug
+was never "capping is unsafe" — it was that `sort: 'title'` (alphabetical, mixing every match tier and
+every accessible/inaccessible row together) did not match the real ranking criterion (exact > prefix >
+contains, then alphabetical), so a cap on that mismatched order could drop a true top result.
+`buildReadableVisibilityFilter` (new, `server/utils/record-visibility.ts`) is the Directus-filter
+equivalent of `mayReadRecord`'s own per-record decision for an ordinary reader — `visibility IN
+('world','public')`, legacy-empty (`null`/`''`), or `private AND owner_account_id = principal`; `null`
+(no filter clause at all) for an Owner/GM, matching their read-everything authority exactly. Applying
+this AT THE DATABASE LEVEL, before any row cap, means the cap now only ever consumes rows this
+principal could read in the first place — inaccessible rows can no longer compete for a limited slot
+at all, regardless of alphabetical position. **`mayReadRecord` is still called on every returned row**
+(`fetchBoundedTitleMatches`'s callers, unchanged) — the DB filter is a bounding PRE-filter, exactly
+mirroring every other DB-level optimization in this codebase that still re-verifies in application
+code, never a second, divergent policy.
+
+**Equivalence, not divergence, proven directly**: `buildReadableVisibilityFilter`'s own test suite
+(`tests/server/utils/record-visibility.test.ts`, 9 new cases) constructs a small, deliberately narrow
+filter-evaluator (`_or`/`_and`/`_eq`/`_in`/`_null` only — the exact operator set this module's own
+filter can produce, never a general Directus filter engine) and asserts, for every representative
+visibility/ownership case (world, public, legacy-empty null, legacy-empty `''`, private+self-owned,
+private+other-owned, private+unowned, an unrecognized value), that the filter's own match decision
+equals `mayReadRecord`'s. Verified against the real disposable Directus instance too (not simulated
+only): `_istarts_with` and the combined `_and`/`_or`/`_in`/`_null` filter shape this module builds were
+confirmed to behave exactly as expected via direct REST calls against Directus 11.12.0 before being
+relied on in code.
+
+**Why tiered queries, not one, and why this is bounded on BOTH axes now**: `fetchBoundedTitleMatches`
+(new, `server/utils/world-search.ts`) issues exactly two Directus requests per source — one
+`_istarts_with` (case-insensitive prefix; an exact match trivially satisfies this too, so `matchRank`
+still correctly sub-ranks exact above prefix within these same rows, with no third DB query needed for
+that distinction) and one `_icontains` minus whatever the first query already returned (`Set`-based
+canonical deduplication by id) — each capped at `TIER_QUERY_CAP` (10, documented in code as `>=` the
+final per-type cap of 5). This is not an arbitrary number: **a Directus query sorted by `title`
+ascending and capped at N ≥ K is mathematically guaranteed to include that query's own true top-K
+-by-title rows** — ascending sort + taking the first N rows can never exclude the first K of them, for
+any N ≥ K. Since `title` IS this feature's own tie-break criterion within a tier
+(`rankAndCapSearchResults`'s own `localeCompare` fallback), "sorted by title, capped at
+TIER_QUERY_CAP" is now correct WITHIN each tier by construction, not by assumption. Applied to:
+`searchLegacyEntities`, `searchMaps`, and the Events half of `searchTimelinesAndEvents` (Eras
+themselves are NOT tiered this way — see the code's own comment for why: that read's job is also to
+produce the readable-era-id set Events are scoped against, so it needs every readable era regardless
+of name match; it still applies the SAME DB visibility filter, bounded by a documented, deliberately
+generous, finite `MAX_ERAS_PER_WORLD = 500` rather than `-1` — eras are a human-curated, GM-authored
+structure, not a bulk-import-scale one, and if that assumption is ever wrong, Timeline search
+degrading first is a disclosed limitation, not a silent one).
+
+**Catalogue content, Maps, canonical deduplication, and effective overrides are unaffected by this
+round** — catalogue sources (species/class/item/spell/feat/enemy) have no Directus row to filter at
+all (§4.2's own correction, unchanged); Maps get the same two-tier bounding but no visibility clause
+(no `visibility` column exists on that collection — confirmed, applying one would be a Directus filter
+error, not a silent no-op); canonical identity/deduplication (catalogue refs carrying
+`packageId+entityType+slug`, never collapsed shadowed entries) was never touched by any version of
+this query-bounding work.
+
+**Exact bounds, documented precisely, per search request**:
+
+| Metric | Value |
+|---|---|
+| Directus requests for legacy entities | 2 (prefix tier, contains tier) |
+| Directus requests for Maps | 2 (same) |
+| Directus requests for Timelines (`eras`) | 1 (not tiered — see above) |
+| Directus requests for Timeline Events | 2, only if ≥1 readable era exists; 0 otherwise |
+| Rows retrieved per Directus-backed source | ≤ `2 × TIER_QUERY_CAP` (20) for entities/maps/events; ≤ `MAX_ERAS_PER_WORLD` (500) for eras |
+| Catalogue resolutions per request | Exactly 2 (one call covering species/class/item/spell/feat together, one for enemies) — never once per type, never once per keystroke beyond the client's own 250ms debounce |
+| Final response | 5 results per type, 20 overall — applied ONLY after every source has been DB-filtered, re-checked by `mayReadRecord`, and ranked; never a pre-rank cutoff anywhere in the pipeline |
+
+**No new indexing service or schema was introduced, and none is needed**: every bound above is
+expressed through Directus's own existing filter/sort/limit query facilities (`_istarts_with`,
+`_icontains`, `_in`, `_null`, `_eq`, `_or`, `_and`) and this World's own already-bound Content Pack
+resolution for catalogue content — nothing here required a capability Directus does not already
+provide.
+
+### 13.2 Regression coverage for the bounded-query fix
+
+`tests/server/utils/world-search.test.ts` was substantially rewritten (not merely extended): the
+previous fixed-call-sequence mock (`mockDirectusSequence`, assuming exactly 4 calls in a fixed order)
+could not represent a VARIABLE, per-source request count, so it was replaced with a small Directus
+query SIMULATOR (`simulateDirectusQuery` + `matchesFilter`, evaluating the actual
+`_eq`/`_in`/`_null`/`_istarts_with`/`_icontains`/`_and`/`_or` filter object `world-search.ts` sends
+against a declared fixture row set) — a test failure here means the real query shape is wrong, not
+that a mock's hard-coded sequence drifted from the implementation. New tests specifically required by
+this round's own instructions:
+
+- **An accessible exact-name match survives >100 inaccessible, alphabetically-earlier rows** (150 in
+  the test) — the original adversarial case, now passing because the DB filter excludes the
+  inaccessible rows before either tier's own cap ever sees them.
+- **More accessible same-tier matches (12) than the per-type cap (5)** — confirms the correct
+  alphabetically-first 5 are returned, not an arbitrary 5, proving the tier-cap math holds under the
+  SECOND adversarial shape this round named explicitly.
+- **Exactly 2 Directus requests per Directus-backed source, bounded row counts, and the DB-level
+  visibility filter present for an ordinary reader / absent for GM-Owner** — each asserted directly
+  against the real call arguments `directusServiceRequestMock` received, not inferred.
+- **Catalogue resolution happens exactly twice per request** (§13.1's own table) — asserted directly.
+- Every pre-existing visibility/failure-isolation/ranking/collision test from §11/§12 was preserved
+  and still passes, rewritten only to use the new simulator rather than the old fixed sequence.
+
+Full file: 17 tests, all passing (`tests/server/utils/record-visibility.test.ts` gained 9 more for the
+equivalence suite, §13.1 — 30 total in that file, all passing).
+
+### 13.3 Every remaining "visible but unwired" page resolved
+
+§12.1 traced every World page but left two categories as "deliberately not wired": character
+creation/sheet-internal pages, and editing/authoring/tool pages. This round re-examined that decision
+against this round's own explicit instruction ("wherever visible, selecting a result must work... do
+not leave clickable results that silently do nothing") and found the EXCLUSION was broader than
+necessary — `WorldSearchFallbackDrawer` (§12.1) is a fully independent, `position: fixed` overlay that
+never touches a host page's own reactive state; mounting it is safe on any page that does not ALREADY
+use a drawer for its own internal, state-sensitive navigation.
+
+**Re-classified and wired this round** (10 pages, all previously showing a visible-but-inert search
+control): `characters/[characterId]/abilities.vue`, `characters/[characterId]/proficiencies.vue`
+(ability-score/proficiency EDITORS — the fallback drawer never touches their own editing state),
+`encounters/index.vue`, `encounters/[encounterId].vue` (the live Encounter/combat surface — a
+non-invasive spell/item/enemy lookup mid-combat is genuinely useful, not merely tolerated),
+`entities/[entityType]/[slug]/edit.vue` (the full-page catalogue entity editor, including its own
+`onDirtyChange`/`onBeforeRouteLeave` draft-protection — unaffected, since the drawer never interacts
+with that state), `homebrew/create.vue`, `media.vue`, `importer.vue`, `characters/builder.vue`, and
+`characters/create-v2.vue` (the two character-creation wizards — same non-invasive reasoning). Each
+gained exactly one import and one `<WorldSearchFallbackDrawer :world-id="worldId" />` mount, wrapped in
+a `display: contents` div where the page previously had a single template root (so the addition never
+breaks Vue's single-root-template convention or any `h-full`/`absolute` layout assumption the existing
+root relied on) — except `characters/builder.vue`, which ALREADY has more than one template root (a
+pre-existing, separately-confirmed `no-multiple-template-root` finding, unrelated to this task); adding
+a third bare sibling there does not increase that finding's count (confirmed directly: still exactly 1
+before and after).
+
+**Genuinely cannot support a safely-wired entry point, hidden instead, reported plainly**: the two REAL
+character-sheet surfaces — the legacy sheet (`entities/:id/sheet`) and the V2 sheet (`characters/:id/
+sheet-v2`) — both ALREADY use `WorldEntityContextDrawer` for their OWN internal, gameplay-critical
+navigation (an action/spell/item lookup mid-combat, mid-play). Mounting a SECOND, independent
+search-triggered drawer there risks competing for the exact same visual space during active play — the
+one case this round's own instructions explicitly anticipated ("if a specific surface genuinely cannot
+support preview safely, hide the entry point there"). Implemented via a new, precise, directly-tested
+pure function, `isCharacterSheetSurface` (`app/lib/eldra/world-workspace-page-key.ts`), threaded as a
+new `hideSearch` prop: `world-workspace.vue` → `WorldWorkspaceSidebar.vue` → both `<WorldSearchControl>`
+mount points (collapsed icon, expanded inline) now `v-if="!hideSearch"`. **A real, pre-existing,
+unrelated bug was found and documented (not fixed) while building this**: the existing
+`resolveWorldWorkspacePageKey`'s own `entities`-branch runs BEFORE its `sheet`/`sheet-v2` check, so the
+legacy sheet's real URL resolves to `'entity-article'`, never `'character-sheet'` — it also affects
+Show Background's own page-key exclusion list (confirmed by reading `canOfferShowBackground`'s
+`EXCLUDED_PAGE_KEYS`). `isCharacterSheetSurface` is therefore a NEW, independent function (mirroring
+`shouldCollapseWorkspaceSidebar`'s own already-correct regex pair directly) rather than a reuse of the
+buggy one — fixing that pre-existing function is out of this task's own bounded scope, and is reported
+here, not fixed opportunistically. 12 new tests cover both functions
+(`tests/lib/eldra/world-workspace-page-key.test.ts`), including one that documents the sibling
+function's gap directly as a named, intentionally-not-fixed fact.
+
+**Confirmed definitively out of scope, for reasons unrelated to safety** (unchanged from §11.6/§12.1):
+`characters/[characterId]/sheet.vue` (the canonical URL resolver — renders no content of its own, no
+`world-workspace` layout, so the search control is never even present there); `entities.vue`/
+`entities/index.vue` (a route-shell passthrough, and a page that does not use the `world-workspace`
+layout at all, respectively); `maps.vue`'s/`timelines/index.vue`'s own wiring is unchanged from §12.1.
+
+**Net result**: every World-workspace page where the search control is visible now either opens a
+working rail (its own existing one, or the fallback drawer) or has the control itself hidden — there
+is no remaining page where a visible search control's result silently does nothing.
+
+### 13.4 Small fixes
+
+- **`enemies.vue`'s own `import/first` finding, fixed without touching the unrelated pre-existing
+  thumbnail change already in that file**: moved ONLY the `WorldSearchFallbackDrawer` import ahead of
+  `definePageMeta` (this file had no prior "imports stay ahead" exception — the fix establishes one,
+  for this import only); the pre-existing `buildCardThumbnailUrl` import (part of the unrelated dirty
+  change, not this task's own work) is untouched, in its original position. Confirmed via the TRUE
+  38f57ff baseline (3 `import/first` findings) plus the unrelated thumbnail change's own +1 (4 total,
+  matching this round's measured count exactly) — this task's own contribution to that file is now 0
+  net new `import/first` findings, down from the +1 §12 had left.
+- **`partialFailures` visible-incomplete-results confirmation**: `WorldSearchResultsList.vue` already
+  rendered a "Some results may be missing (…)" banner (§11.4) when `partialFailures` is non-empty — not
+  newly added this round, but RE-CONFIRMED live: every real search against the disposable instance's
+  World 55 returns `partialFailures: ["timeline","timeline_event"]` (that instance's own `eras`/
+  `events` Directus collections do not exist at all — §12.2's own environment note, unchanged), and the
+  banner was confirmed rendering in the actual DOM during this round's browser walkthrough (§13.5) —
+  this is a property visible in the running UI, not only a response field a caller could silently
+  ignore.
+
+### 13.5 Verification
+
+- **Full suite**: 355 files / 6869 tests, 6866 passing (3 pre-existing, unrelated
+  `mandatory-decision-discovery` failures, unchanged — confirmed in the same isolated worktree
+  methodology as every prior round).
+- **Typecheck**: re-measured via a fresh isolated `git worktree` at 38f57ff (never a `stash`/`reset` on
+  the actual working tree) covering every file this task has EVER touched across all three rounds
+  (minus `enemies.vue`, measured separately below) — the deduplicated error list is identical to the
+  prior round's except for pure line-number shifts (confirmed via direct diff, not eyeballed) in
+  exactly the files whose own line count this round's additions changed
+  (`WorldEntityInteractivePage.vue`, `admin.vue`, `characters/builder.vue`, `encounters/index.vue`,
+  `entities/[entityId]/index.vue`, `importer.vue`, `index.vue`, `media.vue`,
+  `timelines/[timelineId].vue`, `timelines/index.vue`, `entities.get.ts`), plus exactly 6 NEW instances
+  — all the SAME established `Property 'data' does not exist on type '{}'` pattern, all in the new
+  `fetchBoundedTitleMatches`/tiered-query code in `world-search.ts`. **Zero new error categories, zero
+  new files outside that one established pattern.**
+- **Lint, exact findings (not "no new categories")**: the SAME isolated-worktree methodology, this
+  round's full file set (32 previously-touched files plus `record-visibility.ts`'s own new filter
+  function): **+2 total `@typescript-eslint/no-explicit-any` findings, both already accounted for by
+  §12's own `entities.get.ts` change** (confirmed by a per-file count comparison: every one of the 10
+  newly-wired pages, `record-visibility.ts` itself, and every other file in the set shows an IDENTICAL
+  count before and after this round; only `entities.get.ts` differs, 30→32, the same +2 §12 already
+  reported). `vue/no-multiple-template-root`: zero new instances (`characters/builder.vue`'s one
+  pre-existing instance, confirmed unchanged at exactly 1). `import/first`: zero new instances
+  (`entities/[entityType]/[slug]/edit.vue`'s 3 and `homebrew/create.vue`'s 1 are both confirmed, via
+  the TRUE 38f57ff baseline, to be ENTIRELY pre-existing — this round's own new imports in those two
+  files were placed correctly, ahead of `definePageMeta`). `enemies.vue` isolated the same way §12 did
+  (comparing the true 38f57ff baseline against the current combined state): this round's own fix
+  reduces its `import/first` contribution to zero net new, down from §12's +1.
+- **`server/utils/world-search.ts`/`tests/server/utils/world-search.test.ts`/
+  `tests/server/utils/record-visibility.test.ts` own `any` counts, reported exactly**: `world-search.ts`
+  2→6 (+4, the new `fetchBoundedTitleMatches` helper's untyped Directus-row arrays — the same
+  established Directus-boundary convention, not a new category); `world-search.test.ts` 9→22 (+13, the
+  rewritten simulator's own mock-row/filter helper types); `record-visibility.test.ts` 0→5 (+5, the new
+  equivalence suite's own filter-evaluator types) — all `any`, all test/mock-row or Directus-response
+  typing, the same established category throughout this codebase.
+- **Build**: `pnpm build` (`rm -rf .output` first) completed cleanly with every change in this round
+  applied.
+- **`git diff --check`**: clean.
+- **Browser**: see §13.6 below for the live confirmation of the bounded queries against real data,
+  the 10 newly-wired pages, the two hidden-search sheet routes, and the `partialFailures` banner
+  actually rendering — including a real defect this round's own walkthrough found and fixed.
+
+### 13.6 Browser walkthrough — a real defect found and fixed, everything else confirmed
+
+Against the production build (`pnpm build` → `node .output/server/index.mjs`), the disposable
+instance, and World 55's real fixture data:
+
+- **The bounded, tiered queries work correctly against real Directus** (not simulated-only): `GET
+  /api/worlds/55/search?q=elf` and `?q=silver` both returned correct, correctly-ranked results
+  identical in shape to the unit-test expectations, confirmed via direct HTTP calls against the
+  running server before any browser automation.
+- **All 10 newly-wired pages confirmed working end to end** (type → request → results → select →
+  rail): `abilities.vue`, `proficiencies.vue`, `encounters/index.vue`, `homebrew/create.vue`,
+  `media.vue`, `importer.vue`, `characters/builder.vue` — each: search control visible, typing
+  "fighter" returns the Fighter result, selecting it opens a working context rail.
+- **A real defect found and fixed**: `characters/create-v2.vue` (the Character Creator V3 wizard)
+  FAILED this same check initially — the collapsed-sidebar search overlay's results were present in
+  the DOM and the Fighter option was found, but clicking it timed out; Playwright's own diagnostic
+  named the exact blocking element: this page's OWN stage-rail "Background" step button was
+  intercepting the click despite the search panel's `z-[106]`. Root cause, confirmed by walking the
+  DOM ancestor chain directly: a `position: fixed` element's `z-index` is only compared against
+  OTHER elements within the SAME stacking context — this page's own full-bleed Creator stage
+  (`position: absolute`, its own nested stacking contexts) and the search panel's ancestor chain
+  (nested inside the World Workspace sidebar's own `relative`/`z-10` wrapper) were never in the same
+  one, so a numerically "higher" z-index on the search panel did not actually win. **Fixed** by
+  wrapping the collapsed-overlay backdrop + panel in `<Teleport to="body">` — the SAME escape
+  mechanism `WorldEntityContextDrawer`'s own image lightbox already uses for the identical class of
+  problem — making the panel a direct child of `body` on every page, removing the ambiguity
+  structurally rather than by guessing a higher magic number. Re-verified after the fix: the exact
+  same click now succeeds, and a full re-run of every earlier browser-walkthrough script (68 checks
+  across this round and the prior two) confirmed zero regressions from the change. A first rebuild
+  attempt appeared not to pick up the fix (stale `.nuxt`/Vite/node_modules cache served the PRE-fix
+  `z-[106]` bundle despite a fresh `pnpm build` run) — resolved by a fully clean rebuild (`rm -rf
+  .output .nuxt node_modules/.cache && pnpm build`), confirmed by grepping the actual built JS output
+  for the new `z-[206]` value before re-testing, not by assuming the rebuild worked.
+- **The two sheet routes correctly hide the search control entirely** (confirmed: no search input,
+  no collapsed-icon trigger, anywhere in the DOM on `entities/:id/sheet`).
+- **`partialFailures` renders as a visible banner**, confirmed via `isVisible()` on the actual
+  rendered DOM, not only inspected as a response field — reading "SOME RESULTS MAY BE MISSING
+  (TIMELINE, TIMELINE_EVENT)" (uppercase via this UI's own established CSS text-transform styling).
+- **Exactly one search request fires per debounced query**, confirmed via the page's own network log
+  (not merely assumed from the 250ms debounce implementation).
+
+## 14. Final correctness pass — per-type-scoped exclusive tiers, era-truncation detection, typing
+
+A "FINAL CORRECTNESS CHECK" review found the §13 two-tier (`_istarts_with` then `_icontains`, post-fetch
+id-Set dedup, `TIER_QUERY_CAP = 10`, one query pair per SOURCE/collection) design insufficient on two
+counts, plus six `directusServiceRequest`-shaped typecheck diagnostics the fix needed to actually
+resolve rather than document. No UI/wiring changed in this pass — scope was `server/utils/world-search.ts`,
+`app/lib/eldra/world-search.ts` (one new shared constant), and this file's own test suite.
+
+### 14.1 Why the two-tier, per-source design was not provably correct
+
+Two distinct gaps, both now closed:
+
+1. **Cross-type crowding.** A query capped and sorted by `title` within ONE shared tier, across
+   MULTIPLE result types at once (the old design never scoped `fetchBoundedTitleMatches`'s filter by
+   `entity_type`), cannot guarantee any one type's own top-5 survives: a type with enough
+   alphabetically-earlier rows can fill the entire cap by itself, regardless of how generous the cap
+   is chosen. The fix is **per-type-scoped queries**, not a bigger cap.
+2. **Unbounded duplicate-title consumption.** The old design's dedup was POST-FETCH (an id `Set`
+   built from the prefix tier's own returned rows, used to filter the contains tier's returned rows).
+   A title lexicographically no later than any of its own proper extensions (true for ANY same-case
+   comparison: a string is always `<=` its own longer superset) means an exact match's title always
+   sorts first or tied among `_istarts_with` matches *of a single collation*— but an UNBOUNDED number
+   of same-titled duplicate rows (homebrew/catalogue title collisions) can tie with and crowd a tier's
+   OWN capped query window regardless of how large that cap is chosen, since dedup-after-fetch cannot
+   stop them from being fetched in the first place.
+
+### 14.2 The fix — three mutually exclusive, filter-level title tiers, scoped per discovered type
+
+`fetchTieredTitleMatches<T>()` (`server/utils/world-search.ts`) replaces `fetchBoundedTitleMatches`.
+Three tiers, each a SEPARATE Directus request, EXCLUSIVE by filter construction (every matching row
+satisfies exactly one, confirmed empirically against the live disposable instance — a matching count
+and its complement's count always summed to the collection's full total):
+
+| Tier | Filter (`title:`) | Over/under-approximation |
+|---|---|---|
+| exact | `{ _istarts_with: q, _iends_with: q }` | Sound OVER-approximation of string equality (e.g. query "ab" admits title "abab"); `matchRank`, after fetch, is still the sole rank authority. |
+| prefix (excl. exact) | `{ _istarts_with: q, _niends_with: q }` | Exact — `_niends_with` is a confirmed true complement of `_iends_with`, not silently ignored. |
+| contains (excl. both) | `{ _icontains: q, _nistarts_with: q }` | Exact — `_nistarts_with` likewise confirmed a true complement. |
+
+Each tier is capped at `TIER_CAP`, which **is** `DEFAULT_PER_TYPE_CAP` (now exported from
+`app/lib/eldra/world-search.ts` and used as `rankAndCapSearchResults`'s own default `perTypeCap`) —
+not an independently-chosen number that could drift from it. This is provably sufficient, not merely
+generous: `rankAndCapSearchResults` never needs more than `TIER_CAP` results of one type regardless of
+which tier(s) they come from; each tier's own "sorted ascending, capped at `TIER_CAP`" result is
+guaranteed to contain that tier's true top-`TIER_CAP`-by-title rows (ascending sort + take-first-N
+cannot exclude the first K, for any N ≥ K); and because the tiers are mutually exclusive, whatever
+share of the final cap one tier ends up contributing is always a subset of its own already-correct
+top-`TIER_CAP` window, in the same order — truncating a correct top-K list to fewer than K elements
+cannot make it incorrect.
+
+For **legacy entities** (the one source with a raw `entity_type` column spanning many possible result
+types), `discoverMatchingEntityTypes()` runs ONE `aggregate[count]=id&groupBy[]=entity_type` query
+first (filtered by the SAME world+visibility base filter, plus the broadest `_icontains` tier as a
+superset probe) to find every DISTINCT `entity_type` value with ≥1 readable match — bounding the
+per-type fan-out by this World's own authored TYPE VOCABULARY (how many distinct types matched this
+query), never by row/data volume. `searchLegacyEntities` then runs the three tiers once per
+discovered type, each additionally filtered by `entity_type: { _eq: type }`, so types never share a
+cap. **Exact request bound: `1 + 3·M`**, where M = the number of distinct `entity_type` values with
+any readable match for this query (commonly 0–3; bounded by the fixed vocabulary in
+`LEGACY_TYPE_MAP` plus any custom values actually in use, never by row count). **Maps** and **Events**
+are single-output-type sources (no discovery fan-out needed) but still use the same three exclusive
+tiers for collation-safety and duplicate-safety — exactly 3 requests each, always.
+
+Multiple raw `entity_type` values mapping to one final `WorldSearchResultType` (e.g. `character`/`pc`/
+`player_character` → `character`) are still correct under this design: for any row in the TRUE global
+top-K (by rank, title) of the merged final type, restricting to just its own raw type can only move it
+to an equal-or-earlier position (removing rows of OTHER raw types can only remove rows that would have
+been counted before it), so it is still within its own raw type's top-K — meaning per-raw-type caps of
+K are sufficient even when several raw types feed one final type.
+
+### 14.3 Adversarial regression coverage added
+
+`tests/server/utils/world-search.test.ts` gained a new `describe('searchWorld -- adversarial
+ranking/cap correctness (final correctness pass)')` block (3 tests) plus an era-truncation block (2
+tests), 22 tests total in the file (up from 17), all passing:
+
+- **Exact match vs. >10 same-type prefix matches**: 11 genuine (longer, non-exact) prefix matches of
+  one `entity_type` plus 1 exact match of the SAME type — confirms the exact match ranks first AND
+  that a dedicated exact-tier request (identifiable by its own `_iends_with` clause, with neither
+  `_nistarts_with` nor `_niends_with`) was issued, proving the MECHANISM (separate, independently
+  capped queries), not just a convenient final ordering.
+- **>10 same-titled matches of one type never crowd an exact match of a DIFFERENT type**: 15 rows of
+  `entity_type: 'enemy'`, all literally titled "Zyn" (a duplicate-tie construction, the only way to
+  make distinct-type rows "precede" a title-identical exact match under ANY correct string ordering —
+  genuine prefix matches, being proper extensions of the query, always sort at or after an exact match
+  of the identical string), plus 1 `entity_type: 'item'` row also titled "Zyn", placed LAST in fixture
+  order to simulate the worst-case DB tie-break. Confirms the `item` row still appears (per-type
+  scoping means it never competed for `enemy`'s cap at all), and that `enemy` still gets its own
+  correct 5-slot share.
+- **A handful (3, fewer than the 5-per-type cap) of exact-duplicate-titled rows does not consume the
+  prefix tier's own budget**: confirms 2 genuine (non-duplicate) prefix matches of the same type still
+  surface in the final top-5 alongside the 3 duplicates — the filter-level exclusion (not post-fetch
+  dedup) means the prefix tier's own request never even sees the exact duplicates to begin with.
+- Two **era-truncation** tests (§14.4): 501 readable eras (one over `MAX_ERAS_PER_WORLD`) correctly
+  sets `timeline`/`timeline_event` in `partialFailures`; 10 readable eras (under the cap) correctly
+  does not.
+
+A latent bug in the test file's OWN filter simulator (`matchesFilter`, pre-existing before this pass,
+inherited unmodified from §13's version) was found and fixed while writing these tests: it early-
+returned on a top-level `_or`/`_and` key, silently ignoring SIBLING keys in the same filter object
+(e.g. `{ world_id: {...}, _or: [...], entity_type: {...}, title: {...} }`) — never triggered by any
+§13 test because no prior fixture combined an `_or` visibility clause with a sibling key that would
+discriminate differently. This pass's own per-type-scoped filters (always merging `entity_type`/
+`title` tier clauses alongside the visibility `_or`) were the first to expose it; fixed by ANDing
+`_or`/`_and` with their siblings instead of early-returning.
+
+### 14.4 Era truncation — detected and reported, never silently claimed complete
+
+`MAX_ERAS_PER_WORLD` (500) is unchanged as a documented, generous, finite bound — but whether
+`events.era` is a true Directus M2O relation (which would support scoping Events by a parent-era
+visibility predicate directly, eliminating the need to enumerate readable era ids as a separate step)
+remains **unverifiable in this environment**: the `eras`/`events` collections do not exist at all on
+the disposable instance this pass's own empirical checks ran against, and no schema-provisioning
+script for either one exists anywhere in this repo's `scripts/directus/*.mjs`/shell scripts. Per this
+task's own instruction ("if existing facilities genuinely cannot support that, report the concrete
+limitation and visibly mark incomplete results"), the fix is **truncation detection**, reusing the
+EXISTING `partialFailures` channel (already a visible UI banner, confirmed in §13.6) rather than a
+relational rewrite that cannot be verified: the eras read now requests `MAX_ERAS_PER_WORLD + 1` rows;
+if that extra row comes back, the response is sliced back to `MAX_ERAS_PER_WORLD` for processing and
+BOTH `timeline` and `timeline_event` are added to `partialFailures` (Events are scoped against the
+post-slice `readableEraIds`, so this is the correct, consistent signal for both — a World whose
+Timelines genuinely exceed the bound degrades visibly, never silently).
+
+### 14.5 Typecheck diagnostics — six, resolved, zero new
+
+The six pre-existing `error TS2339: Property 'data' does not exist on type '{}'` diagnostics (all in
+`server/utils/world-search.ts`, at the three now-removed `directusServiceRequest(...).data` access
+sites) were resolved locally in this file via a `DirectusListResponse<T>` interface and a typed
+`fetchDirectusRows<T>()` wrapper, with `T` supplied explicitly at every call site (`LegacyEntitySearchRow`,
+`MapSearchRow`, `EraSearchRow`, `EventSearchRow`, `EntityTypeCountRow`) — never inferred as `any`.
+`directusServiceRequest` itself (`server/utils/directus.ts`) was deliberately left untouched: it has
+247 existing call sites across `server/` with no generic parameter today, and giving it one (even
+defaulted) would risk silently changing inference for all of them, a much larger-blast-radius change
+than this task's own "no broader scope" scope allows. Confirmed via the project's own isolated-
+worktree-free, direct `npx nuxt typecheck` before/after `sort -u` diff: **exactly the same six lines
+removed, zero other lines changed** (514 unique baseline errors → 508 after, diff shows only the six
+world-search.ts removals, nothing added).
+
+### 14.6 Verification performed
+
+- `npx nuxt typecheck`: before/after diff confirms exactly the six target diagnostics removed, no new
+  ones anywhere in the project.
+- `npx eslint server/utils/world-search.ts app/lib/eldra/world-search.ts`: 2 pre-existing
+  `@typescript-eslint/no-explicit-any` findings remain (lines untouched by this pass — `cleanShortText`'s
+  `value: any` param and `mapImageUrl`'s `(image as any).id`), zero new findings. The test file's own
+  `any`-heavy filter-simulator idiom (pre-existing, 22 findings before this pass, 27 after — proportional
+  to the 5 new adversarial/truncation tests reusing the SAME established simulator pattern, not a new
+  category of issue) was left as-is, consistent with "match existing formatting/style in a file."
+- `npx vitest run tests/server/utils/world-search.test.ts tests/server/utils/record-visibility.test.ts`:
+  52/52 passing.
+- `npx vitest run` (full suite): 6871/6874 passing; the 3 failures are in
+  `tests/rules/mandatory-decision-discovery.test.ts` (D&D 2024 decision-discovery rules), an unrelated
+  pre-existing area this pass never touched (not in this diff's file list, and present on an
+  already-dirty working tree per the session's own preserved unrelated changes) — confirmed unrelated
+  by domain/file inspection, not chased further per this task's own scope.
+- `rm -rf .output .nuxt node_modules/.cache && pnpm build`: succeeded; confirmed the new
+  `fetchTieredTitleMatches`/`discoverMatchingEntityTypes` code is present in the built
+  `.output/server/chunks/nitro/nitro.mjs` bundle (grepped directly, not assumed from a "build
+  succeeded" log line, per this session's own established stale-cache lesson). Booted the built server
+  against the disposable instance; `GET /api/worlds/55/search?q=zyn` returned a clean `401
+  Authentication required` (no crash) for an unauthenticated request — a live-session-driven
+  browser walkthrough of the new ranking/truncation behavior was NOT re-run in this pass, since no
+  UI/wiring changed and §13.6 already covers the live browser-driven verification of the request/
+  response/UI contract this pass's server-side change does not alter.
+
+### 14.7 Exact bounds, restated
+
+- **Legacy entities**: `1 + 3·M` Directus requests per search, where M = distinct `entity_type` values
+  with any readable match (bounded by this World's own type vocabulary, not row count); each of the
+  `3·M` tier queries capped at `DEFAULT_PER_TYPE_CAP` (5) rows.
+- **Maps**: exactly 3 requests, each capped at 5 rows.
+- **Eras**: exactly 1 request, capped at `MAX_ERAS_PER_WORLD + 1` (501) rows (the `+1` is a truncation
+  probe, sliced back to 500 before use).
+- **Events**: exactly 3 requests (only issued if ≥1 readable era exists), each capped at 5 rows.
+- **Catalogue entities/enemies**: unchanged from §13 — one resolution call each, no Directus requests
+  (catalogue-entity-bridge.ts's own concern).
+- **Remaining limitation**: a World with more than 500 readable eras gets a visibly-marked-incomplete
+  Timeline/Timeline-Event search result (never a silently-truncated "complete" one), because the
+  `eras`/`events` collections' relational configuration cannot be verified in this environment — see
+  §14.4.

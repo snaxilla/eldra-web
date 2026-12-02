@@ -176,6 +176,78 @@ export function mayReadRecord(principal: Principal | null, record: VisibilitySco
   return ownerAccountId === principal.accountId
 }
 
+// World-Wide Search bounded-query pass. A Directus `filter` object
+// equivalent to `mayReadRecord`'s own per-row decision for an ORDINARY
+// reader (non-Owner/GM) -- pushes visibility filtering INTO the Directus
+// query itself, so a row-count LIMIT applied after this filter only ever
+// consumes rows this principal could actually read. Without this, a
+// `limit` applied on an UNFILTERED, alphabetically-sorted query can let
+// inaccessible rows crowd an accessible (even exact-name) match out of
+// the capped result entirely -- the exact bug this filter exists to
+// prevent at the query layer, rather than only after an unbounded read.
+//
+// SCOPE: mirrors ONLY the per-record branch of `mayReadRecord` (its own
+// lines after the `world.read`/Owner-GM checks) -- the caller is always
+// a route that has ALREADY called `requireCapability(principal,
+// 'world.read', ...)` before reaching here (every search source route
+// does), so re-deriving that same capability check as a filter clause
+// would be redundant, not a gap.
+//
+// Returns `null` for an Owner/GM (`isWorldOwnerOrGM`) -- per
+// `mayReadRecord`, they read everything in the World regardless of
+// visibility, so no filter clause should be added for them at all (an
+// empty/omitted filter, not an all-matching tautology, so callers simply
+// skip merging this into their query's own `filter` object).
+//
+// EQUIVALENCE, NOT A SEPARATE POLICY: every clause here corresponds 1:1
+// to a branch `mayReadRecord` itself takes for an ordinary reader --
+// `_in: ['world', 'public']` mirrors its `visibility === 'world' ||
+// visibility === 'public'` branch; the two legacy-empty clauses
+// (`_null`, `_eq: ''`) mirror `classifyVisibility`'s own legacy-empty
+// case (collapsed to 'world', i.e. readable); the private+self-owned
+// `_and` clause mirrors the final `ownerAccountId === principal.accountId`
+// comparison. An UNRECOGNIZED visibility value (anything not
+// private/world/public and not legacy-empty) matches NONE of these
+// clauses, so it is correctly excluded here exactly as `mayReadRecord`
+// fails closed on it for an ordinary reader -- there is no `_nin` or
+// "everything else" clause to accidentally admit one.
+// `tests/server/utils/record-visibility.test.ts`'s own equivalence suite
+// proves this directly against `mayReadRecord`, not by inspection alone.
+//
+// A caller MUST STILL re-check every returned row with `mayReadRecord`
+// before treating it as a result -- this filter is a bounding PRE-filter,
+// never the sole authority, exactly like every other DB-level
+// optimization in this codebase that still re-verifies in application
+// code (see this module's own header on why).
+export function buildReadableVisibilityFilter(
+  principal: Principal | null,
+  worldId: string | number
+): Record<string, unknown> | null {
+  if (!principal) {
+    // Defensive only -- every real caller already required a principal
+    // before reaching here (see SCOPE above). A filter that can never
+    // match any real row, rather than omitting the clause and silently
+    // behaving like an Owner/GM.
+    return { id: { _eq: '__eldra_no_principal__' } }
+  }
+
+  if (isWorldOwnerOrGM(principal, worldId)) return null
+
+  return {
+    _or: [
+      { visibility: { _in: ['world', 'public'] } },
+      { visibility: { _null: true } },
+      { visibility: { _eq: '' } },
+      {
+        _and: [
+          { visibility: { _eq: 'private' } },
+          { owner_account_id: { _eq: principal.accountId } }
+        ]
+      }
+    ]
+  }
+}
+
 // DELIBERATELY NO `filterReadableRecords<T>(...)` GENERIC HELPER HERE.
 // An earlier version of this module had one (`rows.filter((row) =>
 // mayReadRecord(principal, toRecord(row)))`, generic over `T`), and

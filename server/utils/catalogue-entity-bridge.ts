@@ -383,6 +383,18 @@ export type CatalogueBridgeEnemyRow = {
   id: string
   title: string
   slug: string
+  // World-Wide Search pass -- CatalogueBridgeRow (species/class/item/spell/
+  // feat, above) already exposes `packageId` separately from `id` so a
+  // caller never has to parse it back out of `catalogueTemplateId`'s own
+  // `catalogue:<packageId>:<slug>` string. This type never did, which
+  // meant the ONE enemy-specific caller that needs packageId+slug as
+  // distinct fields (a search result's own ref, per
+  // world-wide-search-trace-and-plan.md §3) had no way to get them
+  // without string-parsing `id` -- fragile, and exactly what this task's
+  // own "never identify a catalogue entry by slug alone" rule warns
+  // against doing ad hoc. Purely additive: no existing caller reads this
+  // field, so none is affected.
+  packageId: string
   summary: string
   entityType: string
   image: null
@@ -419,6 +431,7 @@ export async function getCatalogueBackedEnemyRows(worldId: string | number): Pro
       id: catalogueTemplateId(entry.packageId, entry.slug),
       title: entry.title,
       slug: entry.slug,
+      packageId: entry.packageId,
       summary: structured.summary,
       entityType: 'enemy',
       image: null,

@@ -70,6 +70,31 @@ watch(
 
 const selectedEntityId = ref<string | null>(null)
 
+// World-Wide Search pass -- this page's own rail (selectedEntityId/
+// selectedEntity/selectedSummary below) is driven entirely by clicking a
+// card already loaded into THIS page's own `entities` list -- it has no
+// path for showing a search result of a type this page doesn't browse
+// (e.g. selecting an Item while on the Species page). Rather than retrofit
+// a second, heavily type-specific rendering path into this already-bespoke
+// rail, the host page mounts a SEPARATE, generic WorldSearchFallbackDrawer
+// for search selections (reusing the shared WorldEntityContextDrawer, the
+// same mechanism every other World page already uses for search). The two
+// must never both be open at once ("one rail, not stacked") -- `emit('select')`
+// lets the host page close its fallback drawer the instant a card here is
+// clicked; `clearSelection()` (exposed below) lets the host page close
+// THIS rail the instant a search result opens the fallback drawer instead.
+const emit = defineEmits<{ select: [] }>()
+
+watch(selectedEntityId, (id) => {
+  if (id) emit('select')
+})
+
+function clearSelection() {
+  selectedEntityId.value = null
+}
+
+defineExpose({ clearSelection })
+
 // CREATION ENTRY POINTS, MAP THUMBNAILS, AND MAP WORDING -- Location
 // Tools (New Location) moved out of the Build-mode aside into its own
 // capability-gated "Create Location" modal below, the same move the

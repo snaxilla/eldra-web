@@ -170,6 +170,7 @@ import {
 import type { AbilityKey, AbilityScoreMethod } from '~/lib/characters/ability-scores'
 import { serializeContentRef } from '~/lib/characters/progression-plan'
 import type { PresentationEntry } from '~/lib/content-presentation'
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -659,6 +660,13 @@ async function createCharacter() {
   <!-- `absolute inset-0` (the layout's slot wrapper is `relative`) rather than `h-full`: the
        layout is a grid whose auto row would otherwise grow to this page's content height and
        push the whole workspace taller than the viewport. -->
+  <!-- `display: contents` -- never participates in layout itself (the
+       child's own `absolute` positioning still resolves against the
+       layout's `relative` slot wrapper, unaffected); exists only to
+       satisfy Vue's single-template-root convention once a second,
+       independent `WorldSearchFallbackDrawer` sibling (position: fixed)
+       is added below. -->
+  <div class="contents">
   <div class="absolute inset-0 overflow-hidden bg-eldra-ink">
     <CreatorBackdrop
       :backdrop="backdrop"
@@ -1251,5 +1259,8 @@ async function createCharacter() {
         </div>
       </div>
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

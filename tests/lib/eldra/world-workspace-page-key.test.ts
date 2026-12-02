@@ -13,7 +13,7 @@
 // limitation stated plainly.
 
 import { describe, expect, it } from 'vitest'
-import { resolveWorldWorkspacePageKey } from '../../../app/lib/eldra/world-workspace-page-key'
+import { isCharacterSheetSurface, resolveWorldWorkspacePageKey } from '../../../app/lib/eldra/world-workspace-page-key'
 
 describe('resolveWorldWorkspacePageKey', () => {
   it('resolves the bare World Map route to "world-map" -- the one surface Play/Build and Hide/Show Pins must stay visible on', () => {
@@ -51,5 +51,49 @@ describe('resolveWorldWorkspacePageKey', () => {
   it('falls back to "global" for a path with no /worlds/ segment at all', () => {
     expect(resolveWorldWorkspacePageKey('/')).toBe('global')
     expect(resolveWorldWorkspacePageKey('/admin')).toBe('global')
+  })
+
+  // Documents a real, pre-existing gap found while adding
+  // `isCharacterSheetSurface` below (World-Wide Search pass): this
+  // function's own `entities`-branch runs BEFORE its `sheet`/`sheet-v2`
+  // check, so the LEGACY sheet's real URL (`entities/:id/sheet`) never
+  // reaches the `character-sheet` branch at all. Captured here as a
+  // known, NOT-fixed-by-this-pass fact (out of this task's own bounded
+  // scope) rather than silently left for a future reader to rediscover.
+  it('(pre-existing gap, not fixed here) does NOT resolve the legacy sheet route to "character-sheet"', () => {
+    expect(resolveWorldWorkspacePageKey('/worlds/5/entities/42/sheet')).toBe('entity-article')
+  })
+})
+
+describe('isCharacterSheetSurface', () => {
+  it('is true for the legacy sheet route', () => {
+    expect(isCharacterSheetSurface('/worlds/5/entities/42/sheet')).toBe(true)
+  })
+
+  it('is true for the V2 sheet route', () => {
+    expect(isCharacterSheetSurface('/worlds/5/characters/42/sheet-v2')).toBe(true)
+  })
+
+  it('is false for the bare canonical sheet-resolver route (it renders no content/layout of its own)', () => {
+    expect(isCharacterSheetSurface('/worlds/5/characters/42/sheet')).toBe(false)
+  })
+
+  it('is false for the plain entity article page (not a sheet, despite sharing the /entities/:id prefix)', () => {
+    expect(isCharacterSheetSurface('/worlds/5/entities/42')).toBe(false)
+  })
+
+  it('is false for every other World page', () => {
+    expect(isCharacterSheetSurface('/worlds/5')).toBe(false)
+    expect(isCharacterSheetSurface('/worlds/5/characters')).toBe(false)
+    expect(isCharacterSheetSurface('/worlds/5/characters/42/builder')).toBe(false)
+  })
+
+  // Unlike `resolveWorldWorkspacePageKey`, this function checks the
+  // `sheet`-vs-`entities` shape directly (mirroring
+  // `shouldCollapseWorkspaceSidebar`'s own already-correct regex), so it
+  // does NOT reproduce that sibling function's own gap.
+  it('correctly identifies the legacy sheet route, unlike resolveWorldWorkspacePageKey', () => {
+    expect(isCharacterSheetSurface('/worlds/5/entities/42/sheet')).toBe(true)
+    expect(resolveWorldWorkspacePageKey('/worlds/5/entities/42/sheet')).not.toBe('character-sheet')
   })
 })

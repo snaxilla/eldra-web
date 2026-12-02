@@ -13,6 +13,8 @@
 // already calls -- never from a previously-selected rail row or any
 // other in-memory navigation state. A direct URL visit or a hard
 // refresh therefore always loads the correct entity.
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
+
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -155,6 +157,10 @@ function onClose() {
        content size, which is exactly what let the ancestor's
        `overflow-hidden` clip it instead of this `overflow-y-auto` ever
        engaging. -->
+  <!-- `display: contents` -- see backgrounds.vue's own identical comment
+       in app/pages/worlds/[id]/backgrounds.vue. Never participates in
+       layout, so the `h-full` fix described above is unaffected. -->
+  <div class="contents">
   <div class="flex h-full min-h-0 flex-col">
     <div class="shrink-0 border-b border-eldra-accent/16 p-6 pb-4">
       <NuxtLink
@@ -183,5 +189,8 @@ function onClose() {
         />
       </div>
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

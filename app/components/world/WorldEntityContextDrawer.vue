@@ -35,13 +35,28 @@ const props = withDefaults(defineProps<{
   // column (docked / replacing a column) or a bottom sheet, so opening it
   // never moves the sheet's main workspace. The host owns that box.
   placement?: 'overlay' | 'inline'
+  // World-Wide Search pass. `content: 'entity'`'s footer always renders
+  // a "Read More" affordance -- a real link when `entity.url` is set, or
+  // (when it is not) a plain button that emits `readMore` with nothing
+  // listening for it on several existing callers (e.g. the World Map's
+  // own pin-without-a-linked-entity case) -- effectively a dead control.
+  // Search surfaces catalogue-sourced results (species/class/item/spell/
+  // feat/enemy) that have NO real full-view destination at all (see
+  // world-wide-search-trace-and-plan.md §5.3/§2.5: catalogue content has
+  // no backing `entities.id`, so no article route can exist for it) --
+  // "offer a full-view action only where a real destination exists" means
+  // that dead button must not appear for THESE selections specifically.
+  // Default `false` keeps every existing call site byte-identical; only a
+  // caller that explicitly knows it has no real destination opts in.
+  hideReadMore?: boolean
 }>(), {
   mode: 'play',
   allowBuildActions: false,
   readMoreLabel: 'Read More',
   railVariant: 'workspace',
   content: 'entity',
-  placement: 'overlay'
+  placement: 'overlay',
+  hideReadMore: false
 })
 
 const isEntityContent = computed(() => props.content === 'entity')
@@ -555,7 +570,7 @@ function readMore() {
             </NuxtLink>
 
             <button
-              v-else
+              v-else-if="!hideReadMore"
               type="button"
               class="eldra-button flex-1 rounded-none px-4 py-3 text-center text-sm font-medium"
               @click="readMore"

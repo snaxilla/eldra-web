@@ -10,6 +10,8 @@
 // (server/utils/encounter-actions.ts's `createEncounter`) and this page
 // only routes to the result.
 
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
+
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -65,6 +67,9 @@ async function createEncounter() {
 </script>
 
 <template>
+  <!-- `display: contents` -- see backgrounds.vue's own identical comment
+       in app/pages/worlds/[id]/backgrounds.vue. -->
+  <div class="contents">
   <div class="h-full overflow-y-auto bg-transparent">
     <div class="mx-auto max-w-[1100px] p-6">
       <section class="eldra-ornate-panel eldra-frame-corners eldra-corner-runes rounded-none border p-6 backdrop-blur-xl">
@@ -147,5 +152,8 @@ async function createEncounter() {
         </div>
       </section>
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

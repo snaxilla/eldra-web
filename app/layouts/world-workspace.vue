@@ -3,9 +3,10 @@
 // here (see that component's own header for why the World layout, not any
 // individual page, is its home).
 import WorldDiceOverlay from '~/components/world/WorldDiceOverlay.vue'
-import { resolveWorldWorkspacePageKey } from '~/lib/eldra/world-workspace-page-key'
+import { isCharacterSheetSurface, resolveWorldWorkspacePageKey } from '~/lib/eldra/world-workspace-page-key'
 import { worldDataCacheKey } from '~/lib/eldra/world-cache-keys'
 import { canOfferShowBackground, shouldRestoreOnEscape } from '~/lib/eldra/world-show-background'
+import { usePendingWorldSearchSelection, useWorldSearchSelectionToken } from '~/composables/useWorldSearchSelection'
 
 const route = useRoute()
 
@@ -216,6 +217,18 @@ const pageKey = computed(() => resolveWorldWorkspacePageKey(route.path))
 // the sidebar is the same off-canvas drawer on every page.
 const isFullBleedMap = computed(() => pageKey.value === 'world-map')
 
+// World-Wide Search pass -- the two REAL character-sheet surfaces
+// (legacy + V2) already use WorldEntityContextDrawer for their OWN
+// internal, gameplay-critical navigation (an action/spell/item lookup
+// mid-combat). Mounting a SECOND, independent search-triggered drawer
+// there risks competing for the exact same visual space during active
+// play -- a product risk this task's own instructions explicitly allow
+// avoiding by hiding the entry point rather than attempting to safely
+// wire it (see this pass's own report for the full reasoning). Every
+// other World page keeps the control visible, wired to either its own
+// existing rail or the new WorldSearchFallbackDrawer.
+const hideWorldSearch = computed(() => isCharacterSheetSurface(route.path))
+
 const sidebarWidth = computed(() => (leftCollapsed.value ? '68px' : '280px'))
 
 const gridStyle = computed(() => ({
@@ -387,6 +400,21 @@ watch(() => route.path, () => {
   showBackgroundActive.value = false
 })
 
+// World-Wide Search pass -- "closing search context must leave the page,
+// Map camera, and unsaved drafts intact," restated for navigation: any
+// result a search selection is still mid-resolving, or already resolved
+// but not yet shown, belongs to the page being left. Bumping the token
+// makes an in-flight resolveWorldSearchSelection's own stale-token check
+// (useWorldSearchSelection.ts) discard its result even if it lands after
+// this watcher runs. Same layout-level pattern as Show Background's own
+// route.path watcher immediately above.
+const pendingSearchSelection = usePendingWorldSearchSelection()
+const searchSelectionToken = useWorldSearchSelectionToken()
+watch(() => route.path, () => {
+  pendingSearchSelection.value = null
+  searchSelectionToken.value += 1
+})
+
 function toggleShowBackground() {
   if (!canShowBackground.value) return
   showBackgroundActive.value = !showBackgroundActive.value
@@ -496,6 +524,7 @@ watch(showBackgroundActive, (active) => {
           :mode="mode"
           :can-build="canBuild"
           :is-map-page="isFullBleedMap"
+          :hide-search="hideWorldSearch"
           @toggle-collapse="toggleWorkspaceSidebar"
           @set-mode="mode = $event"
         />

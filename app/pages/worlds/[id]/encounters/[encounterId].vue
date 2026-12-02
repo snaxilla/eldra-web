@@ -15,6 +15,8 @@
 // "page holds state, action returns the new authoritative state" shape
 // sheet-v2.vue's own Recovery/Spellcasting sections already use.
 
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
+
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -170,6 +172,8 @@ function tickConditionOn(characterId: string, conditionInstanceId: string, delta
 </script>
 
 <template>
+  <!-- `display: contents` -- see backgrounds.vue's own identical comment. -->
+  <div class="contents">
   <div class="h-full overflow-y-auto bg-transparent">
     <div class="mx-auto max-w-[1100px] p-6">
       <div
@@ -456,5 +460,8 @@ function tickConditionOn(characterId: string, conditionInstanceId: string, delta
         </section>
       </template>
     </div>
+  </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import WorldEntityContextDrawer from '~/components/world/WorldEntityContextDrawer.vue'
 import { canEditWorldSettings } from '~/lib/eldra/world-settings-eligibility'
+import {
+  usePendingWorldSearchSelection,
+  useWorldSearchSelectionToken,
+  resolveWorldSearchSelection,
+  isSearchSelectionStillCurrent,
+  type ResolvedWorldSearchEntity
+} from '~/composables/useWorldSearchSelection'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -237,6 +244,7 @@ const selectedCharacterContextEntity = computed(() => {
 const characterDetailRailOpen = computed(() =>
   Boolean(
     selectedCharacterContextEntity.value ||
+    searchSelectedEntity.value ||
     showCreatePanel.value ||
     showEditPanel.value
   )
@@ -282,12 +290,35 @@ function isSelected(character: any) {
 function selectCharacter(character: any) {
   selectedCharacterId.value = String(character?.stringId || character?.id || '')
   confirmDelete.value = false
+  searchSelectedEntity.value = null
 }
 
 function clearSelectedCharacter() {
   selectedCharacterId.value = null
   confirmDelete.value = false
+  searchSelectedEntity.value = null
 }
+
+// World-Wide Search pass -- §5.6's shell-to-page wiring. A second local
+// ref, OR'd into the drawer's entity below, so the existing
+// character-driven `selectedCharacterContextEntity` computed is never
+// touched. Selecting a search result clears any selected character row
+// so the two never stack.
+const pendingSearchSelection = usePendingWorldSearchSelection()
+const searchSelectionToken = useWorldSearchSelectionToken()
+const searchSelectedEntity = ref<ResolvedWorldSearchEntity | null>(null)
+
+watch(pendingSearchSelection, async (selection) => {
+  if (!selection) return
+
+  selectedCharacterId.value = null
+
+  const resolved = await resolveWorldSearchSelection(worldId.value, selection.result)
+  if (!isSearchSelectionStillCurrent(selection.requestToken, searchSelectionToken.value)) return
+
+  searchSelectedEntity.value = resolved
+  pendingSearchSelection.value = null
+}, { immediate: true })
 
 function resetForm() {
   form.title = ''
@@ -790,12 +821,13 @@ onBeforeUnmount(() => {
     </div>
 
     <WorldEntityContextDrawer
-      :open="Boolean(selectedCharacterContextEntity)"
-      :entity="selectedCharacterContextEntity"
+      :open="Boolean(searchSelectedEntity || selectedCharacterContextEntity)"
+      :entity="searchSelectedEntity || selectedCharacterContextEntity"
       :world-id="worldId"
       :mode="mode"
       :allow-build-actions="false"
       read-more-label="Read More"
+      :hide-read-more="Boolean(searchSelectedEntity?.hideReadMore)"
       @close="clearSelectedCharacter"
       @read-more="openCharacterContextArticle"
     />

@@ -1,4 +1,16 @@
 <script setup lang="ts">
+// Stays ahead of definePageMeta() rather than adding another instance of
+// this file's own pre-existing "imports after definePageMeta" pattern --
+// the same exception precedent established elsewhere this session for
+// new imports.
+import {
+  usePendingWorldSearchSelection,
+  useWorldSearchSelectionToken,
+  resolveWorldSearchSelection,
+  isSearchSelectionStillCurrent,
+  type ResolvedWorldSearchEntity
+} from '~/composables/useWorldSearchSelection'
+
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -833,6 +845,7 @@ function selectPin(id: string) {
   selectedPinId.value = selectedPinId.value === id ? null : id
   if (selectedPinId.value) {
     selectedRoadId.value = null
+    searchSelectedEntity.value = null
   }
 }
 
@@ -1474,11 +1487,45 @@ const selectedPinContextEntity = computed(() => {
 
 function closeSelectedPinContext() {
   selectedPinId.value = null
+  searchSelectedEntity.value = null
 }
 
 function openSelectedPinContextMap() {
+  if (searchSelectedEntity.value?.destinationMapUrl) {
+    router.push(searchSelectedEntity.value.destinationMapUrl)
+    return
+  }
   openLinkedMap()
 }
+
+// World-Wide Search pass -- §5.6's shell-to-page wiring. A search
+// selection on the Map page opens the SAME WorldEntityContextDrawer
+// instance pins already use; `searchSelectedEntity` is a second local
+// ref (not a second drawer) so the existing pin-driven
+// `selectedPinContextEntity` computed above is never touched. Selecting
+// a search result clears any selected pin (`selectedPinId.value = null`)
+// so the two can never stack -- the same "one ref, one drawer" rule a
+// second pin click already follows.
+const pendingSearchSelection = usePendingWorldSearchSelection()
+const searchSelectionToken = useWorldSearchSelectionToken()
+const searchSelectedEntity = ref<ResolvedWorldSearchEntity | null>(null)
+
+watch(pendingSearchSelection, async (selection) => {
+  if (!selection) return
+
+  selectedPinId.value = null
+  selectedRoadId.value = null
+
+  const resolved = await resolveWorldSearchSelection(worldId.value, selection.result)
+
+  // A later selection, a World switch, or a navigation already
+  // superseded this one by the time the fetch above resolved -- discard
+  // rather than clobber whatever the user is now looking at.
+  if (!isSearchSelectionStillCurrent(selection.requestToken, searchSelectionToken.value)) return
+
+  searchSelectedEntity.value = resolved
+  pendingSearchSelection.value = null
+}, { immediate: true })
 </script>
 
 <template>
@@ -1612,11 +1659,12 @@ function openSelectedPinContextMap() {
 
 
     <WorldEntityContextDrawer
-      :open="Boolean(selectedPin && mode === 'play')"
-      :entity="selectedPinContextEntity"
+      :open="Boolean((selectedPin && mode === 'play') || searchSelectedEntity)"
+      :entity="searchSelectedEntity || selectedPinContextEntity"
       :world-id="worldId"
       :mode="mode"
       :allow-build-actions="false"
+      :hide-read-more="Boolean(searchSelectedEntity?.hideReadMore)"
       @close="closeSelectedPinContext"
       @open-map="openSelectedPinContextMap"
     />

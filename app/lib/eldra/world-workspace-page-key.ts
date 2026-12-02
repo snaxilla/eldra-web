@@ -19,6 +19,25 @@
 // brittle-substring trap a naive `path.startsWith('.../maps')` check falls
 // into.
 
+// World-Wide Search pass -- whether `path` is one of the two REAL
+// character-sheet surfaces (the legacy sheet, the V2 sheet), used to hide
+// the global search control there specifically (see
+// WorldWorkspaceSidebar.vue's own `hideSearch` prop). Deliberately NOT
+// implemented by reusing `resolveWorldWorkspacePageKey` above: that
+// function's own `entities`-branch runs BEFORE its `sheet`/`sheet-v2`
+// check, so `entities/:id/sheet` (the legacy sheet's real URL) resolves
+// to `'entity-article'`, never `'character-sheet'` -- a pre-existing,
+// unrelated gap (it affects Show Background's own page-key exclusion
+// list too) this pass does not fix, since it is out of this task's own
+// bounded scope. This function instead mirrors
+// `shouldCollapseWorkspaceSidebar`'s own already-CORRECT regex pair
+// (world-workspace.vue) directly, rather than inheriting that bug.
+export function isCharacterSheetSurface(path: string): boolean {
+  const value = String(path || '')
+  return /^\/worlds\/[^/]+\/entities\/[^/]+\/sheet(?:\/|$)/.test(value)
+    || /^\/worlds\/[^/]+\/characters\/[^/]+\/sheet-v2(?:\/|$)/.test(value)
+}
+
 export function resolveWorldWorkspacePageKey(path: string): string {
   const parts = String(path || '').split('/').filter(Boolean)
   const worldIndex = parts.findIndex((p) => p === 'worlds')

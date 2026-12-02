@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
+
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -3683,4 +3685,6 @@ async function createCharacter() {
       </div>
     </div>
   </div>
+
+  <WorldSearchFallbackDrawer :world-id="worldId" />
 </template>

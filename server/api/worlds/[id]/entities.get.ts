@@ -152,6 +152,23 @@ function entityImageUrl(row: any) {
   return null
 }
 
+// World-Wide Search pass -- the SAME image chain this route already
+// applies inline (entityImageUrl -> extractImageUrl(blocks) ->
+// classFluffImageUrl -> raceFluffImageUrl -> spellFluffImageUrl), factored
+// out and exported so a second caller needing a search result's thumbnail
+// (server/utils/world-search.ts) does not re-derive its own, separate
+// image-resolution logic for the same rows. Behavior at this route's own
+// call site (below) is unchanged -- this is an extraction, not a rewrite.
+export function resolveLegacyOrFluffImageUrl(row: any, blocks: any[] = []) {
+  return (
+    entityImageUrl(row) ||
+    extractImageUrl(blocks) ||
+    classFluffImageUrl(row) ||
+    raceFluffImageUrl(row) ||
+    spellFluffImageUrl(row)
+  )
+}
+
 function extractImageUrl(blocks: any[] = []) {
   for (const block of blocks) {
     const image = block?.data?.image
@@ -439,12 +456,7 @@ export default defineEventHandler(async (event) => {
     const entityBlocks = blocksByEntityId.get(String(row.id)) || []
     const derivedImageUrl = resolveDerivedImageUrl(
       row.effectiveImageOverride,
-      () =>
-        entityImageUrl(row) ||
-        extractImageUrl(entityBlocks) ||
-        classFluffImageUrl(row) ||
-        raceFluffImageUrl(row) ||
-        spellFluffImageUrl(row)
+      () => resolveLegacyOrFluffImageUrl(row, entityBlocks)
     )
 
     // Species/Class Collection-Card Regression Repair -- `summary` (the

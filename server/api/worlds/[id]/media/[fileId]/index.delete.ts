@@ -9,115 +9,10 @@ import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { directusServiceRequest } from '../../../../../utils/directus'
 import { requireCapability } from '../../../../../utils/authorization'
 import { clearCachedThumbnail } from '../../../../../utils/media-thumbnails'
+import { checkFileUsage, verifyFileBelongsToWorld } from '../../../../../utils/media-usage'
 
 function cleanText(value: any) {
   return String(value || '').trim()
-}
-
-function findFileReferencesDeep(value: any, fileId: string, path = 'data'): string[] {
-  const refs: string[] = []
-
-  if (value === null || value === undefined) return refs
-
-  if (typeof value === 'string' || typeof value === 'number') {
-    if (String(value) === fileId) refs.push(path)
-    return refs
-  }
-
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => {
-      refs.push(...findFileReferencesDeep(item, fileId, `${path}[${index}]`))
-    })
-    return refs
-  }
-
-  if (typeof value === 'object') {
-    for (const [key, nested] of Object.entries(value)) {
-      refs.push(...findFileReferencesDeep(nested, fileId, `${path}.${key}`))
-    }
-  }
-
-  return refs
-}
-
-async function safeList(path: string, query: any) {
-  try {
-    const res: any = await directusServiceRequest(path, {
-      method: 'GET',
-      query
-    })
-
-    return Array.isArray(res?.data) ? res.data : []
-  } catch {
-    return []
-  }
-}
-
-async function collectWorldFileUsage(worldId: string, fileId: string) {
-  const usage: string[] = []
-
-  const entities = await safeList('/items/entities', {
-    filter: {
-      world_id: { _eq: worldId }
-    },
-    limit: -1,
-    fields: 'id,title,image'
-  })
-
-  const entityIds = entities.map((entity: any) => entity.id).filter(Boolean)
-
-  for (const entity of entities) {
-    if (String(entity?.image || '') === fileId) {
-      usage.push(`Entity image: ${entity.title || entity.id}`)
-    }
-  }
-
-  if (entityIds.length) {
-    const blocks = await safeList('/items/block_instances', {
-      filter: {
-        entity_id: { _in: entityIds }
-      },
-      limit: -1,
-      fields: 'id,entity_id,block_key,data'
-    })
-
-    for (const block of blocks) {
-      const refs = findFileReferencesDeep(block?.data, fileId)
-      if (refs.length) {
-        usage.push(`Entity block ${block.block_key || block.id}`)
-      }
-    }
-  }
-
-  const maps = await safeList('/items/maps', {
-    filter: {
-      world_id: { _eq: worldId }
-    },
-    limit: -1,
-    fields: 'id,title,image_file,image'
-  })
-
-  for (const map of maps) {
-    if (String(map?.image_file || '') === fileId || String(map?.image || '') === fileId) {
-      usage.push(`Map image: ${map.title || map.id}`)
-    }
-  }
-
-  const presentations = await safeList('/items/world_page_presentations', {
-    filter: {
-      world_id: { _eq: worldId }
-    },
-    limit: -1,
-    fields: 'id,page_key,background_file_id'
-  })
-
-  for (const presentation of presentations) {
-    if (String(presentation?.background_file_id || '') === fileId) {
-      usage.push(`Page background: ${presentation.page_key || presentation.id}`)
-    }
-  }
-
-  return Array.from(new Set(usage))
 }
 
 export default defineEventHandler(async (event) => {
@@ -137,12 +32,38 @@ export default defineEventHandler(async (event) => {
   }
   requireCapability(principal, 'world.entity.edit', { kind: 'world', worldId })
 
-  const usage = await collectWorldFileUsage(worldId, fileId)
+  // Media Gallery Usage Indicators pass -- `world.entity.edit` authorizes
+  // acting within THIS World; it says nothing about whether `fileId` is
+  // actually one of this World's own files. Without this check, a caller
+  // with edit rights on World A could delete an arbitrary file id
+  // belonging to World B. Same 404 convention used elsewhere in this
+  // codebase for "not available to you," never a 403 that would confirm
+  // the id exists at all.
+  const belongsToWorld = await verifyFileBelongsToWorld(worldId, fileId)
+  if (!belongsToWorld) {
+    throw createError({ statusCode: 404, statusMessage: 'File not found in this world' })
+  }
 
-  if (usage.length) {
+  // Media Gallery Usage Indicators pass -- always a FRESH check, never
+  // trusting a Gallery-listing snapshot the caller may have loaded
+  // seconds or minutes ago (server/utils/media-usage.ts's own FRESHNESS
+  // note). `checkFileUsage` is the SAME shared implementation the
+  // Gallery listing and the on-demand usage-detail endpoint use -- this
+  // route no longer has its own private usage-check logic.
+  const usage = await checkFileUsage(worldId, fileId, principal)
+
+  if (usage.status === 'unknown') {
     throw createError({
       statusCode: 409,
-      statusMessage: `This image is still used by: ${usage.slice(0, 6).join(', ')}${usage.length > 6 ? ', ...' : ''}`
+      statusMessage: "Could not fully verify this image's usage -- try again."
+    })
+  }
+
+  if (usage.status === 'in-use') {
+    const labels = usage.places.map((place) => place.label)
+    throw createError({
+      statusCode: 409,
+      statusMessage: `This image is still used by: ${labels.slice(0, 6).join(', ')}${labels.length > 6 ? ', ...' : ''}`
     })
   }
 

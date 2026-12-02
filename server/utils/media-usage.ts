@@ -1,0 +1,805 @@
+// Media Gallery usage tracking -- shared implementation.
+//
+// Background: .github/docs/architecture/media-gallery-usage-tracking-trace-and-plan.md
+// (the investigation pass that preceded this one) traced every place a
+// `directus_files` id can be stored as a reference, found the existing
+// pre-delete usage check (`collectWorldFileUsage`, formerly private to
+// the delete route) covered only 4 of 10 World-scoped surfaces, and found
+// two live correctness bugs: `world_page_presentations` was filtered by
+// `world_id` instead of the real `world_key` column, and a failed
+// sub-query was silently treated as "no usage found" instead of "unknown"
+// (`safeList`'s `catch { return [] }`). Both are fixed here, not
+// preserved -- they are corrections to already-shipped behavior, not a
+// new restriction invented from nothing (trace doc §0/§8).
+//
+// This module is the ONE place that answers "is this file referenced,
+// and by what" for a World's Media Gallery. It backs three call sites
+// (batched Gallery indicators, an on-demand single-file detail endpoint,
+// and the pre-delete guard) so none of them can drift into a different
+// idea of "used." A future bulk-delete reuses `checkFileUsage` per file,
+// exactly like the single-delete route does today.
+//
+// COST MODEL: one Directus query per surface per call, scoped to the
+// whole World (or, for the two unscoped platform/workspace surfaces,
+// the whole instance), never one query per file. `checkFilesUsageBatch`
+// loads that shared context once, then matches every requested file id
+// against it in memory -- the batch Gallery-listing case this is
+// actually built for. `checkFileUsage` is the same function with a
+// one-element id list; it does not re-query per call site, only per
+// invocation (fresh is intentional here -- see FRESHNESS below).
+//
+// FRESHNESS: no caching, anywhere in this module. Every call re-queries
+// Directus. The pre-delete call in particular must never trust an
+// earlier Gallery-listing snapshot -- a reference added between the
+// Gallery loading and the delete button being pressed must still block
+// the delete. This is still not atomic protection (see the delete
+// route's own comment): the usage check and the actual file delete are
+// two separate, non-transactional requests, so a reference created in
+// the gap between this check returning and the delete actually running
+// would not be caught. Documented, not solved -- Directus has no
+// cross-collection transaction (established precedent: worlds.ts's own
+// createWorld, reset-rules-platform.mjs's design notes).
+//
+// FAIL-CLOSED ON PARTIAL FAILURE: if ANY per-surface query throws, the
+// overall result for every file that did not already have a confirmed
+// reference is `'unknown'`, never silently `'none'`. A confirmed
+// reference from a surface that DID succeed still reports `'in-use'`
+// even if an unrelated surface failed -- a found reference is a stronger
+// fact than an unrelated outage.
+//
+// PRIVACY: a reference is detected and counted (and blocks deletion)
+// even when the caller cannot read its details. `places[].label` is the
+// literal string `'Protected reference'` and `protected: true` whenever
+// the caller lacks read access to the underlying record -- entity/block
+// references respect the SAME `mayReadRecord` policy used everywhere
+// else in this codebase for record-level visibility; World Banner/
+// sidebar image and per-page backgrounds (gated by `world.settings.edit`
+// on write, see index.patch.ts/presentation/[pageKey].post.ts) are
+// labelled generically for a caller who only holds `world.entity.edit`
+// (Worldbuilder role) and not `world.settings.edit` (GM/Owner only); the
+// two unscoped surfaces (Content Workspace overrides, the platform
+// `app_settings` background) are ALWAYS generic, by design (trace doc
+// §4) -- confirming "referenced somewhere" reveals nothing about another
+// World's or the platform's content, but naming it would.
+//
+// No internal record id is ever included in a client-facing usage
+// result -- see `toClientPlace` at each call site. `UsagePlace.recordId`
+// here exists only for server-side dedup-by-place and is never returned.
+
+import { directusServiceRequest } from './directus'
+import { can, type Principal } from './authorization'
+import { mayReadRecord } from './record-visibility'
+import { CONTENT_ENTITY_REVISIONS_COLLECTION, CONTENT_WORKSPACE_ENTITIES_COLLECTION } from './content-workspaces'
+import { ContentWorkspaceSchemaError, withWorkspaceSchema } from './content-workspace-schema'
+
+export type UsagePlace = {
+  surface: string
+  recordId: string
+  label: string
+  protected: boolean
+}
+
+export type FileUsageStatus = 'in-use' | 'none' | 'unknown'
+
+export type FileUsageResult = {
+  status: FileUsageStatus
+  places: UsagePlace[]
+}
+
+type ListOutcome = { ok: true; data: any[] } | { ok: false; data: never[] }
+type OneOutcome = { ok: true; data: any | null } | { ok: false; data: null }
+
+// Real offset/limit pagination, not `limit: -1`. Directus interprets
+// `-1` as "no limit" only when the instance's own `QUERY_LIMIT_MAX`
+// environment variable is unset/`-1` -- an operator-configured cap
+// (Directus's own documented escape hatch for exactly this "someone
+// requests everything" case) would otherwise silently truncate a
+// `limit: -1` request with NO error and NO signal that fewer rows came
+// back than actually exist. This module cannot inspect that setting
+// (there is no API for it, and it is deployment configuration, not
+// something `directusServiceRequest` exposes) and must not assume
+// either value -- so it paginates explicitly instead, with its own
+// known page size, and treats "a full page came back AND the scan
+// bound was reached" as an INCOMPLETE scan (`ok: false`), never a
+// confident "that was everything."
+export const SCAN_PAGE_SIZE = 500
+
+// Caps a single surface at SCAN_PAGE_SIZE * SCAN_MAX_PAGES rows (100,000
+// at the values above) per usage check. This is a circuit breaker
+// against unbounded work on a pathological World, not an expected
+// outcome -- every surface here is scoped to one World (or, for the two
+// genuinely unscoped surfaces, is append-only platform history), and
+// hitting this bound in practice would itself be a signal worth
+// investigating. If it IS hit, the surface reports `ok: false`
+// (incomplete), which this module's own fail-closed rule turns into
+// `'unknown'`, never a silently truncated `'none'`.
+const SCAN_MAX_PAGES = 200
+
+// `sort` by the primary key -- every collection this module queries uses
+// a plain `id` primary key (confirmed per-collection: entities, maps,
+// map_pins, scene_layer_objects, eras, events, content_workspace_entities,
+// content_entity_revisions all declare/write a literal `id` column) --
+// so pagination is deterministic (a stable total order across pages)
+// rather than relying on Directus's unspecified default ordering, which
+// is not guaranteed stable across requests.
+async function safeList(path: string, query: Record<string, unknown>): Promise<ListOutcome> {
+  const rows: any[] = []
+
+  try {
+    for (let page = 0; page < SCAN_MAX_PAGES; page++) {
+      const res: any = await directusServiceRequest(path, {
+        method: 'GET',
+        query: { ...query, sort: 'id', limit: SCAN_PAGE_SIZE, offset: page * SCAN_PAGE_SIZE }
+      })
+
+      const data = Array.isArray(res?.data) ? res.data : []
+      rows.push(...data)
+
+      if (data.length < SCAN_PAGE_SIZE) return { ok: true, data: rows }
+
+      if (page === SCAN_MAX_PAGES - 1) {
+        // Still a full page at the last allowed page -- there may be
+        // MORE rows beyond it. Incomplete, not "done."
+        return { ok: false, data: [] as never[] }
+      }
+    }
+
+    return { ok: true, data: rows }
+  } catch {
+    return { ok: false, data: [] as never[] }
+  }
+}
+
+async function safeOne(path: string, query: Record<string, unknown>): Promise<OneOutcome> {
+  try {
+    const res: any = await directusServiceRequest(path, { method: 'GET', query })
+    return { ok: true, data: res?.data ?? null }
+  } catch {
+    return { ok: false, data: null }
+  }
+}
+
+const RELATIVE_ASSET_PATH_PREFIX = '/api/assets/'
+
+// A future canonical public origin, IF this deployment ever configures
+// one. None exists today -- confirmed: nuxt.config.ts's
+// `runtimeConfig.public` has no `siteUrl`/`appUrl` key, and no
+// `NUXT_PUBLIC_SITE_URL`/`APP_URL`/`ORIGIN` env var appears anywhere in
+// this repo's source, scripts, or Dockerfile. `DIRECTUS_URL` is NOT a
+// substitute -- `/api/assets/` is this Nuxt app's OWN route, which does
+// not exist on Directus's own origin at all. Reading from the
+// environment (rather than hardcoding) means a future configured origin
+// activates this automatically, with no code change here -- but today
+// this always returns an empty list, which is the point: zero absolute
+// origins are trusted by default.
+function verifiedLocalOrigins(): string[] {
+  const configured = String(process.env.NUXT_PUBLIC_SITE_URL || '').trim().replace(/\/$/, '')
+  return configured ? [configured] : []
+}
+
+function isIdentifierBoundary(char: string | undefined): boolean {
+  return char === undefined || !/[a-zA-Z0-9-]/.test(char)
+}
+
+// Recognizes THIS app's own asset-proxy reference to `fileId` inside an
+// arbitrary string (a rich-text/Markdown body, an Image Overlay's
+// `imageUrl`, etc.) -- never a loose "does this UUID appear anywhere"
+// scan. Two, and only two, forms count:
+//
+//   1. The RELATIVE form, `/api/assets/{id}` (optionally followed by a
+//      `?query` string), wherever it appears as a URL in its own right
+//      -- this is the only form the app itself ever generates
+//      (media.get.ts's `assetUrl`/EldraRichTextEditor.vue's
+//      `insertImageFromMedia` both always write a bare relative path).
+//   2. The ABSOLUTE form, `{origin}/api/assets/{id}`, but ONLY against a
+//      verified local origin (see verifiedLocalOrigins above).
+//
+// Specifically EXCLUDED: `https://foreign.example/api/assets/{id}` --
+// a boundary-safe substring match on the path alone would still match
+// this, which is exactly wrong: a foreign site's path merely resembling
+// this app's own route must never count as a local reference. Detected
+// by checking what immediately precedes the match for a `://host`
+// sequence with no intervening whitespace/quote/bracket (i.e. "this is
+// the path component of SOME absolute URL") -- if so, it counts only
+// when that preceding origin is a verified local one.
+// Exported for direct unit testing of the URL-identity logic in
+// isolation (query strings, encoded forms, UUID-prefix collisions,
+// foreign-origin exclusion) -- see tests/server/utils/media-usage.test.ts's
+// own "URL identity" describe block -- rather than only exercising it
+// indirectly through a full checkFileUsage call.
+export function stringContainsAssetReference(value: string, fileId: string): boolean {
+  const needle = `${RELATIVE_ASSET_PATH_PREFIX}${fileId}`
+  const origins = verifiedLocalOrigins()
+  let fromIndex = 0
+
+  while (true) {
+    const index = value.indexOf(needle, fromIndex)
+    if (index === -1) return false
+
+    if (!isIdentifierBoundary(value[index + needle.length])) {
+      fromIndex = index + 1
+      continue
+    }
+
+    const preceding = value.slice(0, index)
+    const absoluteUrlMatch = preceding.match(/:\/\/[^\s"'()<>]*$/)
+
+    if (!absoluteUrlMatch) return true // relative form -- always trusted
+    if (origins.some((origin) => preceding.endsWith(origin))) return true // verified absolute origin
+
+    fromIndex = index + 1 // path component of an UNVERIFIED absolute URL -- keep scanning past it
+  }
+}
+
+function stringReferencesFile(value: string, fileId: string): boolean {
+  return value === fileId || stringContainsAssetReference(value, fileId)
+}
+
+// Generic deep scan over an arbitrary JSON value, used for every jsonb
+// surface in this module (`block_instances.data`, `scene_layer_objects.
+// properties`, `content_workspace_entities.authored_presentation`). Two
+// ways a leaf can reference a file: the leaf IS the file id (covers a
+// bare `imageFileId`/`fileId` key, and a `PortableAssetRef` like
+// `{kind:'media', fileId}` -- the recursion walks into that object and
+// compares its `fileId` leaf directly, so no PortableAssetRef-specific
+// parsing is needed here), or the leaf is a STRING that CONTAINS an
+// `/api/assets/{id}` reference (covers Tiptap-authored HTML/markdown with
+// an `<img src="/api/assets/{id}...">` baked into free text -- there is
+// no FK or fixed JSON key for this case, so this is the only way to find
+// it, per this feature's own instruction to parse supported embedded
+// references rather than declaring all rich text untrackable).
+function findFileReferencesDeep(value: unknown, fileId: string, path = 'data'): string[] {
+  const refs: string[] = []
+
+  if (value === null || value === undefined) return refs
+
+  if (typeof value === 'string') {
+    if (stringReferencesFile(value, fileId)) refs.push(path)
+    return refs
+  }
+
+  if (typeof value === 'number') {
+    if (String(value) === fileId) refs.push(path)
+    return refs
+  }
+
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => {
+      refs.push(...findFileReferencesDeep(item, fileId, `${path}[${index}]`))
+    })
+    return refs
+  }
+
+  if (typeof value === 'object') {
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      refs.push(...findFileReferencesDeep(nested, fileId, `${path}.${key}`))
+    }
+  }
+
+  return refs
+}
+
+// Timeline events store structured metadata as an HTML comment PREPENDED
+// to the plain-text `body` column (`<!--eldra:event-meta {...}-->`), not
+// a real field -- see server/api/worlds/[id]/timelines/[timelineId].get.ts's
+// own `parseEventMeta`, whose regex this mirrors exactly so a future
+// change to that serialization format breaks both together, loudly, via
+// the pinned unit test, rather than this scan silently stopping to find
+// anything. `imageUrl` is rarely actually stored (the read route usually
+// DERIVES it from `imageFileId` at render time, never writing it back),
+// so this is compared by exact id, not pattern.
+function parseEventMetaImageFileId(body: unknown): string | null {
+  const raw = String(body || '')
+  const match = raw.match(/<!--eldra:event-meta\s+({[\s\S]*?})\s*-->/)
+  if (!match?.[1]) return null
+
+  try {
+    const parsed = JSON.parse(match[1])
+    const imageFileId = String(parsed?.imageFileId || '').trim()
+    return imageFileId || null
+  } catch {
+    return null
+  }
+}
+
+function dedupePlaces(places: UsagePlace[]): UsagePlace[] {
+  const seen = new Set<string>()
+  const result: UsagePlace[] = []
+
+  for (const place of places) {
+    const key = `${place.surface}:${place.recordId}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(place)
+  }
+
+  return result
+}
+
+type WorldUsageContext = {
+  world: OneOutcome
+  pagePresentations: ListOutcome
+  entities: ListOutcome
+  blocks: ListOutcome
+  maps: ListOutcome
+  sceneLayerObjects: ListOutcome
+  mapPins: ListOutcome
+  events: ListOutcome
+  contentWorkspace: ListOutcome
+  contentEntityRevisions: ListOutcome
+  appSettings: OneOutcome
+}
+
+// Shared by both Content Workspace surfaces below -- "the collection
+// does not exist on this deployment" (ContentWorkspaceSchemaError) is a
+// legal, common state (trace doc §3's own framing), not a scan failure,
+// so it reports `ok: true, data: []` ("genuinely nothing to find here")
+// rather than `ok: false` ("could not determine"). Any OTHER error (a
+// real Directus outage, a permissions problem on an OTHERWISE-provisioned
+// collection, a wrong field name) still fails this surface closed, like
+// every other surface in this module -- this is the one place that
+// distinction has to be made explicitly, since every other surface here
+// queries a collection that is either always-core or already proven to
+// exist (worlds/entities/maps/etc.), with no "maybe this whole feature
+// isn't installed" branch to begin with.
+//
+// This does NOT get the same `safeList` offset/limit pagination as every
+// other surface -- `withWorkspaceSchema` wraps ONE Directus call, and
+// `safeList` already owns its own `try`; wiring one inside the other
+// would need its own helper. Both Content Workspace collections are
+// bounded manually here with the SAME page size/bound constants instead.
+async function loadWorkspaceSchemaRows(collection: string, query: Record<string, unknown>): Promise<ListOutcome> {
+  const rows: any[] = []
+
+  try {
+    for (let page = 0; page < SCAN_MAX_PAGES; page++) {
+      const res: any = await withWorkspaceSchema(collection, () =>
+        directusServiceRequest(`/items/${collection}`, {
+          method: 'GET',
+          query: { ...query, sort: 'id', limit: SCAN_PAGE_SIZE, offset: page * SCAN_PAGE_SIZE }
+        })
+      )
+
+      const data = Array.isArray(res?.data) ? res.data : []
+      rows.push(...data)
+
+      if (data.length < SCAN_PAGE_SIZE) return { ok: true, data: rows }
+      if (page === SCAN_MAX_PAGES - 1) return { ok: false, data: [] as never[] }
+    }
+
+    return { ok: true, data: rows }
+  } catch (error) {
+    if (error instanceof ContentWorkspaceSchemaError) return { ok: true, data: [] }
+    return { ok: false, data: [] as never[] }
+  }
+}
+
+function loadContentWorkspaceRows(): Promise<ListOutcome> {
+  return loadWorkspaceSchemaRows(CONTENT_WORKSPACE_ENTITIES_COLLECTION, {
+    filter: { authored_presentation: { _nnull: true } },
+    fields: 'id,authored_presentation'
+  })
+}
+
+// "Drafts and history" -- Content Workspace revisions are append-only
+// history rows, genuinely distinct from the live `content_workspace_entities`
+// row the surface above scans: `diff` (every autosave/checkpoint/publish/
+// revert/disable/adopt/slug-change event; required on every row) and
+// `snapshot` (a full `authoredPresentation` copy, only on `checkpoint`
+// events) can each independently carry a `PortableAssetRef` for the
+// `image` path, with its own `fileId` -- confirmed: content-workspace-
+// entities.ts's `diffOverrides`-produced diff entries carry the raw
+// before/after override value, and `createEntityCheckpoint`'s `snapshot.
+// authoredPresentation` is a verbatim copy of the live row at checkpoint
+// time (scripts/directus/lib/content-workspace-schema-spec.mjs's own
+// schema: `diff` and `snapshot` are both plain `json` columns, no fixed
+// shape Directus could filter on). Scanned the same generic way as the
+// live row -- unscoped, same platform-wide "does ANY row reference this
+// file" question, same non-revealing label -- since this is the SAME
+// Content Workspace subsystem's own history, not a new concept.
+function loadContentEntityRevisionRows(): Promise<ListOutcome> {
+  return loadWorkspaceSchemaRows(CONTENT_ENTITY_REVISIONS_COLLECTION, {
+    fields: 'id,diff,snapshot'
+  })
+}
+
+// Loaded ONCE per `checkFilesUsageBatch`/`checkFileUsage` call, then
+// matched against every requested file id in memory -- see this module's
+// own COST MODEL note above.
+async function loadWorldUsageContext(worldId: string): Promise<WorldUsageContext> {
+  // Wildcard, not an itemized `fields` list -- `banner_image` is an
+  // ADDITIVE column (scripts/directus/alter-worlds-banner-image.mjs) that
+  // may not exist yet on a given Directus instance's schema, and Directus
+  // rejects a `fields` request naming an unknown column outright (see
+  // worlds.ts's own WORLD_FIELDS comment, the established precedent for
+  // this exact hazard). A missing column just reads as undefined below,
+  // resolved the same as "no banner/sidebar image set."
+  const world = await safeOne(`/items/worlds/${encodeURIComponent(String(worldId))}`, {
+    fields: '*'
+  })
+
+  // `world_key` -- NOT `world_id` -- is the real scoping column on this
+  // collection (confirmed: presentation/[pageKey].get.ts's own fetch, and
+  // its sibling .post.ts). The pre-existing delete-route check used
+  // `world_id`, which never matches anything on this collection, so this
+  // check has silently never caught a page-background usage until now
+  // (trace doc §0).
+  const pagePresentations = await safeList('/items/world_page_presentations', {
+    filter: { world_key: { _eq: worldId } },
+    fields: 'id,page_key,background_file_id'
+  })
+
+  const entities = await safeList('/items/entities', {
+    filter: { world_id: { _eq: worldId } },
+    fields: 'id,title,image,visibility,owner_account_id'
+  })
+
+  const entityIds = entities.ok ? entities.data.map((entity: any) => entity.id).filter(Boolean) : []
+
+  // No entities to scan is not a failure of the block-instance surface --
+  // it genuinely has nothing to check, distinct from a query that threw.
+  const blocks = entityIds.length
+    ? await safeList('/items/block_instances', {
+        filter: { entity_id: { _in: entityIds } },
+        fields: 'id,entity_id,block_key,data'
+      })
+    : { ok: true, data: [] }
+
+  // `maps.world` -- NOT `maps.world_id` -- is the real scoping column
+  // (confirmed: directus-maps.ts's listMaps/createMap, maps.get.ts, and
+  // every other maps/** route in this directory all filter/write `world`).
+  // The pre-existing delete-route check used `world_id` here too -- a
+  // SECOND broken filter the investigation pass's own trace did not
+  // separately flag, found while rebuilding this module against the real
+  // field names rather than copying the prior query verbatim.
+  const maps = await safeList('/items/maps', {
+    filter: { world: { _eq: worldId } },
+    fields: 'id,title,world,image_file,image'
+  })
+
+  const mapIds = maps.ok ? maps.data.map((map: any) => map.id).filter(Boolean) : []
+
+  const sceneLayerObjects = mapIds.length
+    ? await safeList('/items/scene_layer_objects', {
+        filter: { map_id: { _in: mapIds }, object_type: { _eq: 'image-overlay' } },
+        fields: 'id,map_id,name,properties'
+      })
+    : { ok: true, data: [] }
+
+  const mapPins = mapIds.length
+    ? await safeList('/items/map_pins', {
+        filter: { map_id: { _in: mapIds } },
+        fields: 'id,map_id,title,image'
+      })
+    : { ok: true, data: [] }
+
+  // `eras` (timelines) has NO `world_id` column at all -- World scoping
+  // is purely a slug-prefix convention (`w${worldId}-...`), confirmed in
+  // timelines/index.get.ts and [timelineId].get.ts, both of which scope
+  // the exact same way. Not a workaround invented here -- the only
+  // scoping mechanism that collection has ever had.
+  const eras = await safeList('/items/eras', {
+    filter: { slug: { _starts_with: `w${worldId}-` } },
+    fields: 'id'
+  })
+
+  const eraIds = eras.ok ? eras.data.map((era: any) => era.id).filter(Boolean) : []
+
+  const events = eraIds.length
+    ? await safeList('/items/events', {
+        filter: { era: { _in: eraIds } },
+        fields: 'id,title,era,body,visibility'
+      })
+    : { ok: true, data: [] }
+
+  // Unscoped by design (trace doc §4) -- Content Workspace entities/
+  // revisions have no `world_id` column (platform-scoped, bound into a
+  // World elsewhere), and `app_settings` is a single platform-wide row.
+  // "Does ANY row, anywhere, reference this file" is the only question
+  // any of the three can answer -- deliberately independent of which
+  // World's Gallery is asking, since a cross-World/platform reference
+  // must never be missed just because the file itself belongs to THIS
+  // World. See the generic, non-revealing labels applied at match time.
+  const contentWorkspace = await loadContentWorkspaceRows()
+  const contentEntityRevisions = await loadContentEntityRevisionRows()
+  const appSettings = await safeOne('/items/app_settings', { limit: 1, fields: 'id,sidebar_image' })
+
+  return {
+    world,
+    pagePresentations,
+    entities,
+    blocks,
+    maps,
+    sceneLayerObjects,
+    mapPins,
+    events,
+    contentWorkspace,
+    contentEntityRevisions,
+    appSettings
+  }
+}
+
+function matchFile(
+  ctx: WorldUsageContext,
+  worldId: string,
+  fileId: string,
+  principal: Principal | null
+): { places: UsagePlace[]; anyFailed: boolean } {
+  const places: UsagePlace[] = []
+  let anyFailed = false
+
+  const mayEditWorldSettings = can(principal, 'world.settings.edit', { kind: 'world', worldId })
+
+  if (ctx.world.ok) {
+    const row = ctx.world.data
+    if (row && String(row.banner_image || '') === fileId) {
+      places.push({
+        surface: 'world-banner',
+        recordId: String(worldId),
+        label: mayEditWorldSettings ? 'World Banner' : 'Protected reference',
+        protected: !mayEditWorldSettings
+      })
+    }
+    if (row && String(row.sidebar_image || '') === fileId) {
+      places.push({
+        surface: 'world-sidebar',
+        recordId: String(worldId),
+        label: mayEditWorldSettings ? 'World sidebar image' : 'Protected reference',
+        protected: !mayEditWorldSettings
+      })
+    }
+  } else {
+    anyFailed = true
+  }
+
+  if (ctx.pagePresentations.ok) {
+    for (const row of ctx.pagePresentations.data) {
+      if (String(row?.background_file_id || '') === fileId) {
+        places.push({
+          surface: 'page-background',
+          recordId: String(row.id),
+          label: mayEditWorldSettings ? `Page background: ${row.page_key || row.id}` : 'Protected reference',
+          protected: !mayEditWorldSettings
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
+  const entityById = new Map<string, any>()
+
+  if (ctx.entities.ok) {
+    for (const entity of ctx.entities.data) entityById.set(String(entity.id), entity)
+
+    for (const entity of ctx.entities.data) {
+      if (String(entity?.image || '') === fileId) {
+        const readable = mayReadRecord(principal, {
+          worldId,
+          visibility: entity.visibility,
+          ownerAccountId: entity.owner_account_id
+        })
+        places.push({
+          surface: 'entity-image',
+          recordId: String(entity.id),
+          label: readable ? `Entity image: ${entity.title || entity.id}` : 'Protected reference',
+          protected: !readable
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
+  if (ctx.blocks.ok) {
+    for (const block of ctx.blocks.data) {
+      const refs = findFileReferencesDeep(block?.data, fileId)
+      if (!refs.length) continue
+
+      const entity = entityById.get(String(block.entity_id))
+      const readable = entity
+        ? mayReadRecord(principal, { worldId, visibility: entity.visibility, ownerAccountId: entity.owner_account_id })
+        : false
+
+      places.push({
+        surface: 'entity-block',
+        recordId: String(block.id),
+        label: readable
+          ? `Entity block (${entity?.title || block.entity_id}): ${block.block_key || block.id}`
+          : 'Protected reference',
+        protected: !readable
+      })
+    }
+  } else {
+    anyFailed = true
+  }
+
+  const mapById = new Map<string, any>()
+
+  if (ctx.maps.ok) {
+    for (const map of ctx.maps.data) mapById.set(String(map.id), map)
+
+    for (const map of ctx.maps.data) {
+      if (String(map?.image_file || '') === fileId || String(map?.image || '') === fileId) {
+        places.push({
+          surface: 'map-image',
+          recordId: String(map.id),
+          label: `Map: ${map.title || map.id} (original image)`,
+          protected: false
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
+  if (ctx.sceneLayerObjects.ok) {
+    for (const row of ctx.sceneLayerObjects.data) {
+      const properties = (row?.properties && typeof row.properties === 'object') ? row.properties : {}
+      const imageFileId = String(properties?.imageFileId || properties?.fileId || '')
+      const imageUrl = String(properties?.imageUrl || '')
+      const matches = imageFileId === fileId || (imageUrl && stringContainsAssetReference(imageUrl, fileId))
+
+      if (matches) {
+        const map = mapById.get(String(row.map_id))
+        places.push({
+          surface: 'image-overlay',
+          recordId: String(row.id),
+          label: `Image Overlay: ${row.name || row.id} (Map: ${map?.title || row.map_id})`,
+          protected: false
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
+  if (ctx.mapPins.ok) {
+    for (const row of ctx.mapPins.data) {
+      if (String(row?.image || '') === fileId) {
+        const map = mapById.get(String(row.map_id))
+        places.push({
+          surface: 'map-pin',
+          recordId: String(row.id),
+          label: `Pin: ${row.title || row.id} (Map: ${map?.title || row.map_id})`,
+          protected: false
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
+  if (ctx.events.ok) {
+    for (const row of ctx.events.data) {
+      const metaImageFileId = parseEventMetaImageFileId(row?.body)
+      const bodyHasAssetUrl = stringContainsAssetReference(String(row?.body || ''), fileId)
+
+      if (metaImageFileId === fileId || bodyHasAssetUrl) {
+        const readable = mayReadRecord(principal, { worldId, visibility: row.visibility })
+        places.push({
+          surface: 'timeline-event',
+          recordId: String(row.id),
+          label: readable ? `Timeline event: ${row.title || row.id}` : 'Protected reference',
+          protected: !readable
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
+  if (ctx.contentWorkspace.ok) {
+    for (const row of ctx.contentWorkspace.data) {
+      const refs = findFileReferencesDeep(row?.authored_presentation, fileId)
+      if (refs.length) {
+        places.push({
+          surface: 'content-workspace',
+          recordId: String(row.id),
+          label: 'Used in a Content Workspace override',
+          protected: true
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
+  if (ctx.contentEntityRevisions.ok) {
+    for (const row of ctx.contentEntityRevisions.data) {
+      const refs = [
+        ...findFileReferencesDeep(row?.diff, fileId),
+        ...findFileReferencesDeep(row?.snapshot, fileId)
+      ]
+      if (refs.length) {
+        places.push({
+          surface: 'content-workspace-history',
+          recordId: String(row.id),
+          label: 'Used in a Content Workspace revision history',
+          protected: true
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
+  if (ctx.appSettings.ok) {
+    const row = ctx.appSettings.data
+    if (row && String(row.sidebar_image || '') === fileId) {
+      places.push({
+        surface: 'app-settings',
+        recordId: String(row.id),
+        label: 'Used as the platform background',
+        protected: true
+      })
+    }
+  } else {
+    anyFailed = true
+  }
+
+  return { places: dedupePlaces(places), anyFailed }
+}
+
+// The Gallery-listing shape: one World context load, then every
+// requested file id matched in memory against it. `fileIds` should be
+// exactly the ids the caller is about to display -- there is no reason
+// to request more.
+export async function checkFilesUsageBatch(
+  worldId: string,
+  fileIds: string[],
+  principal: Principal | null
+): Promise<Map<string, FileUsageResult>> {
+  // An empty Gallery page (no files, or a search with no matches) has
+  // nothing to check -- skip the 8-10 Directus queries loadWorldUsageContext
+  // would otherwise issue for zero files.
+  if (!fileIds.length) return new Map()
+
+  const ctx = await loadWorldUsageContext(worldId)
+  const results = new Map<string, FileUsageResult>()
+
+  for (const fileId of fileIds) {
+    const { places, anyFailed } = matchFile(ctx, worldId, fileId, principal)
+    const status: FileUsageStatus = places.length ? 'in-use' : anyFailed ? 'unknown' : 'none'
+    results.set(fileId, { status, places })
+  }
+
+  return results
+}
+
+// Single-file form -- used by the on-demand usage-detail endpoint and the
+// pre-delete guard. Same freshness/fail-closed behavior as the batch
+// form; this is not a cached read of it.
+export async function checkFileUsage(
+  worldId: string,
+  fileId: string,
+  principal: Principal | null
+): Promise<FileUsageResult> {
+  const results = await checkFilesUsageBatch(worldId, [fileId], principal)
+  return results.get(fileId) ?? { status: 'unknown', places: [] }
+}
+
+// "Validate requested files belong to the intended World" -- a World's
+// own capability check (`world.entity.edit`, etc.) authorizes acting
+// within THAT World; it says nothing about whether a caller-supplied
+// fileId is actually one of this World's own files. Mirrors
+// content-presentation-assets.ts's own `loadFile`/world_id comparison
+// exactly (the same question, same collection, same established
+// pattern), rather than inventing a second way to ask it. Any failure to
+// resolve the file (not found, a transient error) reports `false` --
+// callers should treat that as "not confirmed to belong here," i.e. a
+// 404, matching this codebase's own "don't reveal whether a record
+// exists, only that it isn't available to you" convention used elsewhere
+// (e.g. timelines/[timelineId].get.ts's World-mismatch 404).
+export async function verifyFileBelongsToWorld(worldId: string, fileId: string): Promise<boolean> {
+  try {
+    const res: any = await directusServiceRequest(`/files/${encodeURIComponent(fileId)}`, {
+      method: 'GET',
+      query: { fields: 'id,world_id' }
+    })
+    const row = res?.data
+    return !!row?.id && String(row.world_id ?? '') === String(worldId)
+  } catch {
+    return false
+  }
+}

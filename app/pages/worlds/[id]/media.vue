@@ -6,6 +6,17 @@ definePageMeta({
   layout: 'world-workspace'
 })
 
+type UsagePlace = {
+  surface: string
+  label: string
+  protected: boolean
+}
+
+type FileUsage = {
+  status: 'in-use' | 'none' | 'unknown'
+  places: UsagePlace[]
+}
+
 type MediaFile = {
   id: string
   title: string
@@ -18,6 +29,7 @@ type MediaFile = {
   height: number | null
   description: string
   url: string
+  usage?: FileUsage
 }
 
 const route = useRoute()
@@ -69,12 +81,64 @@ const { data, pending, refresh } = await useFetch(() => `/api/worlds/${worldId.v
   })
 })
 
+// Media Gallery Usage Indicators pass -- per-file usage status comes
+// back inline with the listing (server/utils/media-usage.ts, batched,
+// not one request per card). `usageOverrides` holds only the result of
+// an explicit on-demand re-check (see refreshUsage below), keyed by file
+// id, merged OVER the listing's own snapshot -- never the reverse, so a
+// fresh single-file check always wins over a possibly-stale page load.
+// Cleared on a genuine World switch so a stale override from a
+// DIFFERENT World's file id (component instance reuse across
+// `worlds/[id]/media` navigations, same risk already found and fixed in
+// AdminWorldPropertiesPanel.vue) can never survive into this World's
+// render.
+const usageOverrides = ref<Record<string, FileUsage>>({})
+const usageRefreshingId = ref('')
+
+watch(worldId, () => {
+  usageOverrides.value = {}
+  usageRefreshingId.value = ''
+})
+
 const files = computed<MediaFile[]>(() => {
   const value: any = data.value || {}
-  return Array.isArray(value.files) ? value.files : []
+  const raw = Array.isArray(value.files) ? value.files : []
+  return raw.map((file: MediaFile) => ({
+    ...file,
+    usage: usageOverrides.value[file.id] || file.usage
+  }))
 })
 
 const filteredFiles = computed(() => files.value)
+
+async function refreshUsage(file: MediaFile) {
+  usageRefreshingId.value = file.id
+
+  try {
+    const res: any = await $fetch(`/api/worlds/${worldId.value}/media/${file.id}/usage`)
+    usageOverrides.value = { ...usageOverrides.value, [file.id]: res.usage }
+  } catch {
+    // Leave the card showing its last known status -- the retry control
+    // stays available either way, never silently swapped to "No
+    // references found."
+  } finally {
+    if (usageRefreshingId.value === file.id) usageRefreshingId.value = ''
+  }
+}
+
+function usageStatusLabel(file: MediaFile) {
+  const status = file.usage?.status
+  if (status === 'in-use') return 'In use'
+  if (status === 'unknown') return 'Usage unknown'
+  return 'No references found'
+}
+
+function usageStatusClass(file: MediaFile) {
+  const status = file.usage?.status
+  if (status === 'in-use') return 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+  if (status === 'unknown') return 'border-red-500/25 bg-red-500/10 text-red-200'
+  return 'border-emerald-500/25 bg-emerald-500/10 text-emerald-200'
+}
 
 function formatBytes(value: number) {
   const bytes = Number(value || 0)
@@ -308,6 +372,41 @@ async function deleteFile(file: MediaFile) {
                 <span class="rounded-none border border-[rgba(201,164,90,0.18)] px-2 py-1">{{ formatBytes(file.filesize) }}</span>
                 <span v-if="formatDate(file.uploadedOn)" class="rounded-none border border-[rgba(201,164,90,0.18)] px-2 py-1">{{ formatDate(file.uploadedOn) }}</span>
               </div>
+
+              <div class="mt-2">
+                <span class="rounded-none border px-2 py-1 text-[11px]" :class="usageStatusClass(file)">
+                  {{ usageStatusLabel(file) }}
+                </span>
+              </div>
+
+              <details v-if="file.usage" class="mt-2 rounded-none border border-[rgba(201,164,90,0.14)] bg-black/20 p-2 text-[11px] text-[#9f9278]">
+                <summary class="cursor-pointer select-none text-[#d8ceb8]">
+                  Usage details{{ file.usage.places.length ? ` (${file.usage.places.length})` : '' }}
+                </summary>
+
+                <ul v-if="file.usage.places.length" class="mt-2 space-y-1">
+                  <li v-for="(place, index) in file.usage.places" :key="index">{{ place.label }}</li>
+                </ul>
+
+                <p v-else-if="file.usage.status === 'unknown'" class="mt-2">
+                  Could not fully verify this image's usage.
+                  <button
+                    type="button"
+                    class="ml-1 underline disabled:opacity-50"
+                    :disabled="usageRefreshingId === file.id"
+                    @click.stop="refreshUsage(file)"
+                  >
+                    {{ usageRefreshingId === file.id ? 'Checking...' : 'Retry' }}
+                  </button>
+                </p>
+
+                <p v-else class="mt-2">
+                  No references found among this World's maps, pins, entities, article text, timelines, or
+                  settings. This does not guarantee the image is safe to delete -- images pasted into article
+                  text as an external link, copies saved outside the app, or set as a character sheet's own
+                  display theme (stored in each player's browser, not checkable from here) can't be verified.
+                </p>
+              </details>
 
               <div class="mt-4 flex gap-2">
                 <button

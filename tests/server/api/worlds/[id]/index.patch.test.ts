@@ -12,12 +12,17 @@ import type { H3Event } from 'h3'
 
 import type { Principal } from '../../../../../server/utils/authorization'
 
-const { renameWorldMock } = vi.hoisted(() => ({
-  renameWorldMock: vi.fn()
+const { renameWorldMock, directusServiceRequestMock } = vi.hoisted(() => ({
+  renameWorldMock: vi.fn(),
+  directusServiceRequestMock: vi.fn()
 }))
 
 vi.mock('../../../../../server/utils/worlds', () => ({
   renameWorld: renameWorldMock
+}))
+
+vi.mock('../../../../../server/utils/directus', () => ({
+  directusServiceRequest: directusServiceRequestMock
 }))
 
 const handlerModule = await import('../../../../../server/api/worlds/[id]/index.patch')
@@ -45,6 +50,7 @@ function worldbuilderPrincipal(worldId: string): Principal {
 
 beforeEach(() => {
   renameWorldMock.mockReset()
+  directusServiceRequestMock.mockReset()
 })
 
 // h3's readBody reads from the request stream, which this fake event has
@@ -89,7 +95,7 @@ describe('PATCH /api/worlds/:id -- authorization', () => {
 
     const result: any = await handler(fakeEventWithBody('5', ownerPrincipal('5'), { name: 'New Name' }))
 
-    expect(renameWorldMock).toHaveBeenCalledWith('5', 'New Name')
+    expect(renameWorldMock).toHaveBeenCalledWith('5', 'New Name', { bannerFileId: undefined })
     expect(result.world.name).toBe('New Name')
     expect(result.changed).toBe(true)
   })
@@ -127,7 +133,7 @@ describe('PATCH /api/worlds/:id -- renameWorld result mapping', () => {
     await expect(
       handler(fakeEventWithBody('5', ownerPrincipal('5'), { name: 12345 }))
     ).rejects.toMatchObject({ statusCode: 400 })
-    expect(renameWorldMock).toHaveBeenCalledWith('5', '')
+    expect(renameWorldMock).toHaveBeenCalledWith('5', '', { bannerFileId: undefined })
   })
 
   it('reports changed:false for a no-op rename, as a success, not an error', async () => {
@@ -137,5 +143,62 @@ describe('PATCH /api/worlds/:id -- renameWorld result mapping', () => {
 
     expect(result.changed).toBe(false)
     expect(result.world.name).toBe('Same Name')
+  })
+})
+
+describe('PATCH /api/worlds/:id -- World Banner (bannerFileId)', () => {
+  it('an omitted bannerFileId is forwarded as undefined -- never a destructive no-op write', async () => {
+    renameWorldMock.mockResolvedValue({ ok: true, changed: true, world: { id: 5, name: 'New Name', slug: 'old-slug' } })
+
+    await handler(fakeEventWithBody('5', ownerPrincipal('5'), { name: 'New Name' }))
+
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+    expect(renameWorldMock).toHaveBeenCalledWith('5', 'New Name', { bannerFileId: undefined })
+  })
+
+  it('an explicit null bannerFileId (Remove) skips file lookup and forwards null', async () => {
+    renameWorldMock.mockResolvedValue({ ok: true, changed: true, world: { id: 5, name: 'Same Name', slug: 'old-slug', banner_image: null } })
+
+    await handler(fakeEventWithBody('5', ownerPrincipal('5'), { name: 'Same Name', bannerFileId: null }))
+
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+    expect(renameWorldMock).toHaveBeenCalledWith('5', 'Same Name', { bannerFileId: null })
+  })
+
+  it('a valid same-World image file is validated then forwarded to renameWorld', async () => {
+    directusServiceRequestMock.mockResolvedValue({ data: { id: 'file-1', world_id: 5, type: 'image/png' } })
+    renameWorldMock.mockResolvedValue({ ok: true, changed: true, world: { id: 5, name: 'Same Name', slug: 'old-slug', banner_image: 'file-1' } })
+
+    const result: any = await handler(fakeEventWithBody('5', ownerPrincipal('5'), { name: 'Same Name', bannerFileId: 'file-1' }))
+
+    expect(directusServiceRequestMock).toHaveBeenCalledWith('/files/file-1', { method: 'GET', query: { fields: 'id,world_id,type' } })
+    expect(renameWorldMock).toHaveBeenCalledWith('5', 'Same Name', { bannerFileId: 'file-1' })
+    expect(result.changed).toBe(true)
+  })
+
+  it('rejects a file belonging to a DIFFERENT World before ever calling renameWorld', async () => {
+    directusServiceRequestMock.mockResolvedValue({ data: { id: 'file-1', world_id: 999, type: 'image/png' } })
+
+    await expect(
+      handler(fakeEventWithBody('5', ownerPrincipal('5'), { name: 'Same Name', bannerFileId: 'file-1' }))
+    ).rejects.toMatchObject({ statusCode: 403 })
+    expect(renameWorldMock).not.toHaveBeenCalled()
+  })
+
+  it('rejects a non-image file type before ever calling renameWorld', async () => {
+    directusServiceRequestMock.mockResolvedValue({ data: { id: 'file-1', world_id: 5, type: 'application/pdf' } })
+
+    await expect(
+      handler(fakeEventWithBody('5', ownerPrincipal('5'), { name: 'Same Name', bannerFileId: 'file-1' }))
+    ).rejects.toMatchObject({ statusCode: 400 })
+    expect(renameWorldMock).not.toHaveBeenCalled()
+  })
+
+  it('403s for a Principal holding world.entity.edit but NOT world.settings.edit, even with no bannerFileId at all', async () => {
+    await expect(
+      handler(fakeEventWithBody('5', worldbuilderPrincipal('5'), { name: 'New Name', bannerFileId: 'file-1' }))
+    ).rejects.toMatchObject({ statusCode: 403 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+    expect(renameWorldMock).not.toHaveBeenCalled()
   })
 })

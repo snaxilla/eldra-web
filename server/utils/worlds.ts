@@ -40,7 +40,17 @@ export type WorldRecord = {
   description: string
   visibility: string
   owner_id: string | null
+  // Raw `directus_files` id, or null -- World-first sidebar header + custom
+  // World banner pass. Needed (alongside the derived `_url` field below) so
+  // renameWorld's own no-op/changed detection can compare the SUBMITTED
+  // file id against the CURRENTLY STORED one without re-deriving it from a
+  // URL string.
+  banner_image: string | null
   banner_image_url: string | null
+  // Still always null -- out of scope for this pass (CLAUDE.md's Scene
+  // Graph-style "don't let one task's fix silently activate an unrelated
+  // surface" rule: the `sidebar_image` column/column-usage, if any, belongs
+  // to a future task, not this one).
   sidebar_image_url: string | null
 }
 
@@ -52,11 +62,31 @@ export type WorldRecord = {
 const DEFAULT_SYSTEM_KEY = 'dnd5e'
 const DEFAULT_VISIBILITY: WorldVisibility = 'private'
 
-const WORLD_FIELDS = 'id,name,slug,system_key,description,visibility,owner_id'
+// Wildcard, not an itemized `fields` list -- `banner_image` is an ADDITIVE
+// column (scripts/directus/alter-worlds-banner-image.mjs) that may not
+// exist yet on a given Directus instance's schema. Directus rejects a
+// `fields` request naming an unknown field outright (confirmed precedent:
+// server/api/worlds/[id]/presentation/[pageKey].get.ts's own `fields: '*'`
+// comment, and world-presentation-settings.ts), which would otherwise turn
+// "the migration hasn't run here yet" into every create/getWorldById/
+// renameWorld call 500ing -- including the pre-existing, banner-unrelated
+// plain-name-rename path, since renameWorld calls getWorldById internally.
+// A missing column just reads as undefined on the row, resolved by
+// normalizeWorld exactly like "no banner set".
+const WORLD_FIELDS = '*'
 
 // Shared by both GET /api/worlds and POST /api/worlds (server/api/worlds/index.get.ts
 // imports this too) so the two never drift into two different ideas of
 // what a World looks like on the wire.
+//
+// `GET /api/worlds/:id` (server/api/worlds/[id]/index.get.ts, the route the
+// sidebar/World Properties actually fetch through) does NOT call this --
+// it spreads the raw Directus row directly with `fields=*` and derives
+// `banner_image_url` itself. This function's own `banner_image_url` is
+// only reached via createWorld/getWorldById/renameWorld (World creation,
+// and World Properties' name+banner save path), but derives it the exact
+// same way (`/api/assets/:id`) so the two never answer differently for
+// the same row.
 export function normalizeWorld(row: any): WorldRecord {
   return {
     id: row.id,
@@ -67,7 +97,8 @@ export function normalizeWorld(row: any): WorldRecord {
     description: row.description || '',
     visibility: row.visibility || 'private',
     owner_id: row.owner_id ?? null,
-    banner_image_url: null,
+    banner_image: row.banner_image ? String(row.banner_image) : null,
+    banner_image_url: row.banner_image ? `/api/assets/${row.banner_image}` : null,
     sidebar_image_url: null
   }
 }
@@ -196,10 +227,30 @@ export async function getWorldById(worldId: string | number): Promise<WorldRecor
 // policy, established by createWorld itself never checking name
 // uniqueness (only `slug` has a uniqueness constraint) -- so this
 // function does not invent a new restriction creation never had.
-// No-op (see `changed` on the result): if the trimmed name is identical
-// to the current stored name, this skips the Directus write entirely
-// rather than issuing a no-op PATCH.
-export async function renameWorld(worldId: string | number, rawName: string): Promise<RenameWorldResult> {
+// No-op (see `changed` on the result): if neither the trimmed name nor
+// (when submitted) the banner differ from what's currently stored, this
+// skips the Directus write entirely rather than issuing a no-op PATCH.
+//
+// `options.bannerFileId` -- World-first sidebar header + custom World
+// banner pass -- is the smallest extension to this existing name-only
+// function rather than a second, parallel "update World" function:
+//   - omitted (the default, and every pre-existing 2-arg call site/test)
+//     -> `banner_image` is left completely untouched, never written.
+//   - `null` -> explicit Remove: clears the stored banner reference. The
+//     underlying file itself is never touched or deleted -- this column
+//     only ever stores a reference, exactly like background_file_id.
+//   - a file id string -> Choose/Change: stores that id. The caller
+//     (server/api/worlds/[id]/index.patch.ts) is responsible for
+//     validating the id (same-World ownership + supported image type,
+//     reusing world-page-presentation.ts's existing validateBackgroundFile)
+//     BEFORE calling this -- this function only writes what it's given,
+//     matching how the page-presentation save route/util already split
+//     that responsibility.
+export async function renameWorld(
+  worldId: string | number,
+  rawName: string,
+  options: { bannerFileId?: string | null } = {}
+): Promise<RenameWorldResult> {
   const name = String(rawName ?? '').trim()
 
   if (!name) {
@@ -214,15 +265,28 @@ export async function renameWorld(worldId: string | number, rawName: string): Pr
     return { ok: false, stage: 'not-found' }
   }
 
-  if (current.name === name) {
+  const nameChanged = current.name !== name
+  const bannerSubmitted = Object.prototype.hasOwnProperty.call(options, 'bannerFileId') && options.bannerFileId !== undefined
+  const bannerFileId = bannerSubmitted ? options.bannerFileId ?? null : null
+  const bannerChanged = bannerSubmitted && current.banner_image !== bannerFileId
+
+  if (!nameChanged && !bannerChanged) {
     return { ok: true, world: current, changed: false }
   }
+
+  const body: Record<string, unknown> = {}
+  if (nameChanged) body.name = name
+  if (bannerChanged) body.banner_image = bannerFileId
 
   const res: any = await directusServiceRequest(`/items/worlds/${encodeURIComponent(String(worldId))}`, {
     method: 'PATCH',
     query: { fields: WORLD_FIELDS },
-    body: { name }
+    body
   })
 
-  return { ok: true, world: normalizeWorld(res?.data ?? { ...current, name }), changed: true }
+  return {
+    ok: true,
+    world: normalizeWorld(res?.data ?? { ...current, ...body }),
+    changed: true
+  }
 }

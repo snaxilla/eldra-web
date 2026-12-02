@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import WorldSearchControl from '~/components/world/WorldSearchControl.vue'
+import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 
 const props = defineProps<{
   world: any
@@ -52,6 +53,17 @@ const emit = defineEmits<{
 const showPins = useState<boolean>('world-map-show-pins', () => true)
 
 const worldId = computed(() => String(props.world?.id || ''))
+
+// World-first sidebar header + custom World banner pass. `world.banner_image_url`
+// (server/api/worlds/[id]/index.get.ts) is the ORIGINAL asset URL -- never
+// rendered directly (per the task's own "no new transform preset, don't
+// download the original for a navigation banner" instruction); this reuses
+// the SAME `?preset=card` derivative the Media Gallery/picker already use
+// (app/lib/media/thumbnail-url.ts), the only existing thumbnail preset.
+const bannerImageUrl = computed(() => {
+  const raw = String(props.world?.banner_image_url || '').trim()
+  return raw ? buildCardThumbnailUrl(raw) : ''
+})
 
 const navItems = computed(() => [
   { label: 'World Map', icon: 'i-lucide-map', to: `/worlds/${worldId.value}` },
@@ -201,27 +213,48 @@ const navItems = computed(() => [
 
     <!-- EXPANDED -->
     <template v-else>
-      <div class="eldra-sidebar-brand p-4">
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-3">
-            <span class="eldra-ornament-emblem" aria-hidden="true" />
-            <div>
-              <div class="eldra-sidebar-brandmark eldra-display text-2xl text-eldra-text-strong">Eldra</div>
-              <div class="text-xs uppercase tracking-[0.28em] text-eldra-text-faint">World Platform</div>
+      <div class="eldra-sidebar-brand relative overflow-hidden p-4">
+        <!-- Optional World Banner -- World Properties -> World Banner.
+             `:key="worldId"` forces the <img> node itself to be recreated
+             (not merely have its `src` swapped) on a World switch, the
+             SAME technique WorldMediaPicker.vue's own selected-file
+             preview already uses for the identical "don't show the
+             previous image for a brief instant while the new one loads"
+             problem -- otherwise the OLD bitmap could stay painted here
+             for a frame while this World's own banner downloads. -->
+        <div v-if="bannerImageUrl" class="absolute inset-0" aria-hidden="true">
+          <img :key="worldId" :src="bannerImageUrl" alt="" class="h-full w-full object-cover">
+          <div class="absolute inset-0 bg-gradient-to-b from-black/50 via-black/40 to-black/72" />
+        </div>
+
+        <div class="relative flex items-start justify-between gap-3">
+          <div class="min-w-0 flex-1">
+            <div
+              class="eldra-display line-clamp-2 break-words text-xl leading-tight"
+              :class="bannerImageUrl ? 'text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]' : 'text-eldra-text-strong'"
+              :title="world?.name"
+            >
+              {{ world?.name || 'Untitled World' }}
+            </div>
+
+            <div
+              class="mt-1.5 text-[10px] uppercase tracking-[0.28em]"
+              :class="bannerImageUrl ? 'text-white/70' : 'text-eldra-text-faint'"
+            >
+              Eldra &middot; World Platform
             </div>
           </div>
 
           <button
-            class="rounded-none border border-eldra-accent/24 p-2 text-eldra-text-dim transition hover:bg-eldra-accent/10 hover:text-eldra-text-strong"
+            class="shrink-0 rounded-none border p-2 transition"
+            :class="bannerImageUrl
+              ? 'border-white/30 text-white/80 hover:bg-white/10 hover:text-white'
+              : 'border-eldra-accent/24 text-eldra-text-dim hover:bg-eldra-accent/10 hover:text-eldra-text-strong'"
             aria-label="Collapse navigation"
             @click="emit('toggle-collapse')"
           >
             <UIcon name="i-lucide-panel-left-close" class="h-4 w-4" />
           </button>
-        </div>
-
-        <div class="eldra-display mt-4 text-base leading-snug text-eldra-text">
-          {{ world?.name }}
         </div>
       </div>
 

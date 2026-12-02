@@ -59,9 +59,17 @@ describe('normalizeWorld', () => {
       description: 'A world',
       visibility: 'private',
       owner_id: 'account-1',
+      banner_image: null,
       banner_image_url: null,
       sidebar_image_url: null
     })
+  })
+
+  it('derives banner_image/banner_image_url from a stored banner_image file id', () => {
+    const world = normalizeWorld({ id: 7, name: 'Varin', banner_image: 'file-abc' })
+
+    expect(world.banner_image).toBe('file-abc')
+    expect(world.banner_image_url).toBe('/api/assets/file-abc')
   })
 
   it('falls back to defaults for a sparse row', () => {
@@ -184,7 +192,7 @@ describe('createWorld', () => {
     expect(getCallCount).toBe(2)
   })
 
-  it('requests only the envelope fields on create, never the full row wholesale', async () => {
+  it('requests fields=* on create, not an itemized list -- banner_image may not exist on this schema yet', async () => {
     directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
       if (options.method === 'GET') return { data: [] }
       return { data: { id: 16, ...options.body } }
@@ -193,7 +201,7 @@ describe('createWorld', () => {
     await createWorld({ name: 'World', ownerAccountId: 'account-1' })
 
     const postCall = directusServiceRequestMock.mock.calls.find(([, options]) => options.method === 'POST')
-    expect(postCall?.[1].query.fields).toBe('id,name,slug,system_key,description,visibility,owner_id')
+    expect(postCall?.[1].query.fields).toBe('*')
   })
 })
 
@@ -220,6 +228,14 @@ describe('getWorldById', () => {
     directusServiceRequestMock.mockRejectedValue(new Error('network error'))
 
     expect(await getWorldById(5)).toBeNull()
+  })
+
+  it('requests fields=*, never an itemized list -- an unknown field name would make Directus reject the whole request pre-migration', async () => {
+    directusServiceRequestMock.mockResolvedValue({ data: { id: 5, name: 'Solaris', slug: 'solaris' } })
+
+    await getWorldById(5)
+
+    expect(directusServiceRequestMock).toHaveBeenCalledWith('/items/worlds/5', { method: 'GET', query: { fields: '*' } })
   })
 })
 
@@ -338,5 +354,108 @@ describe('renameWorld -- World Properties (Game Admin -> World Properties -> cha
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.world.name).toBe('Solaris')
+  })
+})
+
+describe('renameWorld -- banner option (World-first sidebar header + custom World banner)', () => {
+  beforeEach(() => {
+    directusServiceRequestMock.mockReset()
+  })
+
+  it('omitted bannerFileId never writes banner_image, even when the name changes', async () => {
+    directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+      if (options.method === 'GET') return { data: { id: 5, name: 'Old Name', slug: 'old-slug', banner_image: 'existing-file' } }
+      return { data: { id: 5, name: options.body.name, slug: 'old-slug', banner_image: 'existing-file' } }
+    })
+
+    const result = await renameWorld(5, 'New Name')
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.world.banner_image).toBe('existing-file')
+    const patchCall = directusServiceRequestMock.mock.calls.find(([, options]) => options.method === 'PATCH')
+    expect(patchCall?.[1].body).toEqual({ name: 'New Name' })
+    expect(patchCall?.[1].body).not.toHaveProperty('banner_image')
+  })
+
+  it('a string bannerFileId sets banner_image, even when the name is unchanged', async () => {
+    directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+      if (options.method === 'GET') return { data: { id: 5, name: 'Same Name', slug: 'old-slug', banner_image: null } }
+      return { data: { id: 5, name: 'Same Name', slug: 'old-slug', banner_image: options.body.banner_image } }
+    })
+
+    const result = await renameWorld(5, 'Same Name', { bannerFileId: 'new-file-id' })
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.changed).toBe(true)
+    expect(result.world.banner_image).toBe('new-file-id')
+    const patchCall = directusServiceRequestMock.mock.calls.find(([, options]) => options.method === 'PATCH')
+    expect(patchCall?.[1].body).toEqual({ banner_image: 'new-file-id' })
+  })
+
+  it('a null bannerFileId clears an existing banner_image (Remove), without deleting the underlying file', async () => {
+    directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+      if (options.method === 'GET') return { data: { id: 5, name: 'Same Name', slug: 'old-slug', banner_image: 'existing-file' } }
+      return { data: { id: 5, name: 'Same Name', slug: 'old-slug', banner_image: null } }
+    })
+
+    const result = await renameWorld(5, 'Same Name', { bannerFileId: null })
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.changed).toBe(true)
+    expect(result.world.banner_image).toBeNull()
+    expect(result.world.banner_image_url).toBeNull()
+    const patchCall = directusServiceRequestMock.mock.calls.find(([, options]) => options.method === 'PATCH')
+    expect(patchCall?.[1].body).toEqual({ banner_image: null })
+    // No /files DELETE or similar -- this function only ever touches `worlds`.
+    expect(directusServiceRequestMock.mock.calls.every(([path]) => String(path).startsWith('/items/worlds'))).toBe(true)
+  })
+
+  it('a bannerFileId identical to the current one is a no-op, just like an unchanged name', async () => {
+    directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+      if (options.method === 'GET') return { data: { id: 5, name: 'Same Name', slug: 'old-slug', banner_image: 'same-file' } }
+      throw new Error('should never PATCH for a no-op banner')
+    })
+
+    const result = await renameWorld(5, 'Same Name', { bannerFileId: 'same-file' })
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.changed).toBe(false)
+    const patchCall = directusServiceRequestMock.mock.calls.find(([, options]) => options.method === 'PATCH')
+    expect(patchCall).toBeUndefined()
+  })
+
+  it('a changed name AND a changed banner are written together in one PATCH', async () => {
+    directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+      if (options.method === 'GET') return { data: { id: 5, name: 'Old Name', slug: 'old-slug', banner_image: 'old-file' } }
+      return { data: { id: 5, name: options.body.name, slug: 'old-slug', banner_image: options.body.banner_image } }
+    })
+
+    const result = await renameWorld(5, 'New Name', { bannerFileId: 'new-file' })
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.world.name).toBe('New Name')
+    expect(result.world.banner_image).toBe('new-file')
+    const patchCalls = directusServiceRequestMock.mock.calls.filter(([, options]) => options.method === 'PATCH')
+    expect(patchCalls).toHaveLength(1)
+    expect(patchCalls[0][1].body).toEqual({ name: 'New Name', banner_image: 'new-file' })
+  })
+
+  it('both the internal GET (via getWorldById) and the write PATCH request fields=*, never an itemized list naming banner_image', async () => {
+    directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+      if (options.method === 'GET') return { data: { id: 5, name: 'Old Name', slug: 'old-slug', banner_image: 'old-file' } }
+      return { data: { id: 5, name: options.body.name, slug: 'old-slug', banner_image: options.body.banner_image } }
+    })
+
+    await renameWorld(5, 'New Name', { bannerFileId: 'new-file' })
+
+    const getCall = directusServiceRequestMock.mock.calls.find(([, options]) => options.method === 'GET')
+    const patchCall = directusServiceRequestMock.mock.calls.find(([, options]) => options.method === 'PATCH')
+    expect(getCall?.[1].query.fields).toBe('*')
+    expect(patchCall?.[1].query.fields).toBe('*')
   })
 })

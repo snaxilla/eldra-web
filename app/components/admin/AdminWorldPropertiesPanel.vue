@@ -36,6 +36,7 @@
 //      the parent only ever needs the answer right when the user clicks
 //      another section) and confirms before switching away.
 import { onBeforeRouteLeave } from 'vue-router'
+import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 import { worldDataCacheKey, WORLDS_LIST_CACHE_KEY } from '~/lib/eldra/world-cache-keys'
 
 const props = defineProps<{
@@ -48,6 +49,7 @@ type WorldRecord = {
   id: string | number
   name: string
   slug: string
+  banner_image_url?: string | null
   capabilities?: string[]
 }
 
@@ -62,13 +64,74 @@ const busy = ref(false)
 const message = ref('')
 const messageIsError = ref(false)
 
+// World Banner -- World-first sidebar header + custom World banner pass.
+// `savedBannerImageUrl`/`draftBannerImageUrl` are the ORIGINAL asset URL
+// (never a thumbnail -- the preview below derives its own `?preset=card`
+// thumbnail from this, matching WorldPagePresentationPanel.vue's own
+// "store the original, display a derivative" split). `bannerTouched`
+// tracks whether the user has explicitly Chosen/Changed/Removed a banner
+// THIS session -- distinct from the name's own `dirty` comparison, since
+// there is no "banner draft equals saved banner" comparison to make: the
+// server contract is omitted-field-means-untouched (see
+// server/api/worlds/[id]/index.patch.ts), so `bannerFileId` must only
+// ever be included in the Save request when the user actually interacted
+// with this control, never merely because a banner happens to exist.
+const savedBannerImageUrl = ref<string | null>(null)
+const draftBannerImageUrl = ref<string | null>(null)
+const bannerTouched = ref(false)
+// The value to submit as `bannerFileId` once `bannerTouched` is true --
+// a real file id string (Choose/Change) or `null` (Remove).
+const pendingBannerFileId = ref<string | null>(null)
+const pickerOpen = ref(false)
+const bannerPreviewButtonRef = ref<HTMLButtonElement | null>(null)
+
+// Which World's own data the banner draft above currently belongs to.
+// Needed because this panel's instance (and therefore every ref above)
+// can be REUSED across a genuine World switch: Vue Router reuses a page
+// component across a navigation that only changes a route param, which
+// applies here (`/worlds/[id]/admin` -> a different `id`, e.g. browser
+// back/forward between two previously-visited Worlds' admin pages) --
+// `onBeforeRouteLeave` below only gates whether that navigation is
+// ALLOWED to proceed ("Discard unsaved changes?"), it does not itself
+// reset any local ref once the user confirms. Without this check, an
+// in-progress, unsaved banner choice for World A would otherwise survive
+// into World B's own render of this same panel instance.
+const bannerDraftWorldId = ref<string | null>(null)
+
 watch(
   world,
   (value) => {
     saved.value = value?.name || ''
     draft.value = value?.name || ''
+
+    const incomingWorldId = value?.id != null ? String(value.id) : null
+    if (incomingWorldId !== bannerDraftWorldId.value) {
+      // A genuine World switch, not a same-World refresh -- discard any
+      // stale/unsaved banner draft unconditionally, exactly like `name`
+      // above already does for every World switch.
+      bannerTouched.value = false
+      pendingBannerFileId.value = null
+      bannerDraftWorldId.value = incomingWorldId
+    }
+
+    // Guarded so a payload refresh triggered by something else entirely,
+    // for THIS SAME World (another open tab/panel saving, which calls
+    // refreshNuxtData for this exact World's cache key), can never
+    // clobber an in-progress, unsaved banner choice out from under the
+    // user -- mirrors why the name side of this watch is safe already:
+    // Nuxt only re-runs this fetch on an explicit refreshNuxtData, which
+    // this panel itself only calls AFTER its own save has already
+    // cleared `bannerTouched`.
+    if (!bannerTouched.value) {
+      savedBannerImageUrl.value = value?.banner_image_url || null
+      draftBannerImageUrl.value = savedBannerImageUrl.value
+    }
   },
   { immediate: true }
+)
+
+const draftBannerThumbnailUrl = computed(() =>
+  draftBannerImageUrl.value ? buildCardThumbnailUrl(draftBannerImageUrl.value) : ''
 )
 
 // Established validation/limits -- the SAME rule createWorld itself
@@ -86,7 +149,7 @@ const trimmedDraft = computed(() => draft.value.trim())
 // (which renameWorld's own trim would discard anyway) must not enable
 // Save for what the server would correctly treat as a no-op, and must
 // not disable Cancel/Revert when it is the only thing that changed.
-const dirty = computed(() => trimmedDraft.value !== saved.value)
+const dirty = computed(() => trimmedDraft.value !== saved.value || bannerTouched.value)
 const isEmpty = computed(() => trimmedDraft.value.length === 0)
 const isTooLong = computed(() => trimmedDraft.value.length > MAX_NAME_LENGTH)
 const canSave = computed(() => dirty.value && !isEmpty.value && !isTooLong.value && !busy.value)
@@ -104,6 +167,37 @@ const canEdit = computed(() => {
 
 function revert() {
   draft.value = saved.value
+  draftBannerImageUrl.value = savedBannerImageUrl.value
+  bannerTouched.value = false
+  pendingBannerFileId.value = null
+  message.value = ''
+  messageIsError.value = false
+}
+
+function openBannerPicker() {
+  if (busy.value) return
+  pickerOpen.value = true
+}
+
+// Mirrors WorldPagePresentationPanel.vue's onBackgroundSelected -- only
+// this explicit "Use This Image" action changes anything; browsing or
+// Cancelling the picker never does. Unlike that panel, this ONLY updates
+// the draft (bannerTouched/pendingBannerFileId) -- no Directus write
+// happens until this panel's own Save button is clicked.
+function onBannerSelected(file: { id: string; url: string }) {
+  if (!file?.id) return
+  pendingBannerFileId.value = String(file.id)
+  draftBannerImageUrl.value = file.url || null
+  bannerTouched.value = true
+  message.value = ''
+  messageIsError.value = false
+}
+
+function removeBanner() {
+  if (busy.value) return
+  pendingBannerFileId.value = null
+  draftBannerImageUrl.value = null
+  bannerTouched.value = true
   message.value = ''
   messageIsError.value = false
 }
@@ -116,13 +210,20 @@ async function save() {
   messageIsError.value = false
 
   try {
+    const body: Record<string, unknown> = { name: trimmedDraft.value }
+    if (bannerTouched.value) body.bannerFileId = pendingBannerFileId.value
+
     const result: any = await $fetch(`/api/worlds/${worldId.value}`, {
       method: 'PATCH',
-      body: { name: trimmedDraft.value }
+      body
     })
 
     saved.value = result?.world?.name ?? trimmedDraft.value
     draft.value = saved.value
+    savedBannerImageUrl.value = result?.world?.banner_image_url ?? (bannerTouched.value ? draftBannerImageUrl.value : savedBannerImageUrl.value)
+    draftBannerImageUrl.value = savedBannerImageUrl.value
+    bannerTouched.value = false
+    pendingBannerFileId.value = null
     message.value = result?.changed === false ? 'No change to save.' : 'Saved.'
 
     // The rename itself already succeeded above -- a failure refreshing
@@ -176,6 +277,16 @@ onBeforeRouteLeave(() => {
 
 defineExpose({ dirty })
 
+// WorldMediaPicker has no focus-management of its own (confirmed by
+// WorldPagePresentationPanel.vue's own identical watch, the established
+// precedent for this exact nested-picker situation) -- restores focus to
+// the button that opened it once it closes.
+watch(pickerOpen, (isOpen, wasOpen) => {
+  if (!isOpen && wasOpen) {
+    nextTick(() => bannerPreviewButtonRef.value?.focus())
+  }
+})
+
 if (typeof window !== 'undefined') {
   window.addEventListener('beforeunload', beforeUnloadGuard)
   onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnloadGuard))
@@ -226,6 +337,75 @@ if (typeof window !== 'undefined') {
         <p v-else-if="isTooLong" class="text-xs text-red-300">
           World name must be {{ MAX_NAME_LENGTH }} characters or fewer.
         </p>
+      </div>
+
+      <div class="mt-6 grid gap-3 md:max-w-md">
+        <div>
+          <span class="text-[11px] uppercase tracking-[0.3em] text-eldra-text-faint">World Banner (optional)</span>
+          <p class="mt-1 text-xs leading-5 text-eldra-text-faint">
+            Identifies this World in the navigation sidebar header. Removing it only clears this association --
+            the image itself stays in the Media Gallery.
+          </p>
+        </div>
+
+        <button
+          ref="bannerPreviewButtonRef"
+          type="button"
+          class="group relative block aspect-[3/1] w-full cursor-pointer overflow-hidden rounded-none border border-eldra-accent/30 bg-eldra-well/54 text-left shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] transition hover:border-eldra-accent/58 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-eldra-accent/70 disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="busy || !canEdit"
+          :aria-label="draftBannerThumbnailUrl ? 'Change World Banner image' : 'Choose a World Banner image from the Media Gallery'"
+          @click="openBannerPicker"
+        >
+          <img
+            v-if="draftBannerThumbnailUrl"
+            :key="draftBannerThumbnailUrl"
+            :src="draftBannerThumbnailUrl"
+            alt=""
+            class="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+          >
+
+          <div
+            v-else
+            class="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center"
+          >
+            <UIcon name="i-lucide-image-plus" class="h-6 w-6 text-eldra-text-faint" />
+            <div class="text-xs leading-5 text-eldra-text-faint">
+              Click to pick a banner image from the Media Gallery.
+            </div>
+          </div>
+
+          <div
+            v-if="draftBannerThumbnailUrl"
+            class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition group-hover:bg-black/55 group-hover:opacity-100 group-focus-visible:bg-black/55 group-focus-visible:opacity-100"
+          >
+            <span class="rounded-none border border-eldra-accent/42 bg-black/60 px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.12em] text-white">
+              Change banner
+            </span>
+          </div>
+        </button>
+
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="text-[10px] uppercase tracking-[0.16em] text-[#756a57]">
+            {{ draftBannerThumbnailUrl ? 'Click to change' : 'Click to choose' }}
+          </div>
+          <button
+            v-if="draftBannerThumbnailUrl"
+            type="button"
+            class="text-[11px] uppercase tracking-[0.16em] text-eldra-text-dim transition hover:text-red-300 disabled:opacity-50"
+            :disabled="busy || !canEdit"
+            @click="removeBanner"
+          >
+            Remove
+          </button>
+        </div>
+
+        <WorldMediaPicker
+          v-model:open="pickerOpen"
+          :world-id="worldId"
+          title="Choose World Banner"
+          select-label="Use This Image"
+          @select="onBannerSelected"
+        />
       </div>
 
       <div

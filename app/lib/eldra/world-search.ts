@@ -63,24 +63,73 @@ export type WorldSearchResponse = {
   partialFailures: WorldSearchResultType[]
 }
 
-// Deterministic match rank for one candidate title against the (already
-// trimmed, already lowercased) query: 0 = exact match, 1 = title starts
-// with the query, 2 = title contains the query elsewhere, `null` = no
-// match at all (caller excludes it). Pure, and the ONLY place "deterministic
+// Word-order-independent matching tier's own explicit bound: a query is
+// tokenized into at most this many DISTINCT words before being tested --
+// never unbounded, so a pathological query (hundreds of space-separated
+// words) cannot blow up the `every token` scan below into O(words ×
+// title-words) over an attacker-chosen word count. 8 is deliberately
+// generous for the real use case (a few-word title searched in any
+// order) while still being a fixed, small ceiling.
+export const MAX_QUERY_TOKENS = 8
+
+// Split on whitespace, lowercase, drop empties -- the SAME normalization
+// `matchRank` already applies to a whole query/title string, applied
+// per-word instead. Exported for the regression tests' direct coverage.
+export function tokenizeSearchText(text: string): string[] {
+  return String(text || '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+}
+
+// Deterministic match rank for one candidate title against the query:
+// 0 = exact match, 1 = title starts with the query, 2 = title contains
+// the query elsewhere (all three as a single contiguous phrase), 3 =
+// every DISTINCT, bounded-count query word appears SOMEWHERE in the
+// title, in ANY order (word-order-independent -- "Healing Potion" and
+// "Potion Healing" both find "Potion of Healing"), `null` = no match at
+// all (caller excludes it). Pure, and the ONLY place "deterministic
 // ranking: exact name, name prefix, then other name matches" (the task's
 // own wording) is decided -- every source below calls this one function
 // rather than each inventing its own comparison.
-export function matchRank(normalizedQuery: string, title: string): 0 | 1 | 2 | null {
+//
+// Rank 3 is checked strictly AFTER ranks 0-2, never instead of them: a
+// title that already matches the query as one contiguous phrase always
+// outranks a title that only matches token-by-token, and nothing in this
+// function can promote a token match above a phrase match.
+// `normalizedQuery`/`title` are re-trimmed/lowercased here (not merely
+// trusted from the caller) so this function is correct standalone, which
+// the regression tests exercise directly.
+export function matchRank(normalizedQuery: string, title: string): 0 | 1 | 2 | 3 | null {
+  const trimmedQuery = String(normalizedQuery || '').trim().toLowerCase()
   const normalizedTitle = String(title || '').trim().toLowerCase()
-  if (!normalizedQuery || !normalizedTitle) return null
+  if (!trimmedQuery || !normalizedTitle) return null
 
-  if (normalizedTitle === normalizedQuery) return 0
-  if (normalizedTitle.startsWith(normalizedQuery)) return 1
-  if (normalizedTitle.includes(normalizedQuery)) return 2
-  return null
+  if (normalizedTitle === trimmedQuery) return 0
+  if (normalizedTitle.startsWith(trimmedQuery)) return 1
+  if (normalizedTitle.includes(trimmedQuery)) return 2
+
+  // Deduped (repeated query words cost nothing extra) and bounded (see
+  // MAX_QUERY_TOKENS above) BEFORE the `every` scan below, so both the
+  // token count and the work done are capped regardless of input size.
+  // A single-token query that already failed the contains check above
+  // (rank 2 IS "this one token appears in the title") has nothing further
+  // this tier could find -- requiring >= 2 distinct tokens here is exact,
+  // not merely a shortcut, and this is what makes rank 3 require ALL
+  // tokens (AND), never just one shared, possibly-trivial word.
+  const queryTokens = Array.from(new Set(tokenizeSearchText(trimmedQuery))).slice(0, MAX_QUERY_TOKENS)
+  if (queryTokens.length < 2) return null
+
+  const titleTokens = tokenizeSearchText(normalizedTitle)
+  const everyTokenPresent = queryTokens.every((queryToken) =>
+    titleTokens.some((titleToken) => titleToken.includes(queryToken))
+  )
+
+  return everyTokenPresent ? 3 : null
 }
 
-export type RankedSearchCandidate = WorldSearchResult & { __rank: 0 | 1 | 2 }
+export type RankedSearchCandidate = WorldSearchResult & { __rank: 0 | 1 | 2 | 3 }
 
 // The final per-type result cap -- exported so server/utils/world-search.ts
 // can size its own per-type DB query tiers to EXACTLY this number rather
@@ -137,6 +186,15 @@ export function rankAndCapSearchResults(
 // agree on the same number rather than each hardcoding "2" independently.
 export const WORLD_SEARCH_MIN_QUERY_LENGTH = 2
 
+// Explicit upper bound too (word-order matching pass) -- nothing
+// previously stopped an arbitrarily long pasted string from reaching
+// `searchWorld`'s full multi-source fan-out. 200 chars is far beyond any
+// real title search while still being a fixed, small ceiling; an
+// over-length query is treated exactly like an under-length one (no
+// request fires, empty results), never an error.
+export const WORLD_SEARCH_MAX_QUERY_LENGTH = 200
+
 export function isSearchableQuery(rawQuery: string): boolean {
-  return String(rawQuery || '').trim().length >= WORLD_SEARCH_MIN_QUERY_LENGTH
+  const length = String(rawQuery || '').trim().length
+  return length >= WORLD_SEARCH_MIN_QUERY_LENGTH && length <= WORLD_SEARCH_MAX_QUERY_LENGTH
 }

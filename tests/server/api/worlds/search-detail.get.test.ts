@@ -87,6 +87,37 @@ describe('GET /api/worlds/:id/search/detail', () => {
     expect(String(result.summary)).toContain('bright streak')
   })
 
+  // Context-details pass: a search-selected catalogue item must carry
+  // the SAME mechanics lines (Type/Rarity/Damage/Weight/Value/Source) the
+  // Items collection page already computes via these exact three
+  // functions for this exact row shape (entities.get.ts's list route) --
+  // reused here, never reimplemented.
+  it('resolves a catalogue item with mechanics lines (Type/Rarity/Damage/Weight/Value/Source), matching the collection page', async () => {
+    getCatalogueBackedEntityRowsMock.mockResolvedValue([
+      {
+        id: 'catalogue:phb:longsword', title: 'Longsword', slug: 'longsword-phb', entity_type: 'item',
+        packageId: 'phb', customized: false, effectiveImageOverride: undefined,
+        blocks: [{
+          block_key: 'item_core', blockKey: 'item_core',
+          data: { item_type: 'M', rarity: '', damage: '1d8', damage_type: 'slashing', weight: '3 lb.', value: '15 gp' }
+        }]
+      }
+    ])
+    const p = principal({ [WORLD_ID]: ['world.read'] })
+
+    const result = await handler(event(p, { entityType: 'item', packageId: 'phb', slug: 'longsword-phb' }))
+
+    expect(result.displayType).toBe('Melee Weapon')
+    expect(result.collectionFacet).toBe('Melee Weapon')
+    expect(result.collectionMetaLines).toEqual([
+      'Type: Melee Weapon',
+      'Damage: 1d8 Slashing',
+      'Weight: 3 lb.',
+      'Value: 15 gp',
+      'Source: PHB'
+    ])
+  })
+
   it('resolves a catalogue enemy via the enemy-specific bridge, not the generic one', async () => {
     getCatalogueBackedEnemyRowsMock.mockResolvedValue([
       { id: 'catalogue:mm:goblin', title: 'Goblin', slug: 'goblin', packageId: 'mm', summary: 'A small, vicious humanoid.', imageUrl: '/api/5etools-img/goblin.webp', blocks: [] }

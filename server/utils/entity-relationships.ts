@@ -246,7 +246,20 @@ function normalizeRelationship(row: any, entityMap: Map<number, any>, perspectiv
 }
 
 export async function listEntityRelationships(worldId: string | number, options: any = {}) {
-  const entityId = intOrNull(options?.entityId ?? options?.entity_id)
+  const rawEntityId = options?.entityId ?? options?.entity_id
+  const entityId = intOrNull(rawEntityId)
+
+  // A caller that passed a non-empty entityId that fails to parse (e.g. a
+  // catalogue pseudo-id like "catalogue:phb:longsword") must not silently
+  // fall through to the no-entityId "every relationship in the world"
+  // branch below -- that previously leaked an unrelated World's full
+  // relationship list into a single entity's context. Only a genuinely
+  // omitted entityId (both existing callers always supply one) reaches
+  // that branch now.
+  if (rawEntityId !== undefined && rawEntityId !== null && rawEntityId !== '' && entityId === null) {
+    throw createError({ statusCode: 400, statusMessage: 'Invalid entityId' })
+  }
+
   const limit = Math.max(1, Math.min(500, Number(options?.limit || 100)))
 
   const filter: any = {

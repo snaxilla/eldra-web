@@ -593,6 +593,241 @@ describe('searchWorld -- adversarial ranking/cap correctness (final correctness 
   })
 })
 
+// Word-order-independent matching pass: "Healing Potion" must find
+// "Potion of Healing" through the REAL DB-level 4th tier
+// (fetchTieredTitleMatches's allTokensExcludingPhraseTitleFilter) and the
+// REAL discoverMatchingEntityTypes OR-of-(phrase, all-tokens) clause --
+// these tests exercise both through the simulator, not matchRank alone
+// (already covered directly in tests/lib/eldra/world-search.test.ts).
+describe('searchWorld -- word-order-independent matching (4th tier)', () => {
+  it('finds a legacy entity whose title has the query words in a different order', async () => {
+    const potion = legacyRow({ id: 'potion-1', title: 'Potion of Healing', entity_type: 'item', visibility: 'world' })
+    installFixtures({ entities: [potion] })
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'healing potion')
+
+    expect(result.results.map((r) => r.title)).toEqual(['Potion of Healing'])
+  })
+
+  it('finds the same result with the query words in the opposite order too', async () => {
+    const potion = legacyRow({ id: 'potion-1', title: 'Potion of Healing', entity_type: 'item', visibility: 'world' })
+    installFixtures({ entities: [potion] })
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'potion healing')
+
+    expect(result.results.map((r) => r.title)).toEqual(['Potion of Healing'])
+  })
+
+  it('is case-insensitive and tolerates repeated whitespace/words in the query', async () => {
+    const potion = legacyRow({ id: 'potion-1', title: 'Potion of Healing', entity_type: 'item', visibility: 'world' })
+    installFixtures({ entities: [potion] })
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, '  HEALING   healing   PoTiOn  ')
+
+    expect(result.results.map((r) => r.title)).toEqual(['Potion of Healing'])
+  })
+
+  it('still requires every token -- a title missing one query word is not returned', async () => {
+    const sword = legacyRow({ id: 'sword-1', title: 'Longsword', entity_type: 'item', visibility: 'world' })
+    installFixtures({ entities: [sword] })
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'healing sword')
+
+    expect(result.results).toEqual([])
+  })
+
+  it('still respects DB-level visibility filtering for a word-order match', async () => {
+    const privatePotion = legacyRow({ id: 'potion-1', title: 'Potion of Healing', entity_type: 'item', visibility: 'private', owner_account_id: null })
+    installFixtures({ entities: [privatePotion] })
+
+    const player = principal(PLAYER_ACCOUNT_ID, { [WORLD_ID]: PLAYER_CAPS })
+    const playerResult = await searchWorld(WORLD_ID, player, 'healing potion')
+    expect(playerResult.results).toEqual([])
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const gmResult = await searchWorld(WORLD_ID, gm, 'healing potion')
+    expect(gmResult.results.map((r) => r.title)).toEqual(['Potion of Healing'])
+  })
+
+  it('ranks an existing exact/prefix/contains phrase match ahead of a word-order-only match of the same type', async () => {
+    const phraseMatch = legacyRow({ id: 'item-1', title: 'Healing Potion', entity_type: 'item', visibility: 'world' })
+    const tokenOnlyMatch = legacyRow({ id: 'item-2', title: 'Potion of Healing', entity_type: 'item', visibility: 'world' })
+    installFixtures({ entities: [phraseMatch, tokenOnlyMatch] })
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'healing potion')
+
+    expect(result.results.map((r) => r.title)).toEqual(['Healing Potion', 'Potion of Healing'])
+  })
+
+  it('issues exactly 4 tiered queries per discovered type for a multi-token query (never for a single-token one)', async () => {
+    const potion = legacyRow({ id: 'potion-1', title: 'Potion of Healing', entity_type: 'item', visibility: 'world' })
+    installFixtures({ entities: [potion] })
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+
+    await searchWorld(WORLD_ID, gm, 'healing potion')
+    let entityCalls = directusServiceRequestMock.mock.calls.filter(([path]: [string]) => path === '/items/entities')
+    let tierCalls = entityCalls.filter(([, config]: [string, any]) => !config.query.aggregate)
+    expect(tierCalls.length).toBe(4)
+
+    directusServiceRequestMock.mockClear()
+    await searchWorld(WORLD_ID, gm, 'healing')
+    entityCalls = directusServiceRequestMock.mock.calls.filter(([path]: [string]) => path === '/items/entities')
+    tierCalls = entityCalls.filter(([, config]: [string, any]) => !config.query.aggregate)
+    expect(tierCalls.length).toBe(3)
+  })
+
+  it('applies the same word-order semantics to catalogue-backed content (in-memory matchRank, no DB query change)', async () => {
+    getCatalogueBackedEntityRowsMock.mockResolvedValue([
+      {
+        id: 'catalogue:phb:potion-of-healing', title: 'Potion of Healing', slug: 'potion-of-healing',
+        world_id: WORLD_ID, system_key: 'dnd5e', entity_type: 'item', status: 'published',
+        visibility: 'world', summary: '', image: null, packageId: 'phb', customized: false, blocks: []
+      }
+    ])
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'healing potion')
+
+    expect(result.results.map((r) => r.title)).toEqual(['Potion of Healing'])
+  })
+
+  // No Directus operator can express "does not case-insensitively contain
+  // the phrase" (see allTokensTitleFilter's own header) -- the word-order
+  // tier's own exclusion of phrase matches happens in application code
+  // against a generously-capped (TOKEN_TIER_FETCH_CAP) raw fetch instead
+  // of a DB-level filter clause. With MORE phrase-matching rows than
+  // TIER_CAP (so the phrase tiers themselves are truncated, and an
+  // id-based exclusion set built only from THEIR truncated output would
+  // miss some), every result returned must still be a DISTINCT row --
+  // the text-based exclusion must catch every real phrase match in the
+  // fetched batch, not just the ones tiers 1-3 happened to return,
+  // or the SAME row could surface twice (once per tier).
+  it('never returns the same row twice even with more phrase-matching rows than the per-tier cap', async () => {
+    const phraseMatches = Array.from({ length: 8 }, (_, index) => legacyRow({
+      id: `phrase-${index}`,
+      title: `Ancient Healing Potion Mk${String(index).padStart(2, '0')}`,
+      entity_type: 'item',
+      visibility: 'world'
+    }))
+
+    installFixtures({ entities: phraseMatches })
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'healing potion')
+
+    const ids = result.results.map((r) => r.ref)
+    expect(new Set(ids.map((ref) => JSON.stringify(ref))).size).toBe(ids.length)
+  })
+
+  // The 4th tier's DB query now carries a PARTIAL exclusion filter
+  // (`title: { _nistarts_with: q, _niends_with: q }`) alongside the
+  // token-AND clauses -- a true complement confirmed against the live
+  // disposable Directus instance, same as tiers 1-3's own mutual
+  // exclusions. This is a real reduction in false-positive row volume
+  // (every exact/prefix/suffix phrase match is excluded before the row is
+  // even fetched, not merely after), even though it cannot exclude a
+  // MIDDLE occurrence of the phrase (see the starvation test below).
+  it('excludes a prefix-phrase and a suffix-phrase match from the 4th-tier DB fetch itself, not only afterward', async () => {
+    const prefixPhrase = legacyRow({ id: 'item-prefix', title: 'Healing Potion Deluxe', entity_type: 'item', visibility: 'world' })
+    const suffixPhrase = legacyRow({ id: 'item-suffix', title: 'Deluxe Healing Potion', entity_type: 'item', visibility: 'world' })
+    const wordOrderOnly = legacyRow({ id: 'item-order', title: 'Potion of Healing', entity_type: 'item', visibility: 'world' })
+    installFixtures({ entities: [prefixPhrase, suffixPhrase, wordOrderOnly] })
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'healing potion')
+
+    // All three are returned (ranked: the two phrase matches first, the
+    // word-order-only match last) -- the prefix/suffix rows reach the
+    // response via tiers 1-3 (their own dedicated, DB-level-exact tiers),
+    // not via the 4th tier at all; this test's point is specifically that
+    // the 4th tier's OWN fetch never had to carry them in the first place.
+    const entityCalls = directusServiceRequestMock.mock.calls.filter(([path]: [string]) => path === '/items/entities')
+    const tokenTierCall = entityCalls.find(([, config]: [string, any]) =>
+      !config.query.aggregate && Array.isArray(config.query.filter?._and)
+    )
+    expect(tokenTierCall![1].query.filter.title).toEqual({ _nistarts_with: 'healing potion', _niends_with: 'healing potion' })
+
+    expect(result.results.map((r) => r.title)).toEqual([
+      'Healing Potion Deluxe', 'Deluxe Healing Potion', 'Potion of Healing'
+    ])
+  })
+
+  // KNOWN, DOCUMENTED RELEASE LIMITATION (reported explicitly per this
+  // round's review -- NOT owner-accepted, NOT claimed as fixed): the 4th
+  // tier's DB-level filter cannot exclude a MIDDLE occurrence of the
+  // phrase (no case-insensitive "not contains" operator exists in this
+  // Directus version -- see `tokenTierExclusionFilter`'s header in
+  // world-search.ts). If more than TOKEN_TIER_FETCH_CAP (TIER_CAP * 20 =
+  // 100) same-type rows all contain the phrase in the middle of their
+  // title, AND all of them sort (by title, ascending) before the one
+  // genuine word-order-only match, the bounded fetch is entirely consumed
+  // by rows that get excluded afterward, and the genuine match is NEVER
+  // FETCHED AT ALL -- not merely de-prioritized, but absent from the
+  // response. This is a real, constructed failure of the bounded design,
+  // not a hypothetical one; it requires an adversarial volume (101+) of
+  // near-duplicate titles sharing the exact phrase in the middle, which is
+  // an unlikely real-world authoring pattern. Per the owner review that
+  // followed this test's original version: the response is NO LONGER
+  // silent about it -- reaching TOKEN_TIER_FETCH_CAP now raises this
+  // type through the existing `partialFailures` channel (same mechanism
+  // MAX_ERAS_PER_WORLD's own truncation already uses), so the caller
+  // always has a visible "this type's results may be incomplete" signal
+  // even though the specific missing row cannot be recovered within the
+  // bounded design. The cap is NOT increased and unbounded pagination is
+  // NOT introduced to chase a complete fix for this case.
+  it('DOCUMENTS (does not claim to fix): a flood of more than TOKEN_TIER_FETCH_CAP middle-phrase matches, all sorting ahead of a genuine word-order-only match, starves it out of the response -- but is now visibly flagged as partial', async () => {
+    const TOKEN_TIER_FETCH_CAP = 100 // TIER_CAP (5) * 20 -- see world-search.ts
+    const floodOfMiddlePhraseMatches = Array.from({ length: TOKEN_TIER_FETCH_CAP + 1 }, (_, index) => legacyRow({
+      id: `flood-${index}`,
+      // "AAA ..." sorts alphabetically ahead of "Potion of Healing" below;
+      // the phrase "Healing Potion" sits in the MIDDLE of the title, so
+      // the new _nistarts_with/_niends_with DB filter cannot exclude it.
+      title: `AAA Healing Potion Variant ${String(index).padStart(3, '0')}`,
+      entity_type: 'item',
+      visibility: 'world'
+    }))
+    const genuineWordOrderMatch = legacyRow({ id: 'potion-1', title: 'Potion of Healing', entity_type: 'item', visibility: 'world' })
+
+    installFixtures({ entities: [...floodOfMiddlePhraseMatches, genuineWordOrderMatch] })
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'healing potion')
+
+    // Every "AAA..." flood row is ALSO a genuine tier-3 (contains-excluding-
+    // prefix) phrase match -- a middle occurrence of a phrase is still a
+    // "contains" match, just not a "starts-with" one -- so up to TIER_CAP
+    // of them legitimately surface via that tier's OWN dedicated, capped
+    // query. That is correct, intended behavior, unrelated to this test.
+    // The actual gap this test documents is narrower and specific: the
+    // genuine word-order-ONLY match ("Potion of Healing", which the phrase
+    // tiers can never reach at all, since it does not contain "healing
+    // potion" as a contiguous substring in either order) is starved out of
+    // the 4th tier's own fetch and is therefore absent from the response
+    // entirely -- not merely out-ranked.
+    expect(result.results.map((r) => r.title)).not.toContain('Potion of Healing')
+
+    // The NEW signal this test now also proves: 'item' (the type whose own
+    // word-order tier actually hit the cap) is reported through
+    // `partialFailures` -- never exposed as a specific inaccessible-row
+    // COUNT, just the type-level "may be incomplete" flag, same shape the
+    // era-truncation case already uses.
+    expect(result.partialFailures).toContain('item')
+  })
+
+  it('does NOT flag a type as partial when its word-order tier has not reached TOKEN_TIER_FETCH_CAP', async () => {
+    const potion = legacyRow({ id: 'potion-1', title: 'Potion of Healing', entity_type: 'item', visibility: 'world' })
+    installFixtures({ entities: [potion] })
+
+    const gm = principal(OWNER_ACCOUNT_ID, { [WORLD_ID]: GM_CAPS })
+    const result = await searchWorld(WORLD_ID, gm, 'healing potion')
+
+    expect(result.partialFailures).not.toContain('item')
+  })
+})
+
 // Item 2 of the "FINAL CORRECTNESS CHECK" pass: a 500-era cap must not
 // silently exclude matching timelines (or the events under the eras it
 // drops) -- it must visibly mark the result incomplete through the

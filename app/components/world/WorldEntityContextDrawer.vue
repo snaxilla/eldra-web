@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import WorldMentionText from '~/components/world/WorldMentionText.vue'
 import WorldEntityRelationshipsPanel from '~/components/world/WorldEntityRelationshipsPanel.vue'
+import { isRealWorldEntityId } from '~/components/world/worldEntityIdentity'
 // `content` -- Desktop Character Sheet IA pass.
 //
 // This drawer is Eldra's ONE context system: five World pages and the
@@ -212,6 +213,19 @@ const entityTags = computed(() => {
 })
 
 const isResolved = computed(() => activeEntity.value?.resolved !== false)
+
+// World-Wide Search pass. A real World Entity id is always a plain
+// Directus row id (an integer, optionally "entity:"-prefixed --
+// `activeEntityId` already strips that). A catalogue search result's id
+// is a pseudo-id like "catalogue:phb:longsword" -- not a row in any
+// collection, so it has no relationships and the canonical Items-page
+// rail (WorldEntityInteractivePage.vue) never shows a relationships
+// panel for one either. Gating on this (rather than the previous
+// `activeEntity?.id` truthiness check, which a pseudo-id also satisfies)
+// keeps this panel's absence consistent with that page for the same
+// content, instead of rendering an empty "no relationships" panel for
+// content that structurally cannot have any.
+const isRealEntityId = computed(() => isRealWorldEntityId(activeEntityId.value))
 
 // Sheet detail payloads supply their own eyebrow already cased the way it
 // should read ("1st Level Evocation", "Melee Weapon"), so it passes through
@@ -523,7 +537,7 @@ function readMore() {
                this must not fire for it. -->
           <WorldEntityRelationshipsPanel
             variant="drawer"
-            v-if="isEntityContent && activeEntity?.id && drawerWorldId"
+            v-if="isEntityContent && isRealEntityId && drawerWorldId"
             :world-id="drawerWorldId"
             :entity="activeEntity"
             :show-graph="false"

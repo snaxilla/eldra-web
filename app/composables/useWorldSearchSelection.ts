@@ -36,6 +36,14 @@ export type ResolvedWorldSearchEntity = {
   title: string
   entityType: string
   displayType?: string
+  // See WorldEntityContextDrawer.vue's own `detailLines` computed --
+  // ready-made mechanics lines (Type/Rarity/Damage/Weight/Value/Source,
+  // spell Level/School/..., etc.), reusing the SAME
+  // collectionSummaryMetaLines() the Items/Species/Class collection pages
+  // already compute for this exact row. Rendered verbatim by the drawer
+  // with zero changes there -- that computed already reads this field
+  // first, before synthesizing a generic "Type: X" fallback.
+  detailLines?: string[]
   summary: string
   imageUrl: string | null
   url: string
@@ -87,6 +95,7 @@ export async function resolveWorldSearchSelection(worldId: string, result: World
         title: String(detail?.title || result.title),
         entityType: String(detail?.entityType || result.type),
         displayType: detail?.displayType,
+        detailLines: Array.isArray(detail?.collectionMetaLines) ? detail.collectionMetaLines : undefined,
         summary: String(detail?.summary || ''),
         imageUrl: detail?.imageUrl || result.thumbnailUrl || null,
         // Catalogue content has no backing `entities.id` -- no article
@@ -123,6 +132,8 @@ export async function resolveWorldSearchSelection(worldId: string, result: World
         id: String(entity?.id || ref.id),
         title: String(entity?.title || result.title),
         entityType: String(entity?.entity_type || result.type),
+        displayType: entity?.displayType,
+        detailLines: Array.isArray(entity?.collectionMetaLines) ? entity.collectionMetaLines : undefined,
         summary: String(entity?.summary || result.summary || ''),
         imageUrl: entity?.imageUrl || result.thumbnailUrl || null,
         url: `/worlds/${worldId}/entities/${entity?.id || ref.id}`,

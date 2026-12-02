@@ -23,6 +23,7 @@ import { requireCapability } from '../../../../utils/authorization'
 import { getCatalogueBackedEntityRows, getCatalogueBackedEnemyRows } from '../../../../utils/catalogue-entity-bridge'
 import { buildCollectionTextFields, resolveLegacyOrFluffImageUrl } from '../entities.get'
 import { resolveDerivedImageUrl } from '../../../../../app/lib/content-presentation/effective-image'
+import { collectionSummaryDisplayType, collectionSummaryFacet, collectionSummaryMetaLines } from '../../../../utils/entity-collection-summary'
 
 const CATALOGUE_ENTITY_TYPES = new Set(['species', 'class', 'item', 'spell', 'feat'])
 
@@ -92,11 +93,26 @@ export default defineEventHandler(async (event) => {
   const { summary, articleText, overviewText, coreText } = buildCollectionTextFields(row, row.blocks)
   const imageUrl = resolveDerivedImageUrl(row.effectiveImageOverride, () => resolveLegacyOrFluffImageUrl(row, row.blocks))
 
+  // Same mechanics computation the Items/Species/Class collection pages
+  // already use for this exact row shape (entities.get.ts's own list
+  // route calls these three functions on every catalogue row) -- reused
+  // verbatim, not reimplemented, so a search-selected Longsword and a
+  // collection-page-selected Longsword show identical Type/Rarity/Damage/
+  // Weight/Value/Source lines. `row.blocks` already reflects this World's
+  // customized/effective values where the row has been customized --
+  // getCatalogueBackedEntityRows resolves that before this route ever
+  // sees the row, same as it does for entities.get.ts.
+  const displayType = collectionSummaryDisplayType(row, row.blocks)
+  const collectionFacet = collectionSummaryFacet(row, row.blocks)
+  const collectionMetaLines = collectionSummaryMetaLines(row, row.blocks)
+
   return {
     id: row.id,
     title: row.title,
     entityType: row.entity_type,
-    displayType: row.entity_type,
+    displayType,
+    collectionFacet,
+    collectionMetaLines,
     // Rich, multi-section content (the whole point of this pass's own
     // sibling task) takes priority over the short teaser -- a selected
     // search result opening the rail is exactly the "useful gameplay

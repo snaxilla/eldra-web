@@ -3,6 +3,8 @@ import {
   isSearchableQuery,
   matchRank,
   rankAndCapSearchResults,
+  tokenizeSearchText,
+  MAX_QUERY_TOKENS,
   type RankedSearchCandidate
 } from '../../../app/lib/eldra/world-search'
 
@@ -17,6 +19,60 @@ describe('matchRank', () => {
     expect(matchRank('fire', 'Ice Storm')).toBeNull()
     expect(matchRank('', 'Fireball')).toBeNull()
     expect(matchRank('fire', '')).toBeNull()
+  })
+
+  describe('word-order-independent tier (rank 3)', () => {
+    it('finds a title whose words are in a different order than the query', () => {
+      expect(matchRank('healing potion', 'Potion of Healing')).toBe(3)
+      expect(matchRank('potion healing', 'Potion of Healing')).toBe(3)
+    })
+
+    it('is case-insensitive', () => {
+      expect(matchRank('HEALING potion', 'potion of healing')).toBe(3)
+    })
+
+    it('normalizes repeated internal whitespace in the query', () => {
+      expect(matchRank('healing    potion', 'Potion of Healing')).toBe(3)
+    })
+
+    it('dedupes repeated query words without affecting the result', () => {
+      expect(matchRank('potion potion healing', 'Potion of Healing')).toBe(3)
+    })
+
+    it('requires EVERY token to match, never just one (no broad OR)', () => {
+      // "healing" matches nothing in this title; "sword" alone would
+      // otherwise contains-match -- the missing token must still fail
+      // the whole candidate.
+      expect(matchRank('healing sword', 'Longsword')).toBeNull()
+    })
+
+    it('ranks a phrase match ahead of a token-order match for the same title', () => {
+      expect(matchRank('potion of healing', 'Potion of Healing')).toBe(0)
+      expect(matchRank('potion healing', 'Potion of Healing')).toBe(3)
+    })
+
+    it('does not apply to a single-token query that already failed the contains check', () => {
+      expect(matchRank('zzzznomatch', 'Potion of Healing')).toBeNull()
+    })
+
+    it('bounds the number of tokens considered', () => {
+      const manyWords = Array.from({ length: MAX_QUERY_TOKENS + 10 }, (_, i) => `word${i}`)
+      const title = `word0 ${manyWords.slice(1, MAX_QUERY_TOKENS).join(' ')}`
+      // Only the first MAX_QUERY_TOKENS distinct words are considered --
+      // a title containing just those still matches even though it is
+      // missing every word beyond the bound.
+      expect(matchRank(manyWords.join(' '), title)).toBe(3)
+    })
+  })
+})
+
+describe('tokenizeSearchText', () => {
+  it('splits on whitespace, lowercases, and drops empties', () => {
+    expect(tokenizeSearchText('  Healing   Potion  ')).toEqual(['healing', 'potion'])
+  })
+
+  it('returns an empty array for empty input', () => {
+    expect(tokenizeSearchText('')).toEqual([])
   })
 })
 
@@ -42,6 +98,15 @@ describe('rankAndCapSearchResults', () => {
     ])
 
     expect(results.map((r) => r.title)).toEqual(['Fireball', 'Firebolt', 'Greater Fireball'])
+  })
+
+  it('orders a word-order-tier (rank 3) match after exact/prefix/contains', () => {
+    const results = rankAndCapSearchResults([
+      candidate({ title: 'Potion of Healing', __rank: 3 }),
+      candidate({ title: 'Healing Salve', __rank: 2 })
+    ])
+
+    expect(results.map((r) => r.title)).toEqual(['Healing Salve', 'Potion of Healing'])
   })
 
   it('breaks ties within the same rank alphabetically by title', () => {
@@ -91,5 +156,10 @@ describe('isSearchableQuery', () => {
     expect(isSearchableQuery(' a ')).toBe(false)
     expect(isSearchableQuery('ab')).toBe(true)
     expect(isSearchableQuery('')).toBe(false)
+  })
+
+  it('rejects a query past the explicit upper bound', () => {
+    expect(isSearchableQuery('a'.repeat(200))).toBe(true)
+    expect(isSearchableQuery('a'.repeat(201))).toBe(false)
   })
 })

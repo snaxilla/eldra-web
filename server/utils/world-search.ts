@@ -20,7 +20,9 @@ import { resolveDerivedImageUrl } from '../../app/lib/content-presentation/effec
 import {
   matchRank,
   rankAndCapSearchResults,
+  tokenizeSearchText,
   DEFAULT_PER_TYPE_CAP,
+  MAX_QUERY_TOKENS,
   type RankedSearchCandidate,
   type WorldSearchResponse,
   type WorldSearchResultType,
@@ -179,19 +181,148 @@ function containsExcludingPrefixTitleFilter(q: string) {
   return { _icontains: q, _nistarts_with: q }
 }
 
-async function fetchTieredTitleMatches<T>(
+// Word-order-independent 4th tier ("Healing Potion" finds "Potion of
+// Healing"). Each DISTINCT, bounded-count query token (see
+// MAX_QUERY_TOKENS) must appear SOMEWHERE in the title -- one `_and`
+// clause per token, each its own `_icontains` (Directus has no single
+// operator for "contains every one of these substrings," so this is N
+// clauses, not N operators under one key).
+//
+// PARTIAL DB-level phrase exclusion, confirmed against the live disposable
+// instance (not merely reasoned about): `title: { _nistarts_with: q,
+// _niends_with: q }` is added as a sibling of the `_and` token clauses,
+// which excludes every tier-1 (exact) and tier-2 (prefix) phrase match --
+// true complements, same as the other three tiers already rely on -- for
+// FREE, before the row is even fetched. This was verified directly: a
+// 4-row fixture (`verify-filter2.mjs`, run against this disposable
+// instance) confirmed a prefix-phrase row ("Healing Potion Prefix") and a
+// suffix-phrase row ("Ends with Healing Potion") were excluded by this
+// filter, while a genuine word-order-only row ("A Potion of Healing
+// Ends") passed it -- the filter never excludes a true word-order match,
+// only tier-1/2-shaped phrase matches.
+//
+// What this filter CANNOT exclude: a MIDDLE occurrence of the phrase
+// (neither a prefix nor a suffix -- e.g. "Old Healing Potion Set" visibly
+// contains "healing potion" in the middle, confirmed admitted by this
+// exact filter in the same live verification run). Excluding that would
+// require a case-insensitive "not contains," which this Directus version
+// genuinely does not have: confirmed, via this live disposable instance's
+// own GraphQL schema introspection (`{ __type(name:
+// "string_filter_operators") { inputFields { name } } }`), that v11.12.0's
+// string operator set is exactly `_eq _neq _contains _icontains _ncontains
+// _starts_with _nstarts_with _istarts_with _nistarts_with _ends_with
+// _nends_with _iends_with _niends_with _in _nin _null _nnull _empty
+// _nempty` -- no case-insensitive "not contains" exists at all
+// (`_ncontains` IS valid, but is case-SENSITIVE, confirmed empirically: it
+// did not exclude a same-text row typed in a different case). This is a
+// genuine Directus capability gap, not an assumption -- the same "if
+// existing facilities genuinely cannot support that, report the concrete
+// limitation" situation the era-truncation bound (MAX_ERAS_PER_WORLD)
+// above already accepts for an analogous reason.
+//
+// The remaining gap is closed the same way as before for this narrower
+// residual case: fetch a GENEROUS, EXPLICIT, bounded TOKEN_TIER_FETCH_CAP
+// of (already partially DB-filtered) rows, then exclude any row that is
+// STILL a phrase match -- checked directly in application code, the same
+// `includes(trimmedQuery)` check `matchRank` itself uses -- before taking
+// the first TIER_CAP of what remains.
+//
+// This is NOT a mathematical proof of completeness (unlike tiers 1-3's DB-
+// level mutual exclusion): a CONCRETE adversarial case has been
+// constructed and demonstrated (see
+// "searchWorld -- word-order-independent matching (4th tier)" ->
+// "a flood of more than TOKEN_TIER_FETCH_CAP middle-phrase matches..." in
+// tests/server/utils/world-search.test.ts) where more than
+// TOKEN_TIER_FETCH_CAP same-type rows all contain the full phrase in the
+// MIDDLE of their title, and all sort (by title, ascending) before the one
+// genuine word-order-only match: the fetch is entirely consumed by rows
+// that are excluded afterward, and the genuine match is never fetched at
+// all, so it is absent from the response. UNLIKE the first version of this
+// gap, this is NOT silent: `fetchTieredTitleMatches` over-fetches by one
+// row past TOKEN_TIER_FETCH_CAP purely to detect this exact condition
+// (same probe-row technique MAX_ERAS_PER_WORLD already uses), and the
+// affected type is raised through the existing `partialFailures` channel
+// -- see `tokenTierTruncated` below and its three call sites
+// (searchLegacyEntities/searchMaps/searchTimelinesAndEvents). This is a
+// DOCUMENTED RELEASE LIMITATION, not something an owner has signed off on
+// as acceptable, and not a hypothetical: it requires an adversarial volume
+// of near-duplicate titles sharing the exact two-plus-token phrase in the
+// middle of their title, which is an unlikely real-world authoring
+// pattern, but it is real and demonstrated. The cap is NOT increased and
+// unbounded pagination is NOT introduced to chase a complete fix for this
+// remaining, narrower case -- recovering the specific missing row would
+// require one of those two, which stays out of scope.
+const TOKEN_TIER_FETCH_CAP = TIER_CAP * 20
+
+function tokenTierExclusionFilter(q: string) {
+  return { _nistarts_with: q, _niends_with: q }
+}
+
+function allTokensTitleFilter(tokens: string[]) {
+  return { _and: tokens.map((token) => ({ title: { _icontains: token } })) }
+}
+
+interface TieredTitleMatches<T> {
+  rows: T[]
+  // True only when the 4th tier's own bounded fetch came back AT the
+  // (over-)fetch limit -- i.e. there may be MORE token-matching rows this
+  // request never even saw, not merely that more than TIER_CAP of them
+  // were found. Mirrors `searchTimelinesAndEvents`'s own era-truncation
+  // detection one row below exactly: fetch one row PAST
+  // TOKEN_TIER_FETCH_CAP purely to detect truncation, never processed as
+  // data, so the signal is exact (no off-by-one false positive at exactly
+  // TOKEN_TIER_FETCH_CAP real matches) rather than a guess from hitting
+  // the cap itself.
+  tokenTierTruncated: boolean
+}
+
+async function fetchTieredTitleMatches<T extends { title: string }>(
   collection: string,
   baseFilter: Record<string, unknown>,
   q: string,
   fields: string
-): Promise<T[]> {
+): Promise<TieredTitleMatches<T>> {
   const [exactRows, prefixRows, containsRows] = await Promise.all([
     fetchDirectusRows<T>(collection, { ...baseFilter, title: exactTitleFilter(q) }, fields, TIER_CAP, 'title'),
     fetchDirectusRows<T>(collection, { ...baseFilter, title: prefixExcludingExactTitleFilter(q) }, fields, TIER_CAP, 'title'),
     fetchDirectusRows<T>(collection, { ...baseFilter, title: containsExcludingPrefixTitleFilter(q) }, fields, TIER_CAP, 'title')
   ])
 
-  return [...exactRows, ...prefixRows, ...containsRows]
+  const phraseTierRows = [...exactRows, ...prefixRows, ...containsRows]
+
+  // A single-token query has nothing this 4th tier could ever find beyond
+  // what the contains-phrase tier above already fetches (one token IS
+  // the whole phrase) -- see matchRank's own identical
+  // `queryTokens.length < 2` short-circuit. Skipping the query entirely
+  // for that case, rather than issuing one that could only ever return
+  // rows already fetched above, keeps a single-word search at today's
+  // three requests per type, not four.
+  const queryTokens = Array.from(new Set(tokenizeSearchText(q))).slice(0, MAX_QUERY_TOKENS)
+  if (queryTokens.length < 2) return { rows: phraseTierRows, tokenTierTruncated: false }
+
+  // Fetch one row PAST TOKEN_TIER_FETCH_CAP purely to detect truncation --
+  // this is NOT raising the cap (TIER_CAP of actual word-order-tier
+  // results is still the most this function ever returns from this
+  // tier); it is the same probe-row technique MAX_ERAS_PER_WORLD already
+  // uses, applied here so a caller can raise a conservative "this type's
+  // word-order matches may be incomplete" signal instead of silently
+  // guessing from the fetch size alone.
+  const tokenTierRows = await fetchDirectusRows<T>(
+    collection,
+    { ...baseFilter, title: tokenTierExclusionFilter(q), ...allTokensTitleFilter(queryTokens) },
+    fields,
+    TOKEN_TIER_FETCH_CAP + 1,
+    'title'
+  )
+  const tokenTierTruncated = tokenTierRows.length > TOKEN_TIER_FETCH_CAP
+  const boundedTokenTierRows = tokenTierTruncated ? tokenTierRows.slice(0, TOKEN_TIER_FETCH_CAP) : tokenTierRows
+
+  const trimmedQuery = q.trim().toLowerCase()
+  const newTokenTierRows = boundedTokenTierRows
+    .filter((row) => !String(row.title || '').trim().toLowerCase().includes(trimmedQuery))
+    .slice(0, TIER_CAP)
+
+  return { rows: [...phraseTierRows, ...newTokenTierRows], tokenTierTruncated }
 }
 
 // Discovery step for `searchLegacyEntities` below: ONE cheap
@@ -206,11 +337,34 @@ async function fetchTieredTitleMatches<T>(
 // vocabulary (anything classified as the 'entity' fallback) is still
 // discovered correctly, since this groups by the RAW column value, not
 // by anything this module has to enumerate in advance.
+// Discovery's own match clause must stay a superset of EVERY tier
+// `fetchTieredTitleMatches` can fetch below, word-order tier included --
+// otherwise a type whose ONLY match is a word-order one would never be
+// discovered, and `searchLegacyEntities` would silently fan out to zero
+// types for it. Wrapped in a top-level `_and: [{ _or: [...] }]` (never a
+// bare top-level `_or`) specifically because `baseFilter` already owns
+// its OWN top-level `_or` key (the visibility predicate,
+// buildReadableVisibilityFilter) -- a bare `_or` sibling here would spread
+// OVER that key (`{...baseFilter, _or: [...]}` silently drops
+// baseFilter's own `_or` entry; same-named object-spread keys, last one
+// wins) and remove the visibility scoping entirely. `_and` never
+// collides: baseFilter is confirmed to carry no top-level `_and` of its
+// own (see buildReadableVisibilityFilter's header).
+function discoveryMatchFilter(q: string, queryTokens: string[]) {
+  const phraseClause = { title: { _icontains: q } }
+  if (queryTokens.length < 2) return phraseClause
+
+  const tokensClause = { _and: queryTokens.map((token) => ({ title: { _icontains: token } })) }
+  return { _and: [{ _or: [phraseClause, tokensClause] }] }
+}
+
 async function discoverMatchingEntityTypes(baseFilter: Record<string, unknown>, q: string): Promise<string[]> {
+  const queryTokens = Array.from(new Set(tokenizeSearchText(q))).slice(0, MAX_QUERY_TOKENS)
+
   const res = (await directusServiceRequest('/items/entities', {
     method: 'GET',
     query: {
-      filter: { ...baseFilter, title: { _icontains: q } },
+      filter: { ...baseFilter, ...discoveryMatchFilter(q, queryTokens) },
       aggregate: { count: 'id' },
       groupBy: ['entity_type']
     }
@@ -258,17 +412,26 @@ async function searchLegacyEntities(worldId: string | number, principal: Princip
   // never by a hardcoded type list, and never by row volume.
   const fields = 'id,title,slug,world_id,entity_type,summary,visibility,owner_account_id,image'
   const matchingTypes = await discoverMatchingEntityTypes(baseFilter, q)
-  const rowsPerType = await Promise.all(
+  const resultsPerType = await Promise.all(
     matchingTypes.map((entityType) =>
       fetchTieredTitleMatches<LegacyEntitySearchRow>(
         'entities',
         { ...baseFilter, entity_type: { _eq: entityType } },
         q,
         fields
-      )
+      ).then((result) => ({ entityType, ...result }))
     )
   )
-  const rows = rowsPerType.flat()
+  const rows = resultsPerType.flatMap((result) => result.rows)
+
+  // A type whose OWN word-order tier hit TOKEN_TIER_FETCH_CAP is reported
+  // through `partialTypes` using THIS type's own classification -- never
+  // a blanket flag across every discovered type -- so a truncated
+  // 'item' search does not make an unrelated, non-truncated 'location'
+  // result look incomplete too.
+  const partialTypes = resultsPerType
+    .filter((result) => result.tokenTierTruncated)
+    .map((result) => classifyEntityType(result.entityType))
 
   const candidates: RankedSearchCandidate[] = []
   for (const row of rows) {
@@ -292,7 +455,7 @@ async function searchLegacyEntities(worldId: string | number, principal: Princip
     })
   }
 
-  return { candidates }
+  return { candidates, partialTypes }
 }
 
 interface MapSearchRow {
@@ -324,7 +487,7 @@ async function searchMaps(worldId: string | number, q: string): Promise<SourceRe
   // use the same three-tier exclusive design as entities/events for the
   // same collation-safety/duplicate-title-safety the final correctness
   // pass requires everywhere, not just where a type-crowding risk exists.
-  const rows: MapSearchRow[] = await fetchTieredTitleMatches<MapSearchRow>(
+  const { rows, tokenTierTruncated } = await fetchTieredTitleMatches<MapSearchRow>(
     'maps',
     { world: { _eq: worldId } },
     q,
@@ -347,7 +510,7 @@ async function searchMaps(worldId: string | number, q: string): Promise<SourceRe
     })
   }
 
-  return { candidates }
+  return { candidates, partialTypes: tokenTierTruncated ? ['map'] : [] }
 }
 
 interface EraSearchRow {
@@ -470,12 +633,17 @@ async function searchTimelinesAndEvents(worldId: string | number, principal: Pri
     ? { era: { _in: readableEraIds }, ...eventVisibilityFilter }
     : { era: { _in: readableEraIds } }
 
-  const eventRows = await fetchTieredTitleMatches<EventSearchRow>(
+  const { rows: eventRows, tokenTierTruncated: eventsTokenTierTruncated } = await fetchTieredTitleMatches<EventSearchRow>(
     'events',
     eventBaseFilter,
     q,
     'id,title,era,summary,visibility'
   )
+  // Merge with the era-truncation flag above rather than overwrite it --
+  // either reason ('timeline' is already incomplete because an era itself
+  // was cut off, or 'timeline_event' specifically because ITS OWN
+  // word-order tier hit TOKEN_TIER_FETCH_CAP) must still surface.
+  if (eventsTokenTierTruncated && !partialTypes.includes('timeline_event')) partialTypes.push('timeline_event')
   const eraById = new Map(readableEras.map((era) => [String(era.id), era]))
 
   for (const eventRow of eventRows) {

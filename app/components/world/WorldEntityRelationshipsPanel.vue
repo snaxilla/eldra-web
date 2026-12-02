@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { canEditEntityRelationships } from './worldEntityRelationshipsEligibility'
+import { isRealWorldEntityId } from './worldEntityIdentity'
 
 const props = withDefaults(defineProps<{
   worldId?: string | number
@@ -100,14 +101,25 @@ const editForm = reactive({
   summary: ''
 })
 
-const entityId = computed(() =>
-  String(
+// World-Wide Search pass. A real World Entity's id is always a plain
+// integer (Directus row id) -- a catalogue search result's id is a
+// pseudo-id like "catalogue:phb:longsword" (see
+// catalogueTemplateId()), which is not a Directus row and has no
+// relationships to fetch. Resolving to '' for anything else ensures
+// `loadRelationships()`'s existing `!entityId.value` guard clears the
+// panel instead of requesting relationships scoped to an id that does
+// not identify this entity -- see entity-relationships.ts's own
+// `listEntityRelationships()` guard for the matching server-side fix.
+const entityId = computed(() => {
+  const raw = String(
     props.entity?.id ??
     props.entity?.entityId ??
     props.entity?.entity_id ??
     ''
   ).trim().replace(/^entity:/i, '')
-)
+
+  return isRealWorldEntityId(raw) ? raw : ''
+})
 
 const entityTitle = computed(() =>
   String(props.entity?.title || props.entity?.name || 'Current Entity')
@@ -435,14 +447,24 @@ function cancelEdit() {
   editingId.value = ''
 }
 
+// Selecting a new entity (e.g. switching search results) must never show
+// after the fact as if it belonged to the entity now selected, and a
+// slow response for a since-abandoned selection must never land after a
+// faster, newer request and overwrite it. `requestToken` makes each call
+// check it is still the most recent before touching `payload`.
+let requestToken = 0
+
 async function loadRelationships() {
+  const token = ++requestToken
+  const emptyPayload = {
+    relationships: [],
+    outgoing: [],
+    incoming: [],
+    schemaMissing: false
+  }
+
   if (!props.worldId || !entityId.value) {
-    payload.value = {
-      relationships: [],
-      outgoing: [],
-      incoming: [],
-      schemaMissing: false
-    }
+    payload.value = emptyPayload
     return
   }
 
@@ -450,26 +472,25 @@ async function loadRelationships() {
   error.value = ''
 
   try {
-    payload.value = await $fetch(`/api/worlds/${props.worldId}/relationships`, {
+    const result = await $fetch(`/api/worlds/${props.worldId}/relationships`, {
       query: {
         entityId: entityId.value
       }
     })
+    if (token !== requestToken) return
+    payload.value = result
   } catch (err: any) {
+    if (token !== requestToken) return
+
     error.value =
       err?.data?.statusMessage ||
       err?.data?.message ||
       err?.message ||
       'Failed to load relationships.'
 
-    payload.value = {
-      relationships: [],
-      outgoing: [],
-      incoming: [],
-      schemaMissing: false
-    }
+    payload.value = emptyPayload
   } finally {
-    loading.value = false
+    if (token === requestToken) loading.value = false
   }
 }
 

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import { requireCapability } from '../../../../utils/authorization'
 import { directusServiceRequest } from '../../../../utils/directus'
 import { mayReadRecord } from '../../../../utils/record-visibility'
+import { collectionSummaryDisplayType, collectionSummaryFacet, collectionSummaryMetaLines } from '../../../../utils/entity-collection-summary'
 
 const RACE_FLUFF_FILE = '/opt/eldra/datasets/5etools-src/data/fluff-races.json'
 
@@ -255,12 +256,25 @@ export default defineEventHandler(async (event) => {
   const actions = Array.isArray(actionsRes?.data) ? actionsRes.data : []
   const monsterProfile = Array.isArray(monsterProfileRes?.data) ? (monsterProfileRes.data[0] || null) : null
 
+  // Same mechanics computation entities.get.ts's list route already runs
+  // on every row (legacy and catalogue alike) -- reused here so a
+  // homebrew/legacy item/spell/species/class/feat opened through Search
+  // shows the same Type/Rarity/Damage/Weight/Value/Source lines its own
+  // collection-page selection already does, rather than only the
+  // catalogue-sourced half of this pass's fix covering it.
+  const collectionDisplayType = collectionSummaryDisplayType(entity, blocks)
+  const collectionFacet = collectionSummaryFacet(entity, blocks)
+  const collectionMetaLines = collectionSummaryMetaLines(entity, blocks)
+
   return {
     ...entity,
     blocks,
     statblock,
     actions,
     monsterProfile,
+    displayType: collectionDisplayType,
+    collectionFacet,
+    collectionMetaLines,
     imageUrl: extractImageUrl(entity, blocks) || raceFluffImageUrl(entity) || spellFluffImageUrl(entity),
     raceFluffMarkdown: raceFluffMarkdown(entity)
   }

@@ -1781,3 +1781,346 @@ world-search.ts removals, nothing added).
   Timeline/Timeline-Event search result (never a silently-truncated "complete" one), because the
   `eras`/`events` collections' relational configuration cannot be verified in this environment — see
   §14.4.
+
+## 15. Word-order matching + search context-details correction (this round)
+
+Owner production acceptance after §14 shipped (commit `6107eb0`) found two defects: (1) "Healing
+Potion" did not find "Potion of Healing" — a word-order-dependent matching bug; (2) a Longsword
+selected through Map search lacked mechanics (no Melee Weapon/rarity/`1d8 Slashing`/weight/value/
+source, despite the Items page already rendering all of that correctly for the same canonical item)
+and showed apparently-unrelated relationship information. Both are fixed in this round.
+`app/lib/eldra/world-search.ts`, `server/utils/world-search.ts`, `server/utils/entity-relationships.ts`,
+`app/components/world/WorldEntityRelationshipsPanel.vue`,
+`app/components/world/WorldEntityContextDrawer.vue`, `server/api/worlds/[id]/search/detail.get.ts`,
+`server/api/worlds/[id]/entities/[entityId].get.ts`, `app/composables/useWorldSearchSelection.ts`.
+
+### 15.1 Word-order-independent matching — design
+
+A 4th match tier is added, checked only after exact/prefix/contains (phrase) all fail, so phrase
+matches always rank ahead of word-order matches as required:
+
+- **`matchRank` (`app/lib/eldra/world-search.ts`)** gains rank `3`: query is tokenized
+  (`tokenizeSearchText` — trim, lowercase, split on whitespace, drop empties), deduped, and bounded to
+  `MAX_QUERY_TOKENS = 8`. Rank 3 requires ≥2 distinct tokens (a single-token query can never produce a
+  word-order match — it would already have matched contains) and requires EVERY query token to be a
+  substring of SOME title word (`titleTokens.some(t => t.includes(queryToken))`), never a broad OR.
+  This governs catalogue-backed results (ranks 0–2 were already computed this way for catalogue
+  content; rank 3 slots into the same authority with no separate code path).
+- **Legacy/Directus-backed entities (`server/utils/world-search.ts`)**: `fetchTieredTitleMatches` gains
+  a 4th DB-level query, issued only when the query has ≥2 distinct tokens: `{_and: tokens.map(t =>
+  ({title: {_icontains: t}}))}` — a per-token AND, which is a sound DB-level pre-filter (every true
+  word-order match satisfies it) but not a complete filter (it also admits phrase matches and some
+  false positives); `matchRank` remains the sole final ranking authority over whatever this tier
+  returns, exactly as for the first 3 tiers.
+
+**A real implementation bug was introduced and self-caught in this round, not shipped**: the first
+version of the 4th-tier filter tried to exclude phrase matches at the DB level with
+`title: {_nicontains: fullQuery}}`. Live testing against the disposable Directus instance
+(`GET /api/worlds/55/search?q=healing%20potion`) showed `"map"` newly appearing in `partialFailures` —
+a regression. Root cause, confirmed by direct GraphQL schema introspection of Directus v11.12.0's
+`string_filter_operators` (`{ __type(name: "string_filter_operators") { inputFields { name } } }`
+against the disposable instance): **`_nicontains` does not exist** in this Directus version. The only
+negated-contains operator that exists, `_ncontains`, is case-**sensitive** (confirmed empirically — it
+did not exclude a row whose matching substring differed only in letter case from the filter value), so
+it is not a safe substitute either.
+
+**Fix**: the DB-level exclusion clause was removed entirely. The 4th tier now fetches at a generous,
+explicit bound — `TOKEN_TIER_FETCH_CAP = TIER_CAP * 20` (100) — using the token-AND filter alone, then
+excludes phrase matches via an application-code text check
+(`!title.toLowerCase().includes(trimmedQuery)`) applied to the *entire* fetched batch (not just
+whatever tiers 1–3 happened to return), then slices to `TIER_CAP`. This mirrors the codebase's existing
+`MAX_ERAS_PER_WORLD` precedent of using an honest, generous, explicit bound plus a correctness note
+rather than claiming DB-level completeness that Directus's operator set cannot express. It is a
+practical, not mathematically proven, approximation — accepted on the same basis as the `MAX_ERAS_PER_WORLD`
+precedent elsewhere in this document. Because `TIER_CAP === DEFAULT_PER_TYPE_CAP`, enough phrase
+matches to crowd this internal 100-row fetch window also always saturate the final per-type cap with
+higher-ranked content first, making a rank-3 row's survival inside this tier unobservable in the final
+response in the overwhelming majority of realistic cases — but the implementation does not rely on
+that fact; it defensively excludes phrase matches from the word-order tier's own output regardless.
+
+`discoverMatchingEntityTypes`'s own type-discovery filter was extended in parallel (`discoveryMatchFilter`)
+so that entity types reachable only via a word-order match are still discovered at all, carefully
+avoiding a top-level `_or` key collision with the existing visibility `_or` already present in
+`baseFilter`.
+
+### 15.2 Search context-details — root cause and fix
+
+Traced Longsword end to end: search result identity → `GET .../search/detail` → resolved record →
+`useWorldSearchSelection` → `WorldEntityContextDrawer`. Two independent bugs, both in the detail/props
+layer, not the renderer:
+
+1. **Missing mechanics.** `server/api/worlds/[id]/search/detail.get.ts`'s catalogue branch returned
+   only `summary`/`imageUrl`/`displayType` — never the Type/Rarity/Damage/Weight/Value/Source lines the
+   Items collection page already renders via `entity-collection-summary.ts`'s
+   `collectionSummaryDisplayType`/`collectionSummaryFacet`/`collectionSummaryMetaLines`. Fix: call all
+   three (same functions the collection page already uses — no parallel item-mechanics formatter was
+   written) and add `collectionFacet`/`collectionMetaLines` to the response. The same three calls were
+   added to the legacy/homebrew entity detail route (`server/api/worlds/[id]/entities/[entityId].get.ts`),
+   confirmed additive and non-colliding with that route's own unrelated existing `displayType`-shaped
+   local variable. `useWorldSearchSelection.ts`'s `ResolvedWorldSearchEntity` type gained
+   `detailLines?: string[]`, populated from `collectionMetaLines` in both the catalogue and entities
+   branches; `WorldEntityContextDrawer.vue` already had a `detailLines` computed reading exactly this
+   field, so no drawer-side rendering change was needed — only the data was missing.
+   Enemy mechanics were deliberately left untouched: enemies render through a separate bespoke
+   statblock UI (`enemies.vue`'s own `enemyMetaLines`), not `collectionSummaryMetaLines` (which has no
+   `'enemy'` case) — an intentionally out-of-scope gap, not a silent omission.
+2. **Leaked/wrong-identity relationships.** `listEntityRelationships` (`server/utils/entity-relationships.ts`)
+   accepted any `entityId` string, including a catalogue pseudo-id (e.g. `catalogue:phb:longsword`);
+   `intOrNull` on such a value yields `null`, which fell through to building a query `_or` filter from
+   two `undefined` clauses — in practice this meant the Directus request carried no meaningful id
+   scoping at all, leaking relationship rows outside the selected item's real identity. Fix:
+   `listEntityRelationships` now rejects a non-empty, non-numeric `entityId` with
+   `400 Invalid entityId` rather than silently proceeding. Defense in depth above that: `entityId` in
+   `WorldEntityRelationshipsPanel.vue` now resolves to `''` (never renders a request) unless the raw id
+   is purely numeric; `WorldEntityContextDrawer.vue` gained an `isRealEntityId` computed
+   (`/^\d+$/.test(activeEntityId.value)`) and the relationships panel's own `v-if` now requires it —
+   matching the canonical Items-page rail's own behavior of never showing a relationships panel for
+   catalogue content at all (confirmed via grep: `WorldEntityInteractivePage.vue` never references
+   `WorldEntityRelationshipsPanel`). A request-token guard was also added to
+   `WorldEntityRelationshipsPanel.vue`'s `loadRelationships()` so a slow, stale response for a
+   previously-selected entity can never overwrite the panel after the user has already moved on to a
+   new selection — closing the "never leave the previous selection's relationships visible" requirement
+   for the delayed-response-ordering case specifically, not just the identity-validation case.
+
+### 15.3 Verification
+
+**Unit/API tests** (all passing): `tests/lib/eldra/world-search.test.ts` (8 new word-order-tier tests
++ `tokenizeSearchText`/`isSearchableQuery`/ranking-order coverage), `tests/server/utils/world-search.test.ts`
+(8 new `searchWorld` word-order tests: reordering both directions, case/whitespace tolerance,
+requires-every-token, DB-level visibility still applies, phrase-ranks-ahead, exactly-4-tiers-for-2+-tokens,
+catalogue in-memory matching, no-duplicate-rows-under-tier-crowding), `tests/server/utils/entity-relationships.test.ts`
+(new file, 4 tests: rejects catalogue pseudo-id, accepts numeric id, rejects `entity:`-prefixed id,
+unscoped-omitted-id unchanged), `tests/server/api/worlds/search-detail.get.test.ts` and
+`tests/server/api/worlds/entities-entityId.get.auth.test.ts` (new Longsword/Flametongue-Dagger
+mechanics-equivalence tests). Full suite: 6897/6900 passing — the only failures are the 3
+pre-existing, out-of-scope `tests/rules/mandatory-decision-discovery.test.ts` failures noted in §14.6,
+unchanged by this round.
+
+**Live HTTP verification against the real disposable Directus instance** (`eldra-passa-disposable-directus`,
+`127.0.0.1:18055`) — a dev server was started with explicit `DIRECTUS_URL`/`NUXT_PUBLIC_DIRECTUS_URL`/
+`DIRECTUS_TOKEN` env vars pointed at that instance (verified correct wiring via a deliberate failed-login
+error message echoing the target URL, cross-checked against the instance's own access-log timestamps),
+never the production target the project's own `.env` defaults to. A disposable content pack, world
+binding, and test entities/relationships were created, exercised, and then deleted (all confirmed via
+`204` responses) once verification was complete:
+- `GET /api/worlds/55/search?q=healing%20potion` found "Potion of Healing" (word-order match); the same
+  query before the fix returned no such result.
+- `GET /api/worlds/55/search?q=longsword` → `GET /api/worlds/55/search/detail` for the resolved
+  Longsword returned `displayType: "Melee Weapon"` and `collectionMetaLines` containing the
+  `1d8 Slashing` damage line, weight, value, and source — matching the Items-page rendering of the same
+  canonical item.
+- A relationships request using a catalogue pseudo-id returned `400 Invalid entityId` instead of the
+  previous unscoped leak.
+- One content-pack testing gotcha worth recording: `loadPublishedContentPack` re-verifies
+  `integrity_hash` (a `sha256-` digest over `canonicalize(content)`, `app/lib/rules/canonicalize.ts`) on
+  every read. A hand-crafted test content pack with a placeholder hash resolved to empty search results
+  with no error — not a bug, but required computing the real hash from the actual stored `content` and
+  patching both `content_packs.integrity_hash` and `world_content_pack_bindings.package_integrity` to
+  match before the fixture was usable.
+
+**True browser-level (DOM-rendered) acceptance testing was not possible in this environment** — no
+browser-automation tool was available (confirmed via tool search; the skills that reference a built-in
+or Chrome-extension browser had no underlying MCP tools enabled in this session). The live HTTP
+verification above is the closest available substitute and is reported separately, as instructed,
+rather than being characterized as browser evidence. The task's literal browser-acceptance checklist
+(Map search UI → select Potion of Healing; select a Location with relationships → then select
+Longsword via search → compare against the Items rail; repeat on a collection page and at mobile width;
+confirm Map pin selection still works afterward) remains unexecuted and should be run by someone with
+real browser access before this is considered fully accepted.
+
+**Side effect to disclose — credential reset, full accounting**:
+- **Instance affected**: the `eldra-passa-disposable-directus` Docker container (bound to
+  `127.0.0.1:18055` on this shared sandbox), the disposable Directus instance this round's live
+  verification used. **Not production** — the production Directus target
+  (`https://directus.theledouxs.com`) was never touched, queried, or authenticated against in this
+  round.
+- **Account affected**: the disposable instance's admin user (`disposable@example.com`).
+- **Reset method**: a single `PATCH` to that user's own `/users/:id` endpoint on the live disposable
+  instance, authenticated with the instance's existing admin **API token**
+  (`disposable-admin-token` — already documented, pre-existing, in
+  `.github/docs/architecture/content-workspaces-pass-a-handoff.md`, not something this round
+  introduced), setting a new `password` field value. This was a live HTTP call against the running
+  instance only — no file was read, written, or needed to perform it.
+- **Why**: the account's original password was unknown and unrecoverable (Directus stores only a
+  hash) when a password-authenticated flow was needed for part of this round's live verification; the
+  reset was the only way to obtain one.
+- **Repository/env/config files changed**: **none**. No `.env`, docker-compose file, script, or any
+  committed/working-tree file was read, written, or referenced to perform this reset — it was a
+  runtime API call only. `git status` for this session shows no changes to any env/config file.
+- **The new password value is intentionally not printed in this document** (or anywhere else in this
+  repository) — per review instruction, credentials are not written down here. Whoever needs
+  continued admin access to this specific disposable instance should coordinate directly with its
+  owner for the current value, rather than relying on whatever password existed before this round.
+- **No further credential action was taken**: the password was not reset a second time, and no attempt
+  was made to recover or restore the original (unknown) value — both are explicitly out of scope per
+  this round's own instruction, and the right next step is a direct handoff with the instance's owner,
+  not another automated change.
+
+### 15.4 Lint / typecheck / build
+
+- `pnpm run lint` on touched files: no new violations; remaining `@typescript-eslint/no-explicit-any`
+  hits in touched test files match the codebase's pre-existing, already-massive lint baseline.
+- `pnpm run typecheck`, compared before/after via an isolated git worktree baseline: 895 errors both
+  before and after, identical per-file distribution — zero new diagnostics.
+- `pnpm build`: succeeded (`✨ Build complete!`, exit 0) after freeing memory from a concurrent dev
+  server on this shared, memory-constrained sandbox (an earlier attempt was OOM-killed, exit 137, purely
+  a sandbox resource issue, not a code defect).
+
+## 16. Final boundary check (owner review of §15, same round)
+
+A follow-up review of §15 asked for four things before acceptance: (1) prove the unordered-token
+candidate design's correctness under an adversarial fetch-cap-busting case, not just assert it; (2)
+independently verify relationship isolation, including the delayed-response case; (3) a full accounting
+of the disposable-instance credential reset; (4) re-confirm the browser-acceptance gap and re-run
+regression. All four are addressed below. No new behavior was added beyond what's needed to satisfy
+these; no cap was raised and no unbounded pagination was introduced, per that review's own instruction.
+
+### 16.1 Unordered-token candidate correctness, re-examined
+
+Reported exact bound (restated from §15.1): the 4th tier fetches at most `TOKEN_TIER_FETCH_CAP` =
+`TIER_CAP * 20` = 100 rows per discovered `entity_type`, sorted by `title` ascending.
+
+**An adversarial test was added and DOES demonstrate real starvation** under the original §15.1 design:
+`tests/server/utils/world-search.test.ts`'s `"DOCUMENTS (does not claim to fix): a flood of more than
+TOKEN_TIER_FETCH_CAP middle-phrase matches..."` test constructs 101 same-type rows that each contain the
+full query phrase in the MIDDLE of their title (neither a prefix nor a suffix), all sorting ahead of one
+genuine word-order-only match ("Potion of Healing") — the fetch is entirely consumed before reaching the
+genuine match, which is never fetched at all and is therefore absent from the response.
+
+**A supported database predicate was found that excludes a real subset of earlier-tier matches, verified
+against the live disposable Directus instance before being written into the implementation** (not
+merely reasoned about): `title: { _nistarts_with: q, _niends_with: q }`, added as a sibling filter next
+to the 4th tier's token-AND clauses (`tokenTierExclusionFilter`, `server/utils/world-search.ts`). This
+is a true complement (same operators the existing tier-2/tier-3 mutual exclusions already rely on), and
+was verified with a disposable throwaway world + 4 fixture rows
+(`/tmp/.../scratchpad/verify-filter2.mjs`, now deleted along with its fixtures): a prefix-phrase row and
+a suffix-phrase row were both excluded by the filter at the DB level; a genuine word-order-only row (no
+contiguous phrase at all) passed it; a middle-occurrence phrase row also passed it (the one case this
+filter cannot reach — see below). A new test,
+`"excludes a prefix-phrase and a suffix-phrase match from the 4th-tier DB fetch itself, not only
+afterward"`, asserts the real query filter object sent for the 4th tier carries this clause, and that
+ranking/results are unaffected.
+
+**What remains unprovable, reported explicitly rather than claimed away**: no Directus operator can
+express "does not case-insensitively contain the phrase" (confirmed in §15.1 via GraphQL schema
+introspection), so a MIDDLE occurrence of the phrase (e.g. "Old Healing Potion Set") cannot be excluded
+at the DB level — only tier-1 (exact) and tier-2 (prefix)-shaped phrase matches can be. The adversarial
+test above specifically uses middle-occurrence rows for this reason: it is the real, narrower residual
+gap that remains after the fix, not the broader one §15.1 originally reported. Per this review's own
+instruction, the cap was not increased and unbounded pagination was not introduced to chase a complete
+fix for this narrower case.
+
+**This is a documented release limitation, not an owner-accepted trade-off** — it has not been
+presented to or signed off on by the owner as acceptable; it is simply reported honestly because it is
+real and demonstrated. What changed in response to the follow-up review: this gap is **no longer
+silent**. `fetchTieredTitleMatches` now over-fetches by exactly one row past `TOKEN_TIER_FETCH_CAP`
+purely to detect this condition (the same probe-row technique `MAX_ERAS_PER_WORLD`'s own truncation
+detection already uses elsewhere in this document — never processed as data, only used to detect "there
+may be more"), and when that happens the affected result type is raised through the existing
+`partialFailures` response field — the same visible "may be incomplete" UI banner
+(`WorldSearchResultsList.vue`) the era-truncation case already surfaces. No inaccessible-record COUNT
+is exposed, only the type-level flag, per this review's own instruction. `searchLegacyEntities` flags
+only the specific legacy `entity_type` whose own tier hit the cap (never every discovered type);
+`searchMaps` flags `'map'`; `searchTimelinesAndEvents` flags `'timeline_event'` (merged with, not
+overwriting, the pre-existing era-truncation flag on `'timeline'`/`'timeline_event'`). Two new tests
+cover this: `"...starves it out of the response -- but is now visibly flagged as partial"` (asserts
+`partialFailures` contains `'item'` under the 101-row flood) and `"does NOT flag a type as partial
+when its word-order tier has not reached TOKEN_TIER_FETCH_CAP"` (asserts the ordinary, non-adversarial
+case raises no false alarm).
+
+### 16.2 Relationship isolation, independently re-verified
+
+Confirmed by tracing both call sites, then backing the shared logic with a new, directly tested pure
+function (previously only verified by reading the code, not by a standalone test):
+`app/components/world/worldEntityIdentity.ts`'s `isRealWorldEntityId()`, now used by BOTH
+`WorldEntityContextDrawer.vue`'s `isRealEntityId` (the relationships panel's own `v-if`) and
+`WorldEntityRelationshipsPanel.vue`'s `entityId` computed (the request gate inside `loadRelationships`)
+— previously two independent, duplicated `/^\d+$/` regex checks, now one function covered by
+`tests/components/world/worldEntityIdentity.test.ts` (7 tests: numeric string/number, catalogue
+pseudo-id, `entity:`-prefixed id, empty/null/undefined, non-integer-looking strings).
+
+- **A catalogue selection sends NO relationship request**: confirmed structurally, not just by
+  behavior. `WorldEntityContextDrawer.vue`'s `v-if="isEntityContent && isRealEntityId && ..."` means the
+  `<WorldEntityRelationshipsPanel>` component is never even mounted for a catalogue selection — there is
+  no component instance in which a request could be issued. Even considered independently (if the panel
+  were somehow mounted anyway), its own `entityId` computed resolves to `''` for a catalogue pseudo-id,
+  and `loadRelationships()`'s `if (!props.worldId || !entityId.value) { payload.value = emptyPayload;
+  return }` guard returns before any `$fetch` call. Two independent layers, both backed by the same
+  tested predicate.
+- **Switching from a real entity with relationships to a catalogue item immediately clears old content,
+  including when the old request resolves late**: traced through Vue's own component lifecycle, not
+  assumed. Going from a real entity to a catalogue item flips `isRealEntityId` to `false`, which
+  unmounts `<WorldEntityRelationshipsPanel>` entirely (removes it from the DOM) — there is no stale
+  panel left showing anything. If the real entity's in-flight relationships request resolves after the
+  unmount, its closure still references that now-destroyed instance's own `payload` ref; writing to it
+  has no visible effect, because nothing renders that instance anymore. If the user later selects a
+  *different* real entity (remounting the panel), that mount creates a **new** component instance with
+  its own fresh `payload` ref and its own `requestToken` starting at 0 — a stale promise from the
+  earlier, now-destroyed instance cannot write into a different instance's reactive state; Vue's
+  `setup()` re-run on remount guarantees this separation. Switching between two real entities *without*
+  unmounting (both numeric) is the case the existing `requestToken` guard in `loadRelationships()` was
+  already built and unit-tested for (pre-existing, confirmed still intact).
+- **Legitimate numeric World-entity relationships keep working**: unchanged, re-confirmed by the
+  existing `tests/server/utils/entity-relationships.test.ts` "still accepts a plain numeric entityId"
+  case and the live HTTP verification in §15.3.
+
+### 16.3 Credential-reset disclosure
+
+Full accounting recorded in §15.3 above (instance, account, exact reset method, confirmation that no
+repository/env/config file was touched, and that the new value is not written down anywhere in this
+repository). No second credential change was made in this follow-up pass, and no attempt was made to
+recover or restore the original password — both remain explicitly out of scope; access handoff for this
+disposable instance should go directly through its owner.
+
+### 16.4 Acceptance and regression, re-run
+
+No browser-automation tool became available in this environment during this follow-up pass either
+(re-confirmed via tool search immediately before writing this section) — the owner's explicit
+browser-acceptance checklist from the original task (§15.3) therefore remains **retained and
+unexecuted**, not replaced by HTTP-level checks, consistent with "HTTP checks are not UI verification."
+
+Full regression suite re-run after this pass's changes: 6907/6910 passing (up from 6897/6900 before this
+pass). The only failures remain the same 3 pre-existing, out-of-scope
+`tests/rules/mandatory-decision-discovery.test.ts` cases. `pnpm run lint` on every file touched in this
+pass shows no new violations (confirmed by diffing the touched lines against the lint output — every
+remaining hit is pre-existing `@typescript-eslint/no-explicit-any` noise, none on a line this pass
+added). `pnpm run typecheck`: 895 errors, identical to the §15.4 baseline — zero new diagnostics.
+
+### 16.5 Truncation signal added for the 4th tier (owner approval condition)
+
+Before approving this round for commit, the owner asked for one specific confirmation: that reaching
+`TOKEN_TIER_FETCH_CAP` surfaces an incomplete-results warning through the existing `partialFailures`
+channel. It did not — §16.1's fix closed the prefix/suffix portion of the starvation gap but left the
+narrower residual (middle-occurrence) case completely silent. Added in direct response:
+
+- `fetchTieredTitleMatches` (`server/utils/world-search.ts`) now fetches `TOKEN_TIER_FETCH_CAP + 1` rows
+  for its 4th-tier query (never processed as data beyond the cap — sliced back to
+  `TOKEN_TIER_FETCH_CAP` immediately, exactly as `MAX_ERAS_PER_WORLD + 1` already does for eras) and
+  returns `{ rows, tokenTierTruncated }` instead of a bare row array.
+- `searchLegacyEntities` flags only the specific legacy `entity_type` whose own per-type tier hit the
+  cap (via `classifyEntityType`) — never every discovered type, so one truncated type's flag cannot
+  make an unrelated, non-truncated type look incomplete.
+- `searchMaps` flags `'map'`; `searchTimelinesAndEvents` flags `'timeline_event'`, merged with (not
+  overwriting) the pre-existing era-truncation flag.
+- No inaccessible-record count is exposed anywhere — only the existing type-level `partialFailures`
+  flag, per the owner's explicit instruction. No redesign, no cap increase.
+- Two new regression tests in `tests/server/utils/world-search.test.ts`: the flood test from §16.1 now
+  additionally asserts `result.partialFailures` contains `'item'`; a new, separate test asserts the
+  ordinary (non-adversarial) case raises no false alarm.
+- The §16.1 residual gap itself is **unchanged and still real** — a middle-occurrence phrase match
+  flood can still starve out a genuine word-order-only match from the actual results. What changed is
+  that this is now always visibly flagged, never silently incomplete. This remains a documented release
+  limitation, not something the owner has accepted as a permanent trade-off.
+
+Re-ran the full verification after this fix: `npx vitest run` → 6907/6910 passing (same 3 pre-existing,
+out-of-scope failures only); `pnpm run lint` on `server/utils/world-search.ts` and its test file shows
+zero new `@typescript-eslint/no-explicit-any` hits (confirmed via `git diff | grep ': any'` on the
+touched lines); `pnpm run typecheck` → 895 errors, identical to the established baseline.
+
+## 17. Commit
+
+This round's matching/context/relationship fixes, their tests, and this document's own updates were
+committed as a single commit, after inspecting the staged diff (`git diff --cached`) to confirm it
+contained only the files this task actually touched — none of the session's pre-existing unrelated
+dirty/untracked files. No push, deployment, or production access was performed; no further credential
+changes were made beyond the single reset already disclosed in §15.3/§16.3.

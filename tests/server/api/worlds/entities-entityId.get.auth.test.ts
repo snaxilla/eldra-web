@@ -86,4 +86,31 @@ describe('GET /api/worlds/:id/entities/:entityId -- authorization boundary', () 
     expect(result.title).toBe('A Location')
     expect(result.blocks).toEqual([])
   })
+
+  // Context-details pass: a homebrew/legacy item opened through Search
+  // (useWorldSearchSelection.ts's 'entities' branch) must carry the SAME
+  // mechanics lines as its own collection-page selection -- reusing
+  // entity-collection-summary.ts's functions, same as entities.get.ts's
+  // list route already does for every row.
+  it('a homebrew item entity response includes collectionMetaLines/displayType, matching the collection page', async () => {
+    const p = principal({ [WORLD_ID]: ['world.read'] })
+    const itemRow = { id: Number(ENTITY_ID), world_id: Number(WORLD_ID), title: 'Flametongue Dagger', entity_type: 'item' }
+    const itemBlock = {
+      entity_id: Number(ENTITY_ID), block_key: 'item_core', blockKey: 'item_core',
+      data: { item_type: 'M', damage: '1d4', damage_type: 'piercing', weight: '1 lb.', value: '500 gp' }
+    }
+
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: itemRow })
+      .mockResolvedValueOnce({ data: [itemBlock] })
+      .mockResolvedValueOnce({ data: [] })
+      .mockResolvedValueOnce({ data: [] })
+      .mockResolvedValueOnce({ data: [] })
+
+    const result = await handler(event(p, WORLD_ID))
+    expect(result.displayType).toBe('Melee Weapon')
+    expect(result.collectionMetaLines).toContain('Damage: 1d4 Piercing')
+    expect(result.collectionMetaLines).toContain('Weight: 1 lb.')
+    expect(result.collectionMetaLines).toContain('Value: 500 gp')
+  })
 })

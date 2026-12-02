@@ -1,6 +1,22 @@
+// Security correction -- this route previously hardcoded a live Directus
+// base URL and service token directly in source (committed to git
+// history). Reuses the SAME server-side runtime-config access its own
+// sibling, app-settings.patch.ts, already uses -- no new config
+// mechanism invented. Authorization is deliberately unchanged: this
+// route has no explicit requireCapability of its own, but
+// server/middleware/authorize.ts already denies every non-public
+// /api/** request without a resolved Principal, so "any authenticated
+// user may read app settings, only platform.settings.manage may write
+// them" was -- and remains -- the existing, intentional asymmetry with
+// the PATCH sibling. Not touched here.
 export default defineEventHandler(async () => {
-  const baseUrl = 'https://directus.theledouxs.com'
-  const token = 'g5xg68le7V-Ra5u2Dae_fmoSI3eO-weh'
+  const config = useRuntimeConfig()
+  const baseUrl = String(config.public.directusUrl || '').replace(/\/$/, '')
+  const token = String(config.directusToken || '')
+
+  if (!baseUrl || !token) {
+    throw createError({ statusCode: 500, statusMessage: 'Missing Directus configuration' })
+  }
 
   const res = await fetch(
     `${baseUrl}/items/app_settings?limit=1&fields=*`,

@@ -73,7 +73,15 @@ vi.mock('../../../server/utils/accounts', () => ({
     String(row?.email ?? '')
 }))
 
-import { can, requireCapability, resolvePrincipal, WORLD_ROLE_CAPABILITIES, type Principal } from '../../../server/utils/authorization'
+import {
+  can,
+  MAX_TRACKED_RESOLUTIONS,
+  requireCapability,
+  resolvePrincipal,
+  RESOLUTION_TIMEOUT_MS,
+  WORLD_ROLE_CAPABILITIES,
+  type Principal
+} from '../../../server/utils/authorization'
 import type { WorldMembershipRecord } from '../../../server/utils/world-memberships'
 
 // resolvePrincipal only ever threads its `event` argument through to the
@@ -128,6 +136,21 @@ function membership(overrides: Partial<WorldMembershipRecord> = {}): WorldMember
     createdAt: '2026-01-01T00:00:00Z',
     ...overrides
   }
+}
+
+// A promise this test controls the settlement of, so a mocked Directus
+// call can be made to stay pending across several `resolvePrincipal`
+// calls fired without awaiting -- the only way to prove two calls
+// genuinely OVERLAPPED in time rather than one simply finishing before
+// the other started.
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 function expectThrowsWithStatus(fn: () => void, statusCode: number) {
@@ -258,7 +281,10 @@ describe('resolvePrincipal', () => {
 
     const principal = await resolvePrincipal(fakeEvent)
 
-    expect(listPlatformGrantsMock).toHaveBeenCalledWith(ELDRA_ACCOUNT_ID)
+    // Second argument is the per-resolution AbortSignal the
+    // overload/lifetime-bound follow-up now threads through every call on
+    // this chain -- see authorization.ts's own resolvePrincipal header.
+    expect(listPlatformGrantsMock).toHaveBeenCalledWith(ELDRA_ACCOUNT_ID, expect.anything())
     expect(can(principal, 'platform.settings.manage', { kind: 'platform' })).toBe(true)
     expect(can(principal, 'platform.world.list', { kind: 'platform' })).toBe(true)
     expect(can(principal, 'platform.world.delete', { kind: 'platform' })).toBe(false)
@@ -322,7 +348,7 @@ describe('resolvePrincipal', () => {
 
     const principal = await resolvePrincipal(fakeEvent)
 
-    expect(listMembershipsForAccountMock).toHaveBeenCalledWith([ELDRA_ACCOUNT_ID, 'player-account-1'])
+    expect(listMembershipsForAccountMock).toHaveBeenCalledWith([ELDRA_ACCOUNT_ID, 'player-account-1'], expect.anything())
     expect(principal!.accountLookupKeys).toEqual([ELDRA_ACCOUNT_ID, 'player-account-1'])
     // Same person, same role, same capabilities as before the account-id change.
     expect(can(principal, 'world.read', { kind: 'world', worldId: '4' })).toBe(true)
@@ -537,7 +563,8 @@ describe('resolvePrincipal -- Directus response envelope (regression)', () => {
     // handed to the identity store; the Account id it maps to is what
     // lands on the Principal.
     expect(resolveAccountForIdentityMock).toHaveBeenCalledWith(
-      expect.objectContaining({ providerSubject: 'account-wrapped' })
+      expect.objectContaining({ providerSubject: 'account-wrapped' }),
+      expect.anything()
     )
     expect(principal!.accountId).toBe(ELDRA_ACCOUNT_ID)
   })
@@ -553,7 +580,8 @@ describe('resolvePrincipal -- Directus response envelope (regression)', () => {
 
     expect(principal).not.toBeNull()
     expect(resolveAccountForIdentityMock).toHaveBeenCalledWith(
-      expect.objectContaining({ providerSubject: 'account-flat' })
+      expect.objectContaining({ providerSubject: 'account-flat' }),
+      expect.anything()
     )
     expect(principal!.accountId).toBe(ELDRA_ACCOUNT_ID)
   })
@@ -810,5 +838,351 @@ describe('requireCapability', () => {
     }
 
     expect(() => requireCapability(principal, 'world.rules.activate', { kind: 'world', worldId: '1' })).not.toThrow()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// IN-FLIGHT RESOLUTION COALESCING -- Eldra production outage, 2026-12-02.
+// See resolvePrincipal's own header comment in authorization.ts for the
+// full account of why this exists (a confirmed, demonstrated amplification
+// defect -- NOT a confirmed cause of that specific outage, which remains
+// unproven). These tests prove the coalescing wrapper's own behavior in
+// isolation; every test above it in this file already proves
+// resolvePrincipalUncached's own authorization logic is byte-for-byte
+// unchanged.
+// ---------------------------------------------------------------------------
+
+describe('resolvePrincipal -- in-flight resolution coalescing', () => {
+  it('concurrent requests with the identical session token execute exactly ONE resolution chain', async () => {
+    getSessionTokenMock.mockReturnValue('same-token')
+    const gate = deferred<any>()
+    fetchDirectusMeMock.mockImplementation(() => gate.promise)
+
+    const call1 = resolvePrincipal(fakeEvent)
+    const call2 = resolvePrincipal(fakeEvent)
+    const call3 = resolvePrincipal(fakeEvent)
+
+    // All three are already pending on the SAME underlying call --
+    // fetchDirectusMe was invoked exactly once despite three callers.
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(1)
+
+    gate.resolve(directusAdminUser())
+    const [p1, p2, p3] = await Promise.all([call1, call2, call3])
+
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(1)
+    expect(resolveAccountForIdentityMock).toHaveBeenCalledTimes(1)
+    expect(p1).not.toBeNull()
+    expect(p1!.accountId).toBe(p2!.accountId)
+    expect(p1!.accountId).toBe(p3!.accountId)
+  })
+
+  // Measured reduction at THIS file's own mocking boundary -- five
+  // mocked collaborator functions, each called once regardless of burst
+  // size. Stated precisely, because an earlier version of this comment
+  // conflated this "5" with the chain's real round-trip count: this file
+  // mocks eldra-accounts.ts wholesale, so `resolveAccountForIdentity`
+  // here is ONE opaque mocked call even though its real implementation
+  // performs two real Directus round trips on the hot path. The TRUE,
+  // real-chain count (6 for this branch, 5 awaited + 1 detached for the
+  // Eldra-OIDC branch) is measured separately, against the REAL
+  // eldra-accounts.ts/eldra-sessions.ts code, in
+  // authorization-coalescing.integration.test.ts -- that file's own
+  // numbers are the ones the incident report cites.
+  it('measured reduction (at this file\'s mocking boundary): a 25-way concurrent burst on one session performs the SAME backend work as a single request, not 25x it', async () => {
+    const BURST_SIZE = 25
+    getSessionTokenMock.mockReturnValue('burst-session-token')
+    const gate = deferred<any>()
+    fetchDirectusMeMock.mockImplementation(() => gate.promise)
+    listMembershipsForAccountMock.mockResolvedValue([membership({ role: 'gm', worldId: '5' })])
+    listPlatformGrantsMock.mockResolvedValue(['platform.settings.manage'])
+
+    const calls = Array.from({ length: BURST_SIZE }, () => resolvePrincipal(fakeEvent))
+    gate.resolve(directusAdminUser())
+    const results = await Promise.all(calls)
+
+    // Every one of the 25 callers still gets a fully-formed, correct
+    // Principal -- coalescing is invisible to correctness.
+    expect(results.every((p) => p !== null)).toBe(true)
+    expect(new Set(results.map((p) => p!.accountId)).size).toBe(1)
+
+    // The actual measured reduction: BURST_SIZE requests, ONE backend
+    // chain -- a 25x reduction at every one of the five Directus-layer
+    // calls this chain makes, not merely at the first one.
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(1)
+    expect(resolveAccountForIdentityMock).toHaveBeenCalledTimes(1)
+    expect(listLegacyDirectusUuidSubjectsForAccountMock).toHaveBeenCalledTimes(1)
+    expect(listMembershipsForAccountMock).toHaveBeenCalledTimes(1)
+    expect(listPlatformGrantsMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('different sessions remain isolated -- distinct tokens never share a resolution or leak into each other\'s result', async () => {
+    const eventA = { session: 'A' } as any
+    const eventB = { session: 'B' } as any
+
+    getSessionTokenMock.mockImplementation((e: any) => (e.session === 'A' ? 'token-a' : 'token-b'))
+    fetchDirectusMeMock.mockImplementation((e: any) =>
+      Promise.resolve(e.session === 'A' ? directusAdminUser({ id: 'directus-user-a' }) : directusNonAdminUser({ id: 'directus-user-b' }))
+    )
+    resolveAccountForIdentityMock.mockImplementation((input: any) =>
+      Promise.resolve({ id: `eldra-account-${input.providerSubject}`, displayName: 'X', status: 'active' })
+    )
+
+    const [principalA, principalB] = await Promise.all([
+      resolvePrincipal(eventA),
+      resolvePrincipal(eventB)
+    ])
+
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(2) // never coalesced together
+    expect(principalA!.accountId).toBe('eldra-account-directus-user-a')
+    expect(principalB!.accountId).toBe('eldra-account-directus-user-b')
+    expect(principalA!.accountId).not.toBe(principalB!.accountId)
+  })
+
+  it('an Eldra-issued session and a Directus session never share a coalescing slot even if their raw token strings happened to be identical', async () => {
+    const eventEldra = { kind: 'eldra' } as any
+    const eventDirectus = { kind: 'directus' } as any
+    const sharedRawToken = 'identical-raw-value'
+
+    getEldraSessionTokenMock.mockImplementation((e: any) => (e.kind === 'eldra' ? sharedRawToken : ''))
+    getSessionTokenMock.mockImplementation((e: any) => (e.kind === 'directus' ? sharedRawToken : ''))
+
+    resolveEldraSessionMock.mockResolvedValue({ accountId: 'eldra-session-account', expiresAt: new Date(Date.now() + 60_000).toISOString() })
+    getAccountByIdMock.mockResolvedValue({ id: 'eldra-session-account', displayName: 'Eldra', status: 'active' })
+
+    fetchDirectusMeMock.mockResolvedValue(directusAdminUser({ id: 'directus-user-x' }))
+    resolveAccountForIdentityMock.mockResolvedValue({ id: 'directus-session-account', displayName: 'Directus', status: 'active' })
+
+    const [eldraPrincipal, directusPrincipal] = await Promise.all([
+      resolvePrincipal(eventEldra),
+      resolvePrincipal(eventDirectus)
+    ])
+
+    expect(eldraPrincipal!.accountId).toBe('eldra-session-account')
+    expect(directusPrincipal!.accountId).toBe('directus-session-account')
+    // Both independently did their own I/O -- neither reused the other's
+    // in-flight (or completed) resolution.
+    expect(resolveEldraSessionMock).toHaveBeenCalledTimes(1)
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('a request made after the in-flight resolution has settled performs a BRAND NEW resolution -- no completed-result TTL caching', async () => {
+    getSessionTokenMock.mockReturnValue('token')
+    fetchDirectusMeMock.mockResolvedValue(directusAdminUser())
+
+    const first = await resolvePrincipal(fakeEvent)
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(1)
+
+    const second = await resolvePrincipal(fakeEvent)
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(2) // a second, independent attempt -- not reused
+    expect(first).not.toBeNull()
+    expect(second).not.toBeNull()
+  })
+
+  it('a failed resolution clears its entry -- the next request for the SAME session resolves fresh and can succeed', async () => {
+    getSessionTokenMock.mockReturnValue('token')
+    fetchDirectusMeMock.mockResolvedValue(directusAdminUser())
+    listMembershipsForAccountMock.mockRejectedValueOnce(new Error('world_memberships unavailable'))
+
+    await expect(resolvePrincipal(fakeEvent)).rejects.toThrow('world_memberships unavailable')
+
+    listMembershipsForAccountMock.mockResolvedValueOnce([])
+    const recovered = await resolvePrincipal(fakeEvent)
+
+    expect(recovered).not.toBeNull()
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(2) // a genuinely fresh attempt, never a cached rejection
+  })
+
+  it('concurrent waiters on a resolution that ultimately fails ALL observe the same failure -- fail-closed, no stale success for any of them', async () => {
+    getSessionTokenMock.mockReturnValue('token')
+    fetchDirectusMeMock.mockResolvedValue(directusAdminUser())
+    const gate = deferred<any>()
+    listMembershipsForAccountMock.mockImplementation(() => gate.promise)
+
+    const call1 = resolvePrincipal(fakeEvent)
+    const call2 = resolvePrincipal(fakeEvent)
+
+    gate.reject(new Error('world_memberships unavailable'))
+
+    await expect(call1).rejects.toThrow('world_memberships unavailable')
+    await expect(call2).rejects.toThrow('world_memberships unavailable')
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(1) // one shared chain, not two independent failures
+  })
+
+  it('a membership change made between two settled resolutions is observed by the next fresh one -- role removal is never masked by a prior result', async () => {
+    getSessionTokenMock.mockReturnValue('token')
+    fetchDirectusMeMock.mockResolvedValue(directusAdminUser())
+    listMembershipsForAccountMock.mockResolvedValueOnce([membership({ role: 'gm', worldId: '5' })])
+
+    const before = await resolvePrincipal(fakeEvent)
+    expect(can(before, 'world.rules.activate', { kind: 'world', worldId: '5' })).toBe(true)
+
+    listMembershipsForAccountMock.mockResolvedValueOnce([]) // membership revoked between the two calls
+    const after = await resolvePrincipal(fakeEvent)
+
+    expect(can(after, 'world.rules.activate', { kind: 'world', worldId: '5' })).toBe(false)
+  })
+
+  it('an account disabled between two settled resolutions is observed by the next fresh one', async () => {
+    getSessionTokenMock.mockReturnValue('token')
+    fetchDirectusMeMock.mockResolvedValue(directusAdminUser())
+    resolveAccountForIdentityMock.mockResolvedValueOnce({ id: ELDRA_ACCOUNT_ID, displayName: 'Admin', status: 'active' })
+
+    const before = await resolvePrincipal(fakeEvent)
+    expect(before).not.toBeNull()
+
+    resolveAccountForIdentityMock.mockResolvedValueOnce({ id: ELDRA_ACCOUNT_ID, displayName: 'Admin', status: 'suspended' })
+    const after = await resolvePrincipal(fakeEvent)
+
+    expect(after).toBeNull()
+  })
+
+  // OVERLOAD/LIFETIME follow-up -- real cancellation, exercised via a mock
+  // that actually listens for the abort the way a real `fetch` call would
+  // (unlike fetchDirectusMeMock elsewhere in this file, which is never
+  // given the signal at all -- see resolveAuthenticatedAccount's own
+  // documented cancellation limitation). `listMembershipsForAccount` IS on
+  // the signal-reachable part of the chain, so it is the right mock to
+  // stall at for this test.
+  it('a stalled backend is bounded by the CHAIN\'s own deadline (real cancellation, not merely a caller giving up) -- it cleans up, and a later request for the same session recovers', async () => {
+    getSessionTokenMock.mockReturnValue('token')
+    fetchDirectusMeMock.mockResolvedValue(directusAdminUser())
+
+    let capturedSignal: AbortSignal | undefined
+    listMembershipsForAccountMock.mockImplementation((_keys: string[], signal?: AbortSignal) => {
+      capturedSignal = signal
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')))
+      })
+    })
+
+    vi.useFakeTimers()
+    try {
+      const waiter = resolvePrincipal(fakeEvent)
+      const waiterOutcome = expect(waiter).rejects.toThrow(/exceeded/)
+      await vi.advanceTimersByTimeAsync(RESOLUTION_TIMEOUT_MS + 10)
+      await waiterOutcome
+    } finally {
+      // try/finally -- so a failed assertion above can never leave fake
+      // timers active for every test that runs after this one in the file.
+      vi.useRealTimers()
+    }
+
+    // REAL cancellation: the signal the stalled call actually received was
+    // aborted, not merely abandoned by a caller that stopped watching it.
+    expect(capturedSignal?.aborted).toBe(true)
+
+    // Only the one underlying attempt was ever made -- the deadline did
+    // not spawn a second, retried resolution for the same session while
+    // the first was still (believed to be) running.
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(1)
+
+    // Cleanup: the entry is gone once the chain itself (not a caller)
+    // settled it, so a fresh request for the SAME session performs a
+    // genuinely new resolution and can succeed.
+    listMembershipsForAccountMock.mockReset().mockResolvedValueOnce([])
+    const after = await resolvePrincipal(fakeEvent)
+    expect(after).not.toBeNull()
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('a rejected in-flight resolution produces NO unhandled promise rejection', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandledRejection = (reason: unknown) => { unhandled.push(reason) }
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    try {
+      getSessionTokenMock.mockReturnValue('token')
+      fetchDirectusMeMock.mockResolvedValue(directusAdminUser())
+      listMembershipsForAccountMock.mockRejectedValueOnce(new Error('world_memberships unavailable'))
+
+      const call1 = resolvePrincipal(fakeEvent)
+      const call2 = resolvePrincipal(fakeEvent)
+
+      await expect(call1).rejects.toThrow('world_memberships unavailable')
+      await expect(call2).rejects.toThrow('world_memberships unavailable')
+
+      // Give any stray unhandled-rejection microtask a chance to surface
+      // before asserting none did -- the cleanup chain's own discarded
+      // `.finally()` promise is exactly what this would catch if its
+      // `.catch(() => {})` were ever removed.
+      await new Promise((resolve) => setImmediate(resolve))
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection)
+    }
+
+    expect(unhandled).toEqual([])
+  })
+
+  // ITEM 1 -- fail closed at capacity. Fills the map to EXACTLY
+  // MAX_TRACKED_RESOLUTIONS with genuinely still-pending, distinct
+  // sessions (each with its OWN deferred gate, so every one can be
+  // cleanly settled afterward -- the in-flight map is module-scoped and
+  // must not leak a permanently-pending entry into later tests in this
+  // file).
+  it('at capacity: an EXISTING key still joins its pending resolution; a NEW distinct key fails closed with a controlled error and starts NO backend chain', async () => {
+    const gates = Array.from({ length: MAX_TRACKED_RESOLUTIONS }, () => deferred<any>())
+    const fillEvents = Array.from({ length: MAX_TRACKED_RESOLUTIONS }, (_, index) => ({ seq: index }) as any)
+
+    getSessionTokenMock.mockImplementation((e: any) => `token-${e.seq}`)
+    fetchDirectusMeMock.mockImplementation((e: any) => gates[e.seq].promise)
+
+    const fillCalls = fillEvents.map((event) => resolvePrincipal(event))
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(MAX_TRACKED_RESOLUTIONS)
+
+    // An EXISTING key (one already tracked, still pending) always joins,
+    // even though the map is completely full -- the cap bounds new,
+    // distinct concurrent chains, never callers of one already in flight.
+    const joinerCall = resolvePrincipal(fillEvents[0])
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(MAX_TRACKED_RESOLUTIONS) // no extra call for the joiner
+
+    // A brand-new, never-before-seen key arrives now, strictly at
+    // capacity -- fails closed with a controlled error, and crucially
+    // starts NO backend chain for it at all (replaces the old
+    // "uncoalesced fallback" behavior/test).
+    const overflowEvent = { seq: 'overflow' } as any
+    await expect(resolvePrincipal(overflowEvent)).rejects.toMatchObject({ statusCode: 503 })
+    expect(fetchDirectusMeMock).toHaveBeenCalledTimes(MAX_TRACKED_RESOLUTIONS) // still no extra call
+
+    // Settle everything cleanly so no entry leaks, pending, into a later
+    // test in this file.
+    gates.forEach((gate) => gate.resolve(directusAdminUser()))
+    const fillResults = await Promise.all(fillCalls)
+    const joinerResult = await joinerCall
+    expect(fillResults.every((principal) => principal !== null)).toBe(true)
+    expect(joinerResult).not.toBeNull()
+  })
+
+  it('one caller mutating the Set/Map inside the Principal it received cannot change what another concurrent caller already received', async () => {
+    getSessionTokenMock.mockReturnValue('token')
+    const gate = deferred<any>()
+    fetchDirectusMeMock.mockImplementation(() => gate.promise)
+    listMembershipsForAccountMock.mockResolvedValue([membership({ role: 'player', worldId: '5' })])
+
+    const call1 = resolvePrincipal(fakeEvent)
+    const call2 = resolvePrincipal(fakeEvent)
+    gate.resolve(directusAdminUser())
+
+    const [p1, p2] = await Promise.all([call1, call2])
+    expect(p1).not.toBeNull()
+    expect(p2).not.toBeNull()
+    expect(Object.isFrozen(p1)).toBe(true)
+    expect(Object.isFrozen(p2)).toBe(true)
+
+    // Each coalesced caller received its OWN Set/Map instance, not a
+    // shared reference -- a precondition for the mutation below to prove
+    // anything (mutating a shared reference would trivially "work").
+    expect(p1!.worldCapabilities).not.toBe(p2!.worldCapabilities)
+    expect(p1!.platformCapabilities).not.toBe(p2!.platformCapabilities)
+
+    // A hostile or buggy downstream mutation via an explicit cast --
+    // exactly the kind of cast a repo-wide search (see authorization.ts's
+    // own comment) confirms does not exist anywhere today, exercised
+    // here directly rather than merely assumed absent.
+    ;(p1!.worldCapabilities as Map<string, Set<string>>).set('999', new Set(['forged.capability']))
+    ;(p1!.platformCapabilities as Set<string>).add('platform.breakglass.enter')
+
+    expect(p2!.worldCapabilities.has('999')).toBe(false)
+    expect(Array.from(p2!.platformCapabilities)).not.toContain('platform.breakglass.enter')
+    expect(can(p2, 'platform.breakglass.enter', { kind: 'platform' })).toBe(false)
   })
 })

@@ -156,8 +156,13 @@ export async function createOwnerMembership(worldId: string | number, accountId:
 // given, by design -- see its own Phase 1 history below -- so the fix
 // had to be where the set is BUILT, not duplicated into every reader of
 // it.
+// `signal` is optional and purely additive -- principal-coalescing
+// follow-up (resolvePrincipal's own header, authorization.ts) bounds its
+// whole chain's lifetime by threading an AbortSignal this deep; every
+// existing caller omitting it is unaffected.
 export async function listMembershipsForAccount(
-  accountLookupKeys: readonly string[]
+  accountLookupKeys: readonly string[],
+  signal?: AbortSignal
 ): Promise<WorldMembershipRecord[]> {
   const keys = accountLookupKeys.map((key) => String(key ?? '').trim()).filter(Boolean)
   if (keys.length === 0) {
@@ -170,7 +175,8 @@ export async function listMembershipsForAccount(
       filter: { account_id: { _in: keys } },
       limit: -1,
       fields: MEMBERSHIP_FIELDS
-    }
+    },
+    ...(signal ? { signal } : {})
   })
 
   return Array.isArray(res?.data) ? res.data.map(normalizeMembership) : []

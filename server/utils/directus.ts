@@ -137,10 +137,28 @@ export async function revokeDirectusSession(event: H3Event): Promise<void> {
 // is no refresh token or Directus rejects it too -- a null here means the
 // session is genuinely over, not merely stale, and callers should treat it
 // exactly like today's "invalid session" case.
-export async function refreshDirectusSession(event: H3Event): Promise<string | null> {
+// `signal` is optional and purely additive -- principal-coalescing
+// deadline follow-up (authorization.ts's own resolvePrincipal header).
+// Omitted (every pre-existing caller), this behaves byte-for-byte as
+// before.
+//
+// DEADLINE vs. GENUINE REFRESH FAILURE, DISTINGUISHED. An aborted signal
+// must never be treated as "this refresh token is invalid" -- that would
+// clear a perfectly good session's cookies merely because OUR deadline
+// elapsed before Directus answered, logging someone out for a reason
+// that has nothing to do with their credential. Checked FIRST (before
+// even attempting the call) so an already-aborted signal triggers no
+// network call at all, and again around the catch so an abort that
+// arrives WHILE the request is in flight is never swallowed into the
+// pre-existing "clear cookies, return null" branch below.
+export async function refreshDirectusSession(event: H3Event, signal?: AbortSignal): Promise<string | null> {
   const refreshToken = getRefreshToken(event)
   if (!refreshToken) {
     return null
+  }
+
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error('refreshDirectusSession: aborted before any request was made')
   }
 
   const { baseUrl } = getRuntimeDirectusConfig()
@@ -148,7 +166,8 @@ export async function refreshDirectusSession(event: H3Event): Promise<string | n
   try {
     const response: any = await $fetch(`${baseUrl}/auth/refresh`, {
       method: 'POST',
-      body: { refresh_token: refreshToken }
+      body: { refresh_token: refreshToken },
+      ...(signal ? { signal } : {})
     })
 
     const newAccessToken = response?.data?.access_token || response?.access_token
@@ -163,7 +182,19 @@ export async function refreshDirectusSession(event: H3Event): Promise<string | n
 
     setSessionCookies(event, newAccessToken, newRefreshToken)
     return newAccessToken
-  } catch {
+  } catch (error: any) {
+    // Same precision as fetchDirectusMe's own identical check: only an
+    // error that IS the abort itself is reclassified, not merely "the
+    // signal happens to be aborted by the time this catch runs" -- a
+    // genuinely invalid/expired refresh token that failed moments before
+    // an unrelated deadline also elapsed must still clear cookies, same
+    // as always.
+    if (signal?.aborted && (error === signal.reason || error?.name === 'AbortError')) {
+      // Our deadline, not Directus rejecting the refresh token -- the
+      // session may well still be good. Propagate the abort; never clear
+      // cookies for it.
+      throw error
+    }
     // The refresh token itself is invalid/expired/already used -- the
     // session cannot be recovered. Clear both cookies rather than leaving
     // a stale, unusable pair behind (mirrors me.get.ts's existing
@@ -379,14 +410,51 @@ export const DIRECTUS_ME_FIELDS =
   'role.policies.policy.admin_access,role.policies.policy.app_access,' +
   'policies.policy.admin_access,policies.policy.app_access'
 
-export async function fetchDirectusMe(event: H3Event) {
+// `signal` is optional and purely additive -- principal-coalescing
+// deadline follow-up. Omitted (server/api/auth/me.get.ts's own direct
+// call, and every pre-existing caller), this behaves byte-for-byte as
+// before.
+//
+// DEADLINE vs. GENUINE INVALID/EXPIRED CREDENTIALS, DISTINGUISHED
+// PRECISELY -- this is the one call authorization.ts's own
+// resolveAuthenticatedAccount documented as "the signal does not reach
+// this call," because ITS OWN catch (one layer up) could not tell an
+// abort apart from a bad token. That gap is closed HERE instead, at the
+// source: this function itself now throws the abort through untouched
+// (never translated into a 401-shaped failure resolveAuthenticatedAccount
+// would read as "not authenticated") whenever `signal.aborted` is true --
+// checked before the first request (an already-aborted signal makes NO
+// network call at all, not even the initial `/users/me` attempt), and
+// again before and around the refresh attempt, so a deadline landing at
+// any point in this function surfaces as what it is: the resolution ran
+// out of time, not that the session is invalid. A genuine 401 that
+// arrives with no abort involved keeps its EXACT pre-existing meaning and
+// recovery path (try a refresh once, then fail as before) -- this
+// changes none of that.
+export async function fetchDirectusMe(event: H3Event, signal?: AbortSignal) {
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error('fetchDirectusMe: aborted before any request was made')
+  }
+
   try {
     return await directusRequest(
       `/users/me?fields=${DIRECTUS_ME_FIELDS}`,
-      { method: 'GET' },
+      { method: 'GET', ...(signal ? { signal } : {}) },
       event
     )
   } catch (error: any) {
+    // Precise, not merely "is the signal currently aborted" -- a 401 that
+    // genuinely came back from Directus BEFORE the deadline, with the
+    // deadline only elapsing a moment later while this catch runs, must
+    // still be treated as a real 401 (and get its one legitimate refresh
+    // attempt below), never misread as abort-caused just because the
+    // signal happens to be aborted by now for an unrelated reason. Only
+    // an error that IS the abort itself -- the exact `signal.reason`
+    // object, or a native AbortError -- is reclassified here.
+    if (signal?.aborted && (error === signal.reason || error?.name === 'AbortError')) {
+      throw error
+    }
+
     // Only the access-token-expired case is recoverable -- anything else
     // (network failure, Directus down, a genuinely malformed request)
     // should fail exactly as it did before this fix, not trigger a
@@ -396,7 +464,17 @@ export async function fetchDirectusMe(event: H3Event) {
       throw error
     }
 
-    const refreshedToken = await refreshDirectusSession(event)
+    // An already-aborted signal must not trigger a refresh attempt (a
+    // second backend call) -- the 401 above may be genuine, but there is
+    // no time left to act on it either way. Unlike the check above, this
+    // one deliberately tests `signal.aborted` alone: the DECISION being
+    // made here is "is there time left to do more work," not "was this
+    // specific error caused by the abort."
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error('fetchDirectusMe: aborted before attempting a refresh')
+    }
+
+    const refreshedToken = await refreshDirectusSession(event, signal)
     if (!refreshedToken) {
       throw error
     }
@@ -408,7 +486,7 @@ export async function fetchDirectusMe(event: H3Event) {
     // be told the fresh token directly to actually use it now.
     return await directusRequest(
       `/users/me?fields=${DIRECTUS_ME_FIELDS}`,
-      { method: 'GET', headers: { Authorization: `Bearer ${refreshedToken}` } },
+      { method: 'GET', headers: { Authorization: `Bearer ${refreshedToken}` }, ...(signal ? { signal } : {}) },
       event
     )
   }

@@ -74,7 +74,8 @@
 // plain Vitest, which has no Nuxt/Nitro auto-import shims. h3's createError
 // is the exact function Nitro auto-imports at runtime, so this changes
 // nothing about production behavior.
-import { createError, type H3Event } from 'h3'
+import { createHash } from 'node:crypto'
+import { appendResponseHeader, createError, getResponseHeader, type H3Event } from 'h3'
 import { fetchDirectusMe, getSessionToken } from './directus'
 import { formatAccountDisplayName } from './accounts'
 import {
@@ -428,9 +429,10 @@ function resolvePlatformCapabilities(granted: readonly string[]): ReadonlySet<Pl
 // `accountLookupKeys` rather than a single id: see Principal's own field
 // comment for why rows written before Phase 1 must still resolve.
 async function resolveWorldCapabilities(
-  accountLookupKeys: readonly string[]
+  accountLookupKeys: readonly string[],
+  signal?: AbortSignal
 ): Promise<Map<string, ReadonlySet<WorldCapability>>> {
-  const memberships = await listMembershipsForAccount(accountLookupKeys)
+  const memberships = await listMembershipsForAccount(accountLookupKeys, signal)
 
   const result = new Map<string, ReadonlySet<WorldCapability>>()
   for (const membership of memberships) {
@@ -500,19 +502,26 @@ async function resolveWorldCapabilities(
 // ever be present for a given login, but a stale leftover from switching
 // auth methods must not silently grant something the live method
 // didn't).
-export async function resolveAuthenticatedAccount(event: H3Event): Promise<EldraAccount | null> {
+// `signal` is optional and purely additive (principal-coalescing
+// follow-up, authorization.ts's own resolvePrincipal header) -- every
+// EXISTING caller omitting it is unaffected. See that header for exactly
+// which hop it does NOT reach and why (fetchDirectusMe's own pre-existing,
+// unchanged catch below).
+export async function resolveAuthenticatedAccount(event: H3Event, signal?: AbortSignal): Promise<EldraAccount | null> {
   const eldraSessionToken = getEldraSessionToken(event)
   if (eldraSessionToken) {
     // Not wrapped in try/catch: a session-STORE failure (not "no
     // session," an actual read error) must fail the request, the same
     // fail-loud choice the Directus branch below already makes for its
     // own /users/me call failing for a reason other than "invalid token."
-    const session = await resolveEldraSession(eldraSessionToken)
+    // Safe to thread `signal` here for exactly that reason: an abort
+    // propagates as a genuine failure, never swallowed into "no session."
+    const session = await resolveEldraSession(eldraSessionToken, signal)
     if (!session) {
       return null
     }
 
-    const account = await getAccountById(session.accountId)
+    const account = await getAccountById(session.accountId, signal)
     if (!account || account.status !== 'active') {
       return null
     }
@@ -524,9 +533,26 @@ export async function resolveAuthenticatedAccount(event: H3Event): Promise<Eldra
     return null
   }
 
+  // FINAL TIMEOUT/SESSION-REFRESH CHECK, CORRECTED -- the earlier
+  // cancellation-limitation note here (this function's own catch treating
+  // ANY failure as "invalid session," abort included) is now resolved at
+  // the source instead of merely documented: `fetchDirectusMe` (and
+  // `refreshDirectusSession` beneath it) now throw an abort straight
+  // through, UNTRANSLATED, whenever `signal.aborted` is true -- never
+  // shaped to look like a 401. The narrow correction authorized for this
+  // check is right here: this catch now checks `signal?.aborted` FIRST
+  // and re-throws in that case (fail closed with a controlled "could not
+  // resolve in time" error, matching this file's own pre-existing
+  // "propagate, never degrade to null" convention for every OTHER
+  // failure on this chain) -- and ONLY when the signal was never aborted
+  // does it fall through to the exact original behavior: ANY other
+  // failure of this call (network error, Directus down, a genuinely
+  // expired/invalid token that survived its one refresh attempt) still
+  // means "not authenticated" (null), byte-for-byte unchanged from
+  // before this check.
   let user: any
   try {
-    const response = await fetchDirectusMe(event)
+    const response = await fetchDirectusMe(event, signal)
     // Directus wraps single-item responses in a `data` envelope
     // (`{ data: { id, email, role, policies, ... } }`) -- fetchDirectusMe
     // returns that envelope AS-IS, unwrapped, exactly like
@@ -540,7 +566,20 @@ export async function resolveAuthenticatedAccount(event: H3Event): Promise<Eldra
     // undefined and resolvePrincipal always returned null, for every real
     // Directus response, regardless of session validity. THE regression.
     user = response?.data ?? response
-  } catch {
+  } catch (error: any) {
+    // Precise, matching fetchDirectusMe's own identical check (directus.ts)
+    // -- only an error that IS the abort itself is reclassified, not
+    // merely "the signal happens to be aborted by the time this catch
+    // runs." fetchDirectusMe already performs this exact distinction
+    // internally and only ever throws the abort's own reason/shape when
+    // IT determines abort is the cause, so this outer check can rely on
+    // that rather than re-deciding from timing alone.
+    if (signal?.aborted && (error === signal.reason || error?.name === 'AbortError')) {
+      // Deadline, not an invalid credential -- fail closed and loudly,
+      // exactly like every other hop on this chain, never relaxed into
+      // "not authenticated."
+      throw error
+    }
     // Expired/invalid session token -- the same failure
     // server/api/auth/me.get.ts already treats as "not authenticated."
     return null
@@ -560,12 +599,15 @@ export async function resolveAuthenticatedAccount(event: H3Event): Promise<Eldra
   //
   // Not wrapped in a try/catch: a failure here is "authenticated, but I
   // cannot tell which Account you are", which must fail the request rather
-  // than degrade to an anonymous or empty Principal.
+  // than degrade to an anonymous or empty Principal. Safe to thread
+  // `signal` here for the same reason -- unlike fetchDirectusMe just
+  // above, this call propagates a failure (abort included), never
+  // swallows one into null.
   const account = await resolveAccountForIdentity({
     provider: DIRECTUS_PROVIDER,
     providerSubject: String(directusUserId),
     displayName: formatAccountDisplayName(user)
-  })
+  }, signal)
 
   if (account.status !== 'active') {
     // A suspended Account authenticates against Directus perfectly well
@@ -579,20 +621,327 @@ export async function resolveAuthenticatedAccount(event: H3Event): Promise<Eldra
   return account
 }
 
+// ---------------------------------------------------------------------------
+// IN-FLIGHT RESOLUTION COALESCING -- Eldra production outage, 2026-12-02.
+// Directus access logs during the outage window showed `eldra_identity_links`
+// / `eldra_accounts` / `eldra_platform_grants` / `world_memberships` traffic
+// at roughly 6.5x every content/Gallery-relevant collection combined --
+// every `/api/**` request (including the several a single page fires in
+// parallel) independently re-ran this entire chain from scratch, with no
+// caching of any kind. That is a CONFIRMED AMPLIFICATION DEFECT: it is not
+// itself proven to be what caused that specific outage (Directus's pressure
+// limiter trips on event-loop delay/utilization, and no measurement from
+// that incident isolates this fan-out as the trigger rather than, say, the
+// Media Gallery scanner or ordinary traffic growth) -- but it is a real,
+// demonstrated multiplier that serves no correctness purpose, since two
+// concurrent requests presenting the IDENTICAL session cookie are asking
+// the exact same question of Directus at the exact same moment.
+//
+// SCOPE, DELIBERATELY NARROW: in-flight reuse only, keyed on the session
+// credential, covering exactly the repeated chain
+// (resolveAuthenticatedAccount -> listLegacyDirectusUuidSubjectsForAccount
+// -> resolveWorldCapabilities + listPlatformGrants) this function already
+// ran per call. No completed-result TTL cache -- a request that arrives
+// after the in-flight resolution has settled always triggers a brand-new
+// one, so stale session/membership/grant data is never served merely
+// because a recent prior resolution succeeded. No change to
+// resolveAuthenticatedAccount, resolveWorldCapabilities, listPlatformGrants,
+// can(), or any route's own authorization logic -- `resolvePrincipalUncached`
+// below is byte-for-byte this function's PREVIOUS entire body, unmoved.
+//
+// KEY: `${mode}:${sha256(rawToken)}` -- `mode` ('eldra' | 'directus') keeps
+// the two session kinds that resolveAuthenticatedAccount itself "never
+// cross-trusts" (its own header, above) from EVER sharing a coalescing slot
+// even in the cryptographically-impossible event of a hash collision across
+// modes; the sha256 digest means the raw session token is never the map
+// key, never logged, and never otherwise observable -- only its hash is
+// held, in memory, for the entry's own short lifetime. Two DIFFERENT
+// accounts' requests always hash to different keys and are never coalesced
+// together; an anonymous request (no cookie at all) never touches this map,
+// matching its pre-existing fast path exactly.
+//
+// LIFETIME/CLEANUP, CORRECTED (overload/lifetime follow-up). Earlier, a
+// caller's own wait was capped at RESOLUTION_TIMEOUT_MS, but the
+// UNDERLYING chain was not -- a genuinely stalled backend left the real
+// work running forever, uncancelled, with every caller merely giving up
+// on watching it. This now bounds the CHAIN ITSELF: `resolvePrincipal`
+// creates one `AbortController` per new resolution and arms a timer that
+// calls `.abort()` at RESOLUTION_TIMEOUT_MS from when the chain STARTED
+// (not per-joiner), passing `.signal` all the way down to every
+// Directus-layer call that can safely propagate a failure (see each of
+// their own updated headers) -- fetch/`$fetch`/`directusServiceRequest`
+// already support `AbortSignal` natively, so aborting genuinely cancels
+// the in-flight HTTP request rather than merely abandoning it, which is
+// what makes this REAL cancellation, not a soft give-up.
+// CANCELLATION NOW REACHES /users/me AND ITS REFRESH TOO (final
+// timeout/session-refresh check -- this was previously a documented
+// limitation, now closed at the source rather than merely noted). Both
+// `fetchDirectusMe` and `refreshDirectusSession` (server/utils/directus.ts)
+// throw an abort straight through, untranslated, whenever `signal.aborted`
+// is true -- never shaped to look like a 401 or an invalid refresh token --
+// and resolveAuthenticatedAccount's own catch around `fetchDirectusMe`
+// checks `signal?.aborted` first and re-throws rather than falling through
+// to its pre-existing "any failure here means not authenticated" read. An
+// already-aborted signal makes NO network call at all (checked before the
+// first `/users/me` attempt, and again before any refresh attempt), so a
+// deadline never triggers a refresh it has no time left to use anyway. A
+// GENUINE invalid/expired token -- one that was never near the deadline --
+// keeps its exact pre-existing meaning and recovery path (refresh once,
+// then null), byte-for-byte unchanged.
+//
+// PER-REQUEST COOKIE EFFECT, AUDITED AND HANDLED SEPARATELY. A successful
+// refresh calls `setSessionCookies`, which writes `Set-Cookie` directly
+// onto the ONE `H3Event` passed to it. Coalescing shares ONE underlying
+// resolution (and therefore one "driver" event that actually drives the
+// network calls) across every joined caller's OWN, DIFFERENT event -- so
+// a refresh happening during a shared resolution would, without the
+// mechanism below, write the new session cookies onto only the driver's
+// response, leaving every OTHER joined caller's browser still holding the
+// now-spent old access token. `resolvePrincipal` below tracks every
+// joined event per key and, once the resolution settles, replays any
+// `set-cookie` header the driver event gained during the call onto each
+// of them -- see its own `replayNewSetCookieHeaders` comment.
+// Every entry's `.finally()` cleanup is now guarded (`if (map.get(key)
+// === resolution)`) so it can NEVER delete a different, newer entry that
+// has since been stored at the same key -- structurally impossible given
+// this module's synchronous check-then-set ordering (no `await` ever
+// separates the two), but asserted explicitly rather than left to rest on
+// that ordering alone.
+//
+// BOUND, NOW FAIL-CLOSED RATHER THAN SILENTLY UNCOALESCED:
+// MAX_TRACKED_RESOLUTIONS caps how many DISTINCT sessions may have an
+// entry at once. A NEW, not-yet-tracked key arriving at that cap used to
+// fall through to an uncoalesced (but still real) resolution -- which
+// still started a full, untracked backend chain, defeating the very bound
+// meant to cap concurrent backend load. It now throws a controlled 503
+// instead, starting NO backend chain at all for that caller. A key that
+// is ALREADY tracked always joins its in-flight resolution regardless of
+// how full the map is -- the cap limits new, distinct concurrent chains,
+// never callers merely joining an existing one.
+//
+// PRINCIPAL SHARING IS SAFE: `buildPrincipal` already returns
+// `Object.freeze`d objects with a frozen `accountLookupKeys` array, and
+// `platformCapabilities`/`worldCapabilities` are typed `ReadonlySet`/
+// `ReadonlyMap` -- TypeScript rejects `.add`/`.set`/`.delete` on either
+// without an explicit, auditable cast. A repo-wide search confirms no call
+// site anywhere performs such a cast or otherwise mutates either
+// collection. Coalesced callers therefore safely share the exact same
+// `Principal` instance (not a clone) with no risk that one caller's
+// downstream code could alter what another caller already received or is
+// about to.
+// Exported for direct Vitest coverage of the bound/timeout behavior itself
+// (same convention as server/api/worlds/[id]/maps/upload.post.ts's own
+// MAX_MAP_UPLOAD_BYTES re-export) -- neither value is secret or
+// security-sensitive; both are defensive tuning knobs.
+export const MAX_TRACKED_RESOLUTIONS = 500
+export const RESOLUTION_TIMEOUT_MS = 10_000
+
+type InFlightPrincipalResolution = {
+  promise: Promise<Principal | null>
+  // The ONE event that actually drives the real chain -- the only event
+  // `resolvePrincipalUncached`/`resolveAuthenticatedAccount` ever touches,
+  // and therefore the only one a session refresh (if one happens) writes
+  // `Set-Cookie` headers onto directly.
+  driverEvent: H3Event
+  // Every OTHER event that joined this same resolution while it was in
+  // flight -- see `replayNewSetCookieHeaders` below for why this list
+  // exists and what it is used for.
+  joinedEvents: H3Event[]
+}
+
+const inFlightPrincipalResolutions = new Map<string, InFlightPrincipalResolution>()
+
+function hashSessionToken(rawToken: string): string {
+  return createHash('sha256').update(rawToken).digest('hex')
+}
+
+// Defensive on purpose: this reads/writes real Node response-header state
+// (`event.node.res`), which every genuine H3Event has, but which this
+// repo's own test convention for resolvePrincipal (a bare `{}` standing
+// in for an event, since nothing ever read H3-specific internals off it
+// before this check) does not provide. A cookie-replay nicety failing to
+// even INSPECT headers must never fail the resolution itself -- "could
+// not tell whether a refresh happened" is not a reason to deny access --
+// so any failure here degrades to "no cookies observed," logged, never
+// thrown.
+function readSetCookieHeaders(event: H3Event): string[] {
+  try {
+    const raw = getResponseHeader(event, 'set-cookie')
+    if (!raw) return []
+    return Array.isArray(raw) ? raw.map(String) : [String(raw)]
+  } catch (error) {
+    console.error('[authorization] failed to read set-cookie headers for cookie-replay bookkeeping:', error)
+    return []
+  }
+}
+
+// PER-REQUEST COOKIE EFFECT -- see this module's own header comment
+// ("PER-REQUEST COOKIE EFFECT, AUDITED AND HANDLED SEPARATELY") for the
+// full account of why this exists: a session refresh during a SHARED
+// resolution calls `setSessionCookies` on the ONE driver event, and
+// without this, every OTHER joined caller's own browser would never
+// receive the new session cookies, leaving them holding a now-spent
+// access token.
+//
+// Compares a `before` snapshot (taken right before the driver event was
+// ever handed to the real chain) against what the driver event holds
+// once the resolution settles, and replays only the DIFFERENCE --
+// whatever headers were added DURING this call -- onto every joined
+// event, via `appendResponseHeader` (never `setResponseHeader`, so an
+// unrelated cookie a route handler already queued on a joined event's own
+// response, before or after this call, is never clobbered). A resolution
+// with no refresh (the overwhelming majority) finds no difference and
+// touches no joined event at all.
+function replayNewSetCookieHeaders(driverEvent: H3Event, before: readonly string[], joinedEvents: readonly H3Event[]): void {
+  if (joinedEvents.length === 0) return
+
+  const after = readSetCookieHeaders(driverEvent)
+  if (after.length === 0) return
+
+  const beforeSet = new Set(before)
+  const added = after.filter((header) => !beforeSet.has(header))
+  if (added.length === 0) return
+
+  for (const joinedEvent of joinedEvents) {
+    for (const header of added) {
+      try {
+        appendResponseHeader(joinedEvent, 'set-cookie', header)
+      } catch (error) {
+        // Same posture as readSetCookieHeaders above: a joined caller's
+        // own event failing to accept the replayed header must never
+        // fail (or roll back) the resolution every OTHER caller already
+        // received a correct answer for.
+        console.error('[authorization] failed to replay a refreshed session cookie onto a joined caller:', error)
+      }
+    }
+  }
+}
+
 export async function resolvePrincipal(event: H3Event): Promise<Principal | null> {
-  const account = await resolveAuthenticatedAccount(event)
+  // Same fixed order, same "never both" rule resolveAuthenticatedAccount's
+  // own header documents -- read here, separately, ONLY to build the
+  // coalescing key before any I/O; resolveAuthenticatedAccount (inside
+  // resolvePrincipalUncached) still makes its own, independent, identical
+  // read and decision. Duplicating two cheap cookie reads costs nothing
+  // and keeps this wrapper fully decoupled from that function's internals.
+  const eldraSessionToken = getEldraSessionToken(event)
+  const directusSessionToken = eldraSessionToken ? '' : getSessionToken(event)
+
+  if (!eldraSessionToken && !directusSessionToken) {
+    // No credential at all -- nothing to coalesce; resolves to null via
+    // the exact same path it always has, untouched by this map.
+    return resolvePrincipalUncached(event)
+  }
+
+  const mode = eldraSessionToken ? 'eldra' : 'directus'
+  const key = `${mode}:${hashSessionToken(eldraSessionToken || directusSessionToken)}`
+
+  const existing = inFlightPrincipalResolutions.get(key)
+  if (existing) {
+    // Joining an existing resolution is ALWAYS allowed, even at/above
+    // capacity -- the cap bounds new, distinct concurrent chains, not
+    // callers of one already in flight. That resolution is itself
+    // guaranteed to settle within RESOLUTION_TIMEOUT_MS of its own start
+    // (see the abort wiring below), so no separate per-joiner timeout is
+    // needed here. This event's OWN response is never touched directly by
+    // the real chain -- it is only ever written to afterward, if at all,
+    // by `replayNewSetCookieHeaders` once the resolution settles.
+    existing.joinedEvents.push(event)
+    const principal = await existing.promise
+    return clonePrincipalForCaller(principal)
+  }
+
+  if (inFlightPrincipalResolutions.size >= MAX_TRACKED_RESOLUTIONS) {
+    // Fail closed, loudly, and WITHOUT starting any backend work for this
+    // caller -- see this block's own header for why an uncoalesced
+    // fallback here would defeat the bound's purpose.
+    throw createError({
+      statusCode: 503,
+      statusMessage: 'Authentication service temporarily overloaded -- try again shortly'
+    })
+  }
+
+  const controller = new AbortController()
+  const deadline = setTimeout(
+    () => controller.abort(new Error(`resolvePrincipal: resolution exceeded ${RESOLUTION_TIMEOUT_MS}ms`)),
+    RESOLUTION_TIMEOUT_MS
+  )
+
+  // Snapshotted BEFORE the driver event is ever handed to the real chain,
+  // so a cookie some earlier, unrelated part of request handling already
+  // queued on this SAME event is never mistaken for one THIS resolution
+  // added, and therefore never double-replayed onto joined events.
+  const cookiesBeforeResolution = readSetCookieHeaders(event)
+
+  const promise = resolvePrincipalUncached(event, controller.signal)
+  const entry: InFlightPrincipalResolution = { promise, driverEvent: event, joinedEvents: [] }
+  inFlightPrincipalResolutions.set(key, entry)
+  // Cleanup (and the cookie replay) runs exactly once, when the
+  // underlying work actually settles (success, failure, or the abort
+  // above making it reject) -- guarded so deletion can never remove a
+  // DIFFERENT, newer entry that has since replaced this one at the same
+  // key (see this block's own header).
+  // `.catch(() => {})` discards the derived promise `.finally()` itself
+  // returns (not `promise`, which every real caller already
+  // awaits/handles) so a rejection is never reported as unhandled merely
+  // because this cleanup chain does not otherwise consume it.
+  promise
+    .finally(() => {
+      clearTimeout(deadline)
+      replayNewSetCookieHeaders(event, cookiesBeforeResolution, entry.joinedEvents)
+      if (inFlightPrincipalResolutions.get(key) === entry) {
+        inFlightPrincipalResolutions.delete(key)
+      }
+    })
+    .catch(() => {})
+
+  const principal = await promise
+  return clonePrincipalForCaller(principal)
+}
+
+// Every caller sharing a coalesced resolution receives its OWN Principal
+// instance -- a fresh `Set`/`Map` per call, never the literal object (or
+// its Set/Map internals) another concurrent caller also holds. Audited
+// (repo-wide search, see above): nothing today mutates
+// `platformCapabilities`/`worldCapabilities` after `buildPrincipal`
+// freezes them, and TypeScript's `ReadonlySet`/`ReadonlyMap` typing
+// already blocks `.add`/`.set`/`.delete` without an explicit cast. This
+// clone makes the "no caller can affect another's authorization state"
+// property hold structurally, independent of that audit remaining true
+// in the future -- the cost (copying a handful of strings and a handful
+// of World entries) is negligible next to the Directus round trips this
+// whole module exists to deduplicate. `accountLookupKeys` is left as-is:
+// `buildPrincipal` already froze that array, and arrays have no mutating
+// method a `ReadonlyArray`-typed reference exposes either.
+function clonePrincipalForCaller(principal: Principal | null): Principal | null {
+  if (!principal) {
+    return null
+  }
+
+  return Object.freeze({
+    accountId: principal.accountId,
+    accountLookupKeys: principal.accountLookupKeys,
+    platformCapabilities: new Set(principal.platformCapabilities),
+    worldCapabilities: new Map(
+      Array.from(principal.worldCapabilities, ([worldId, capabilities]) => [worldId, new Set(capabilities)] as const)
+    )
+  })
+}
+
+async function resolvePrincipalUncached(event: H3Event, signal?: AbortSignal): Promise<Principal | null> {
+  const account = await resolveAuthenticatedAccount(event, signal)
   if (!account) {
     return null
   }
 
   const accountLookupKeys = [
     account.id,
-    ...(await listLegacyDirectusUuidSubjectsForAccount(account.id))
+    ...(await listLegacyDirectusUuidSubjectsForAccount(account.id, signal))
   ].filter((key, index, keys) => Boolean(key) && keys.indexOf(key) === index)
 
   const [worldCapabilities, platformGrants] = await Promise.all([
-    resolveWorldCapabilities(accountLookupKeys),
-    listPlatformGrants(account.id)
+    resolveWorldCapabilities(accountLookupKeys, signal),
+    listPlatformGrants(account.id, signal)
   ])
 
   return buildPrincipal({

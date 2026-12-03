@@ -147,7 +147,15 @@ export type ResolveAccountInput = {
 // later request. That makes this function the migration, and makes it
 // idempotent by construction -- the second call for the same subject reads
 // the row the first one wrote.
-export async function resolveAccountForIdentity(input: ResolveAccountInput): Promise<EldraAccount> {
+// READ-VISIBILITY POLICY pass, principal-coalescing follow-up -- `signal`
+// is OPTIONAL and purely additive (every existing caller omitting it
+// behaves byte-for-byte as before). It bounds only the two READS on the
+// hot, every-request path (an existing identity resolving to an existing
+// Account); the one-time create path below (a brand-new identity's FIRST
+// login) is not threaded, since it is never the repeated, per-request
+// work this bound exists for, and skipping it keeps this change smaller
+// without affecting the property being bounded.
+export async function resolveAccountForIdentity(input: ResolveAccountInput, signal?: AbortSignal): Promise<EldraAccount> {
   const providerSubject = String(input.providerSubject ?? '').trim()
   if (!providerSubject) {
     throw createError({ statusCode: 500, statusMessage: 'Cannot resolve an Eldra Account without a provider subject' })
@@ -155,9 +163,9 @@ export async function resolveAccountForIdentity(input: ResolveAccountInput): Pro
 
   const identityKey = buildIdentityKey(input.provider, providerSubject)
 
-  const existingLink = await findIdentityLinkByKey(identityKey)
+  const existingLink = await findIdentityLinkByKey(identityKey, signal)
   if (existingLink) {
-    const account = await findAccountById(existingLink.accountId)
+    const account = await findAccountById(existingLink.accountId, signal)
     if (account) {
       return account
     }
@@ -322,8 +330,8 @@ export async function linkIdentityToAccount(input: LinkIdentityInput): Promise<L
 // never merely filtered by shape -- a provider is free to use UUID-shaped
 // subjects of its own, and those must still never be trusted as a
 // Directus user id just because they happen to parse as one.
-export async function listLegacyDirectusUuidSubjectsForAccount(accountId: string): Promise<string[]> {
-  const links = await findIdentityLinksByAccount(accountId)
+export async function listLegacyDirectusUuidSubjectsForAccount(accountId: string, signal?: AbortSignal): Promise<string[]> {
+  const links = await findIdentityLinksByAccount(accountId, signal)
   return links
     .filter((link) => link.provider === DIRECTUS_PROVIDER && isUuid(link.providerSubject))
     .map((link) => link.providerSubject)
@@ -336,7 +344,7 @@ export async function listLegacyDirectusUuidSubjectsForAccount(accountId: string
 // caller narrows against its own vocabulary and drops anything it does not
 // recognize, so a stale or hand-edited row can never widen the capability
 // set -- see resolvePlatformCapabilities in authorization.ts.
-export async function listPlatformGrants(accountId: string): Promise<string[]> {
+export async function listPlatformGrants(accountId: string, signal?: AbortSignal): Promise<string[]> {
   const res: any = await identityStoreRequest('listPlatformGrants', `/items/${PLATFORM_GRANTS_COLLECTION}`, {
     method: 'GET',
     query: {
@@ -344,7 +352,7 @@ export async function listPlatformGrants(accountId: string): Promise<string[]> {
       limit: -1,
       fields: 'capability'
     }
-  })
+  }, signal)
 
   return (Array.isArray(res?.data) ? res.data : [])
     .map((row: any) => String(row?.capability ?? '').trim())
@@ -357,10 +365,10 @@ export async function listPlatformGrants(accountId: string): Promise<string[]> {
 // Account" is a validation failure for them, never a reason to mint one.
 // `resolveAccountForIdentity` is the only function in this module allowed
 // to create.
-export async function getAccountById(accountId: string): Promise<EldraAccount | null> {
+export async function getAccountById(accountId: string, signal?: AbortSignal): Promise<EldraAccount | null> {
   const id = String(accountId ?? '').trim()
   if (!id) return null
-  return await findAccountById(id)
+  return await findAccountById(id, signal)
 }
 
 // Batch, READ-ONLY lookup of the Accounts behind many identities at once
@@ -522,16 +530,20 @@ function identityStoreError(operation: string, error: any): never {
 }
 
 // Wraps one identity-store call. `operation` names what was attempted and
-// appears only in the log, never in the response.
-async function identityStoreRequest(operation: string, path: string, options: any): Promise<any> {
+// appears only in the log, never in the response. `signal` is merged into
+// `options` (rather than a separate `$fetch` parameter) because
+// directusServiceRequest already forwards its whole `options` object
+// straight into `$fetch` -- an optional field already-generic code passes
+// through unchanged needs no new plumbing in that function itself.
+async function identityStoreRequest(operation: string, path: string, options: any, signal?: AbortSignal): Promise<any> {
   try {
-    return await directusServiceRequest(path, options)
+    return await directusServiceRequest(path, signal ? { ...options, signal } : options)
   } catch (error: any) {
     identityStoreError(operation, error)
   }
 }
 
-async function findAccountById(accountId: string): Promise<EldraAccount | null> {
+async function findAccountById(accountId: string, signal?: AbortSignal): Promise<EldraAccount | null> {
   const res: any = await identityStoreRequest('findAccountById', `/items/${ACCOUNTS_COLLECTION}`, {
     method: 'GET',
     query: {
@@ -539,13 +551,13 @@ async function findAccountById(accountId: string): Promise<EldraAccount | null> 
       limit: 1,
       fields: ACCOUNT_FIELDS
     }
-  })
+  }, signal)
 
   const row = Array.isArray(res?.data) ? res.data[0] : null
   return row ? normalizeAccount(row) : null
 }
 
-async function findIdentityLinkByKey(identityKey: string): Promise<EldraIdentityLink | null> {
+async function findIdentityLinkByKey(identityKey: string, signal?: AbortSignal): Promise<EldraIdentityLink | null> {
   const res: any = await identityStoreRequest('findIdentityLinkByKey', `/items/${IDENTITY_LINKS_COLLECTION}`, {
     method: 'GET',
     query: {
@@ -553,7 +565,7 @@ async function findIdentityLinkByKey(identityKey: string): Promise<EldraIdentity
       limit: 1,
       fields: IDENTITY_LINK_FIELDS
     }
-  })
+  }, signal)
 
   const row = Array.isArray(res?.data) ? res.data[0] : null
   return row ? normalizeIdentityLink(row) : null
@@ -591,7 +603,7 @@ async function findAccountsByIds(accountIds: readonly string[]): Promise<EldraAc
   return (Array.isArray(res?.data) ? res.data : []).map(normalizeAccount)
 }
 
-async function findIdentityLinksByAccount(accountId: string): Promise<EldraIdentityLink[]> {
+async function findIdentityLinksByAccount(accountId: string, signal?: AbortSignal): Promise<EldraIdentityLink[]> {
   const res: any = await identityStoreRequest('findIdentityLinksByAccount', `/items/${IDENTITY_LINKS_COLLECTION}`, {
     method: 'GET',
     query: {
@@ -599,7 +611,7 @@ async function findIdentityLinksByAccount(accountId: string): Promise<EldraIdent
       limit: -1,
       fields: IDENTITY_LINK_FIELDS
     }
-  })
+  }, signal)
 
   return (Array.isArray(res?.data) ? res.data : []).map(normalizeIdentityLink)
 }

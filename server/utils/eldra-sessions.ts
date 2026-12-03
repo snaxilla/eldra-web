@@ -130,9 +130,13 @@ function sessionStoreError(operation: string, error: any): never {
   throw createError({ statusCode: 503, statusMessage: SESSION_STORE_UNAVAILABLE })
 }
 
-async function sessionStoreRequest(operation: string, path: string, options: any): Promise<any> {
+// `signal` merged into `options` -- see eldra-accounts.ts's
+// `identityStoreRequest` for why that is the whole change needed
+// (directusServiceRequest already forwards its entire `options` object
+// straight into `$fetch`).
+async function sessionStoreRequest(operation: string, path: string, options: any, signal?: AbortSignal): Promise<any> {
   try {
-    return await directusServiceRequest(path, options)
+    return await directusServiceRequest(path, signal ? { ...options, signal } : options)
   } catch (error: any) {
     sessionStoreError(operation, error)
   }
@@ -204,7 +208,7 @@ export async function createEldraSession(accountId: string): Promise<CreatedEldr
 // for a membership-read failure -- a session store outage must read as
 // "authorization could not be determined," never as "not signed in,"
 // and certainly never as "signed in").
-export async function resolveEldraSession(rawToken: string): Promise<{ accountId: string } | null> {
+export async function resolveEldraSession(rawToken: string, signal?: AbortSignal): Promise<{ accountId: string } | null> {
   const token = String(rawToken ?? '').trim()
   if (!token) return null
 
@@ -217,7 +221,7 @@ export async function resolveEldraSession(rawToken: string): Promise<{ accountId
       limit: 1,
       fields: SESSION_FIELDS
     }
-  })
+  }, signal)
 
   const row = Array.isArray(res?.data) ? res.data[0] : null
   if (!row) return null

@@ -394,3 +394,77 @@ describe('DELETE /api/worlds/:id/media/:fileId -- real checkFileUsage, Content W
     expect(directusServiceRequestMock).toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
   })
 })
+
+// Maps-forbidden hotfix -- production repro: a fresh, genuinely
+// unreferenced upload in World 4 could not be deleted, logging
+// "[media-usage] usage scan incomplete for world 4 -- failed surfaces:
+// Maps (forbidden)". Root cause (media-usage.ts's own comment on the
+// `maps` query): the query requested a legacy `image` field no current
+// write path has ever stored a value in, and Directus's ambiguous-403
+// behavior for a nonexistent/unpermitted field 403'd the whole query.
+// Fixed by requesting only `image_file`, the one field the real Maps
+// routes have ever read or written. These three tests use the REAL
+// checkFileUsage (same importActual pattern as the Content Workspace
+// block above) to prove the fix end-to-end through the actual route.
+describe('DELETE /api/worlds/:id/media/:fileId -- real checkFileUsage, Maps-forbidden hotfix', () => {
+  it('a real map image_file reference blocks deletion with 409 and never calls the Directus file DELETE', async () => {
+    const real = await vi.importActual<typeof import('../../../../../../../server/utils/media-usage')>(
+      '../../../../../../../server/utils/media-usage'
+    )
+    checkFileUsageMock.mockImplementation(real.checkFileUsage)
+
+    directusServiceRequestMock.mockImplementation(async (path: string, opts?: any) => {
+      if (path === '/items/maps') return { data: [{ id: 'm1', title: 'Caldera', world: '6', image_file: 'file-123' }] }
+      if (path === '/files/file-123' && opts?.method === 'DELETE') throw new Error('must not be called')
+      return { data: [] }
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({
+      statusCode: 409,
+      statusMessage: expect.stringContaining('Caldera')
+    })
+
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+    expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
+  })
+
+  it('a clean, complete scan (maps included, genuinely no reference) permits deletion -- the production regression this hotfix restores', async () => {
+    const real = await vi.importActual<typeof import('../../../../../../../server/utils/media-usage')>(
+      '../../../../../../../server/utils/media-usage'
+    )
+    checkFileUsageMock.mockImplementation(real.checkFileUsage)
+
+    directusServiceRequestMock.mockImplementation(async (path: string, opts?: any) => {
+      if (path === '/items/maps') return { data: [{ id: 'm1', title: 'Caldera', world: '6', image_file: 'some-other-file' }] }
+      if (path === '/files/file-123' && opts?.method === 'DELETE') return { data: { id: 'file-123' } }
+      return { data: [] }
+    })
+
+    const result = await handler(fakeEvent('6', 'file-123', adminPrincipal('6')))
+
+    expect(result).toEqual({ success: true, id: 'file-123' })
+    expect(directusServiceRequestMock).toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+  })
+
+  it('a 403 on /items/maps (the exact production log line) blocks deletion with 409 and never calls the Directus file DELETE', async () => {
+    const real = await vi.importActual<typeof import('../../../../../../../server/utils/media-usage')>(
+      '../../../../../../../server/utils/media-usage'
+    )
+    checkFileUsageMock.mockImplementation(real.checkFileUsage)
+
+    const forbidden = Object.assign(new Error('forbidden'), { statusCode: 403 })
+    directusServiceRequestMock.mockImplementation(async (path: string, opts?: any) => {
+      if (path === '/items/maps') throw forbidden
+      if (path === '/files/file-123' && opts?.method === 'DELETE') throw new Error('must not be called')
+      return { data: [] }
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({
+      statusCode: 409,
+      statusMessage: expect.stringContaining('Maps')
+    })
+
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+    expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
+  })
+})

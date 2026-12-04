@@ -353,6 +353,75 @@ describe('checkFileUsage -- maps, image overlays, pins (maps.world, not maps.wor
     expect(call?.[1]?.query?.filter).toEqual({ world: { _eq: WORLD_ID } })
   })
 
+  // Maps-forbidden hotfix -- production repro: a fresh, genuinely
+  // unreferenced upload in World 4 could not be deleted, logging
+  // "[media-usage] usage scan incomplete for world 4 -- failed surfaces:
+  // Maps (forbidden)". Root cause: this query used to also request
+  // `image`, a field no current write path in this app (createMap/
+  // updateMap/directus-maps.ts) has ever stored a value in -- requesting
+  // it 403'd the WHOLE /items/maps query (Directus's own ambiguous-403
+  // behavior for a nonexistent/unpermitted field, already documented
+  // elsewhere in this module). `image_file` is the only field the real
+  // Maps routes (maps.get.ts, directus-maps.ts's listMaps/normalize) have
+  // ever read or written -- confirmed by commit 39074cf ("Trim maps API
+  // to permitted fields only"), which already dropped `image` from those
+  // routes for the identical reason with no loss of map-image detection
+  // since. This test locks the exact field list in so `image` cannot
+  // silently creep back in.
+  it('requests only image_file on maps, never the legacy `image` field that caused the production 403', async () => {
+    mockDirectus({
+      '/items/maps': { data: [{ id: 'm1', title: 'Caldera', world: WORLD_ID, image_file: FILE_ID }] }
+    })
+
+    await checkFileUsage(WORLD_ID, FILE_ID, GM)
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/items/maps')
+    const fields = String(call?.[1]?.query?.fields || '')
+    expect(fields.split(',')).toContain('image_file')
+    expect(fields.split(',')).not.toContain('image')
+  })
+
+  // A real map-image reference (image_file) still blocks deletion --
+  // the exact "a real map image reference blocks delete" requirement.
+  it('a real map image_file reference reports in-use (blocks deletion)', async () => {
+    mockDirectus({
+      '/items/maps': { data: [{ id: 'm1', title: 'Caldera', world: WORLD_ID, image_file: FILE_ID }] }
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('in-use')
+  })
+
+  // A clean, COMPLETE scan (every surface ok, nothing anywhere
+  // references this file, including maps) permits deletion -- the exact
+  // "a clean complete scan permits it" requirement. This is the
+  // regression this hotfix exists to restore: before the fix, this exact
+  // scenario reported 'unknown' (blocked) because the maps query itself
+  // 403'd on `image`, even though the file genuinely had zero references.
+  it('a clean, complete scan (maps included) reports none, permitting deletion', async () => {
+    mockDirectus({
+      '/items/maps': { data: [{ id: 'm1', title: 'Caldera', world: WORLD_ID, image_file: 'file-other' }] }
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('none')
+  })
+
+  // The production symptom itself, reproduced directly: Maps genuinely
+  // 403s (whatever the underlying cause -- this surface's own classifier
+  // reports it as 'forbidden' either way) -- "a failed Maps read results
+  // in zero file DELETE calls" (verified at the route level in
+  // index.delete.test.ts; this confirms the usage-module half: 'unknown',
+  // never silently 'none', with Maps correctly named).
+  it('a 403 on /items/maps reports unknown (never silently none), naming Maps in failedSurfaces', async () => {
+    const forbidden = Object.assign(new Error('forbidden'), { statusCode: 403 })
+    mockDirectus({ '/items/maps': forbidden })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('unknown')
+    expect(result.diagnostics?.failedSurfaces).toEqual(['Maps'])
+  })
+
   it('finds an Image Overlay by properties.imageFileId, scoped through the map', async () => {
     mockDirectus({
       '/items/maps': { data: [{ id: 'm1', title: 'Caldera', world: WORLD_ID, image_file: null, image: null }] },

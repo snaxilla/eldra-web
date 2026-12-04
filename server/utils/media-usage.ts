@@ -551,9 +551,27 @@ async function loadWorldUsageContext(worldId: string): Promise<WorldUsageContext
   // SECOND broken filter the investigation pass's own trace did not
   // separately flag, found while rebuilding this module against the real
   // field names rather than copying the prior query verbatim.
+  //
+  // Maps-forbidden hotfix -- this previously also requested `image`,
+  // which 403'd the ENTIRE query (Directus's own ambiguous-403 behavior,
+  // already documented elsewhere in this module for "a wrong field
+  // name"), producing exactly the production symptom: "[media-usage]
+  // usage scan incomplete for world 4 -- failed surfaces: Maps
+  // (forbidden)". `image_file` is the only field any current code path
+  // in this app ever reads or writes on `maps` -- confirmed against
+  // directus-maps.ts's listMaps/normalize/createMap/updateMap and
+  // maps.get.ts, none of which reference a plain `image` field at all.
+  // Commit 39074cf ("Trim maps API to permitted fields only") already
+  // removed `image` from maps.get.ts's OWN field list and its
+  // `row?.image || row?.image_file` fallback for the exact same reason,
+  // with no reported loss of map-image detection since -- this query
+  // just never learned that lesson. Dropping it here does not drop
+  // detection of a field the app actually stores map images in; `image`
+  // was never a live data source for any map this app's own code created
+  // or updated.
   const maps = await safeList('/items/maps', {
     filter: { world: { _eq: worldId } },
-    fields: 'id,title,world,image_file,image'
+    fields: 'id,title,world,image_file'
   })
 
   const mapIds = maps.ok ? maps.data.map((map: any) => map.id).filter(Boolean) : []
@@ -724,7 +742,9 @@ function matchFile(
     for (const map of ctx.maps.data) mapById.set(String(map.id), map)
 
     for (const map of ctx.maps.data) {
-      if (String(map?.image_file || '') === fileId || String(map?.image || '') === fileId) {
+      // Maps-forbidden hotfix -- `image` removed, see loadWorldUsageContext's
+      // own comment on the `maps` query above for why.
+      if (String(map?.image_file || '') === fileId) {
         places.push({
           surface: 'map-image',
           recordId: String(map.id),

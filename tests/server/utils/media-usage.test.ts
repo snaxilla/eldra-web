@@ -576,12 +576,46 @@ describe('checkFileUsage -- Content Workspace revision history (drafts/history, 
     expect(result.places.map((p) => p.surface).sort()).toEqual(['content-workspace-history', 'entity-image'])
   })
 
-  it('a provisioning-absent Content Workspace feature (403/forbidden) reports none for history, not unknown', async () => {
+  // Owner acceptance follow-up #2 -- a bare 403 on this surface used to be
+  // treated as proof the collection simply isn't installed ("report
+  // none"). Fixed: a 403 here is indistinguishable (on this deployment's
+  // Directus) between "genuinely not provisioned" and "provisioned but
+  // this service token lacks item-read permission" -- the second case
+  // must never read as "no references found," since that could let a
+  // still-referenced file be deleted. Both content_entity_revisions AND
+  // content_workspace_entities (the live row, tested separately below)
+  // now fail closed on a 403, exactly like every other surface.
+  it('an ambiguous 403 on content_entity_revisions (schema-absent OR permission-denied -- indistinguishable) now fails CLOSED as unknown, never silently none', async () => {
     const forbidden = Object.assign(new Error('forbidden'), { statusCode: 403 })
     mockDirectus({ '/items/content_entity_revisions': forbidden })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.status).toBe('none')
+    expect(result.status).toBe('unknown')
+    expect(result.diagnostics?.failedSurfaces).toEqual(['Content Workspace history'])
+  })
+
+  it('an ambiguous 403 on content_workspace_entities (the live row, not just history) also fails CLOSED as unknown', async () => {
+    const forbidden = Object.assign(new Error('forbidden'), { statusCode: 403 })
+    mockDirectus({ '/items/content_workspace_entities': forbidden })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('unknown')
+    expect(result.diagnostics?.failedSurfaces).toEqual(['Content Workspace overrides'])
+  })
+
+  // A CURRENT reference found on some OTHER, successfully-scanned surface
+  // must still win outright -- an ambiguous Content Workspace 403 does
+  // not need to be the deciding factor when a confirmed in-use result
+  // already exists elsewhere.
+  it('a confirmed in-use result from another surface still wins over an ambiguous Content Workspace 403', async () => {
+    const forbidden = Object.assign(new Error('forbidden'), { statusCode: 403 })
+    mockDirectus({
+      '/items/content_workspace_entities': forbidden,
+      '/items/entities': { data: [{ id: 'e1', title: 'Hero', image: FILE_ID, visibility: 'world' }] }
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('in-use')
   })
 
   it('a genuine query failure on an otherwise-provisioned history collection reports unknown, not none', async () => {
@@ -615,6 +649,57 @@ describe('checkFileUsage -- fail-closed on a failed sub-query ("unknown", never 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
     expect(result.status).toBe('unknown')
     expect(result.places).toEqual([])
+  })
+
+  // Production acceptance follow-up -- "usage could not be fully
+  // verified" reached the owner with no detail on which surface actually
+  // failed. `diagnostics.failedSurfaces` names it (a friendly label, not
+  // a raw collection name or error message), and ONLY appears alongside
+  // 'unknown' -- never on 'in-use'/'history-only'/'none', even though
+  // those can also happen alongside an unrelated failed surface.
+  it('names the failed surface in diagnostics.failedSurfaces, with a friendly label, when status is unknown', async () => {
+    mockDirectus({ '/items/maps': new Error('Directus is down') })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('unknown')
+    expect(result.diagnostics?.failedSurfaces).toEqual(['Maps'])
+  })
+
+  it('names every failed surface, not just the first, when multiple INDEPENDENT queries fail', async () => {
+    // `/items/maps` and `/items/world_page_presentations` are both queried
+    // unconditionally (neither gates on the other's result, unlike e.g.
+    // map_pins/scene_layer_objects, which only run at all once `maps`
+    // itself has succeeded and returned at least one map id) -- picked
+    // deliberately so both failures are actually exercised, not one
+    // short-circuited into a trivial ok:true by the other's failure.
+    mockDirectus({
+      '/items/maps': new Error('Directus is down'),
+      '/items/world_page_presentations': Object.assign(new Error('forbidden'), { statusCode: 403 })
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('unknown')
+    expect(result.diagnostics?.failedSurfaces).toEqual(expect.arrayContaining(['Maps', 'Page backgrounds']))
+    expect(result.diagnostics?.failedSurfaces).toHaveLength(2)
+  })
+
+  it('omits diagnostics entirely when status is not unknown, even though a surface DID fail', async () => {
+    mockDirectus({
+      '/items/maps': new Error('Directus is down'),
+      '/items/entities': { data: [{ id: 'e1', title: 'Hero', image: FILE_ID, visibility: 'world', owner_account_id: null }] }
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('in-use')
+    expect(result.diagnostics).toBeUndefined()
+  })
+
+  it('reports the SAME failedSurfaces for every file in a batch sharing the one failed scan', async () => {
+    mockDirectus({ '/items/maps': new Error('Directus is down') })
+
+    const results = await checkFilesUsageBatch(WORLD_ID, [FILE_ID, 'file-other'], GM)
+    expect(results.get(FILE_ID)?.diagnostics?.failedSurfaces).toEqual(['Maps'])
+    expect(results.get('file-other')?.diagnostics?.failedSurfaces).toEqual(['Maps'])
   })
 
   it('a confirmed reference from a SUCCESSFUL surface still reports in-use, even if an unrelated surface failed', async () => {

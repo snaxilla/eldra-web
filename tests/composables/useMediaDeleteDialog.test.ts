@@ -193,6 +193,146 @@ describe('useMediaDeleteDialog', () => {
     expect(dialog.deleting.value).toBe(false)
   })
 
+  // Production acceptance follow-up -- a request failure (network, auth,
+  // a 500) must resolve to a DISTINCT 'error' status, never reuse
+  // 'unknown' (which now means "the server completed a scan and
+  // explicitly reported it was incomplete"). Collapsing the two was the
+  // actual cause of the owner's generic, undiagnosable "usage could not
+  // be fully verified" dialog.
+  it('a genuine request failure (non-503, e.g. a 500) resolves to a distinct "error" status, not "unknown"', async () => {
+    const fetcher = makeFetcher(() => {
+      const err: any = new Error('Internal Server Error')
+      err.statusCode = 500
+      return Promise.reject(err)
+    })
+
+    const dialog = useMediaDeleteDialog(ref('6'), { fetcher })
+    await dialog.openFor({ id: 'file-1' })
+
+    expect(dialog.usageStatus.value).toBe('error')
+    expect(dialog.disabled.value).toBe(true)
+    expect(dialog.blockedReason.value).toContain('request failed')
+  })
+
+  it('a network failure (no statusCode at all) also resolves to "error", not "unknown"', async () => {
+    const fetcher = makeFetcher(() => Promise.reject(new Error('fetch failed')))
+
+    const dialog = useMediaDeleteDialog(ref('6'), { fetcher })
+    await dialog.openFor({ id: 'file-1' })
+
+    expect(dialog.usageStatus.value).toBe('error')
+  })
+
+  it('a genuine server-reported unknown includes failedSurfaces in the blocked reason', async () => {
+    const fetcher = makeFetcher((url: string) => {
+      if (url.endsWith('/usage')) {
+        return Promise.resolve({
+          usage: { status: 'unknown', places: [], diagnostics: { failedSurfaces: ['Maps'] } }
+        })
+      }
+      return Promise.resolve({ success: true })
+    })
+
+    const dialog = useMediaDeleteDialog(ref('6'), { fetcher })
+    await dialog.openFor({ id: 'file-1' })
+
+    expect(dialog.usageStatus.value).toBe('unknown')
+    expect(dialog.failedSurfaces.value).toEqual(['Maps'])
+    expect(dialog.blockedReason.value).toContain('Maps')
+  })
+
+  it('canRetry is true for busy/error/unknown, false for a confident result, and retryCheck re-runs the same check', async () => {
+    let call = 0
+    const fetcher = makeFetcher((url: string) => {
+      if (url.endsWith('/usage')) {
+        call += 1
+        if (call === 1) {
+          const err: any = new Error('boom')
+          err.statusCode = 500
+          return Promise.reject(err)
+        }
+        return Promise.resolve({ usage: { status: 'none', places: [] } })
+      }
+      return Promise.resolve({ success: true })
+    })
+
+    const dialog = useMediaDeleteDialog(ref('6'), { fetcher })
+    await dialog.openFor({ id: 'file-1' })
+
+    expect(dialog.usageStatus.value).toBe('error')
+    expect(dialog.canRetry.value).toBe(true)
+
+    await dialog.retryCheck()
+
+    expect(call).toBe(2)
+    expect(dialog.usageStatus.value).toBe('none')
+    expect(dialog.canRetry.value).toBe(false)
+    expect(dialog.disabled.value).toBe(false)
+  })
+
+  it('retryCheck is a no-op while a check is already in flight, and a no-op with no target', async () => {
+    let resolveCheck: (value: any) => void = () => {}
+    const fetcher = makeFetcher((url: string) => {
+      if (url.endsWith('/usage')) return new Promise((resolve) => { resolveCheck = resolve })
+      return Promise.resolve({ success: true })
+    })
+
+    const dialog = useMediaDeleteDialog(ref('6'), { fetcher })
+
+    // No target yet -- retryCheck must not throw or fetch.
+    await dialog.retryCheck()
+    expect(fetcher).not.toHaveBeenCalled()
+
+    const opening = dialog.openFor({ id: 'file-1' })
+    expect(dialog.usageChecking.value).toBe(true)
+
+    // A check is already in flight -- a second retryCheck call must not
+    // start an overlapping one.
+    await dialog.retryCheck()
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    resolveCheck({ usage: { status: 'none', places: [] } })
+    await opening
+  })
+
+  // A STALE retryCheck response (the dialog moved on before it resolved)
+  // must be discarded exactly like openFor's own stale response --
+  // retryCheck shares the same guarded runUsageCheck internally.
+  it('a stale retryCheck response for file A is discarded once the dialog has moved on to file B', async () => {
+    let resolveRetry: (value: any) => void = () => {}
+    let call = 0
+    const fetcher = makeFetcher((url: string) => {
+      if (url === '/api/worlds/6/media/file-A/usage') {
+        call += 1
+        if (call === 1) {
+          const err: any = new Error('boom')
+          err.statusCode = 500
+          return Promise.reject(err)
+        }
+        return new Promise((resolve) => { resolveRetry = resolve })
+      }
+      if (url === '/api/worlds/6/media/file-B/usage') {
+        return Promise.resolve({ usage: { status: 'none', places: [] } })
+      }
+      return Promise.resolve({ success: true })
+    })
+
+    const dialog = useMediaDeleteDialog(ref('6'), { fetcher })
+    await dialog.openFor({ id: 'file-A' })
+    expect(dialog.usageStatus.value).toBe('error')
+
+    const retrying = dialog.retryCheck()
+    await dialog.openFor({ id: 'file-B' })
+    expect(dialog.target.value?.id).toBe('file-B')
+    expect(dialog.usageStatus.value).toBe('none')
+
+    resolveRetry({ usage: { status: 'in-use', places: [{ surface: 'x', label: 'Used', protected: false, kind: 'current' }] } })
+    await retrying
+
+    expect(dialog.target.value?.id).toBe('file-B')
+    expect(dialog.usageStatus.value).toBe('none')
+  })
+
   it('cancel/close never issues a delete request', async () => {
     const fetcher = makeFetcher((url: string) => {
       if (url.endsWith('/usage')) return Promise.resolve({ usage: { status: 'none', places: [] } })

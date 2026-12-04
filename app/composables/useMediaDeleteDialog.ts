@@ -11,7 +11,19 @@
 import { computed, ref, watch } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
 
-export type DeleteDialogUsageStatus = 'checking' | 'busy' | 'in-use' | 'unknown' | 'history-only' | 'none'
+// Production acceptance follow-up -- 'error' is a NEW, distinct status
+// from 'unknown'. 'unknown' means the SERVER completed a request and
+// explicitly reported it could not finish the scan (media-usage.ts's own
+// fail-closed computation -- a real, named surface failure, see
+// `failedSurfaces` below). 'error' means the HTTP request to the usage
+// endpoint itself never completed at all (network failure, an
+// unauthenticated/expired-session 401, a 500, a malformed response) --
+// previously BOTH were collapsed into 'unknown' here, which is why the
+// owner's dialog could show "usage could not be fully verified" for a
+// reason that had nothing to do with an incomplete Directus scan at all.
+// Keeping them separate lets the blocked message, and a future server
+// log line, actually distinguish the two.
+export type DeleteDialogUsageStatus = 'checking' | 'busy' | 'error' | 'in-use' | 'unknown' | 'history-only' | 'none'
 
 export type DeleteDialogUsagePlace = {
   surface: string
@@ -55,6 +67,11 @@ export function useMediaDeleteDialog<TFile extends DeleteDialogFile = DeleteDial
   const usageChecking = ref(false)
   const usageStatus = ref<DeleteDialogUsageStatus>('checking')
   const usagePlaces = ref<DeleteDialogUsagePlace[]>([])
+  // Production acceptance follow-up -- friendly surface names the server
+  // could not finish scanning, present only alongside a genuine 'unknown'
+  // (see media-usage.ts's own diagnostics). Empty for every other status,
+  // including 'error' (a request failure has no surfaces to name).
+  const failedSurfaces = ref<string[]>([])
   const acknowledgeHistoryOnly = ref(false)
   const deleting = ref(false)
   const error = ref('')
@@ -72,30 +89,64 @@ export function useMediaDeleteDialog<TFile extends DeleteDialogFile = DeleteDial
   // finished), or reset entirely by a World switch (the watcher below) --
   // any of which changes `target`, so a stale response is discarded
   // rather than overwriting whatever this dialog is NOW showing.
-  async function openFor(file: TFile) {
-    target.value = file
-    open.value = true
-    error.value = ''
-    acknowledgeHistoryOnly.value = false
-    deleting.value = false
+  //
+  // Shared by `openFor` (fresh dialog state) and `retryCheck` (same
+  // request, dialog state otherwise untouched) -- extracted so "busy and
+  // failed checks need an explicit Retry action" doesn't need its own,
+  // slightly-different copy of this fetch/guard logic.
+  async function runUsageCheck(file: TFile) {
     usageChecking.value = true
     usageStatus.value = 'checking'
     usagePlaces.value = []
+    failedSurfaces.value = []
 
     const world = cleanWorldId()
 
     try {
       const res: any = await fetcher(`/api/worlds/${world}/media/${file.id}/usage`)
       if (target.value?.id !== file.id) return
+      // A well-formed response was actually received -- 'unknown' here
+      // means the SERVER explicitly reported an incomplete scan, never a
+      // request failure (that path is the catch block below, and now
+      // reports a distinct 'error' status instead of reusing this one).
       usageStatus.value = res?.usage?.status || 'unknown'
       usagePlaces.value = Array.isArray(res?.usage?.places) ? res.usage.places : []
+      failedSurfaces.value = Array.isArray(res?.usage?.diagnostics?.failedSurfaces)
+        ? res.usage.diagnostics.failedSurfaces
+        : []
     } catch (err: any) {
       if (target.value?.id !== file.id) return
       const busy = Number(err?.statusCode ?? err?.response?.status) === 503
-      usageStatus.value = busy ? 'busy' : 'unknown'
+      // Production acceptance follow-up -- the request itself failed
+      // (network, auth, 500, an unparseable body) rather than the server
+      // completing a scan and reporting it was incomplete. Collapsing
+      // this into 'unknown' was the actual cause of the owner's "usage
+      // could not be fully verified" dialog with no further detail,
+      // because unrelated causes (an expired session, a transient 500)
+      // were indistinguishable from a genuine Directus scan gap.
+      usageStatus.value = busy ? 'busy' : 'error'
     } finally {
       if (target.value?.id === file.id) usageChecking.value = false
     }
+  }
+
+  async function openFor(file: TFile) {
+    target.value = file
+    open.value = true
+    error.value = ''
+    acknowledgeHistoryOnly.value = false
+    deleting.value = false
+    await runUsageCheck(file)
+  }
+
+  // "Busy and failed checks need ... an explicit Retry action. Do not ...
+  // automatically retry in a loop." -- a plain manual re-invocation of
+  // the same check, guarded so it only ever applies to whichever file the
+  // dialog is CURRENTLY showing (never a stale target), and never stacks
+  // with an already-in-flight check.
+  function retryCheck() {
+    if (usageChecking.value || !target.value) return
+    return runUsageCheck(target.value)
   }
 
   function close() {
@@ -114,6 +165,7 @@ export function useMediaDeleteDialog<TFile extends DeleteDialogFile = DeleteDial
     usageChecking.value = false
     usageStatus.value = 'checking'
     usagePlaces.value = []
+    failedSurfaces.value = []
   }
 
   // Cancel/Escape (UModal's own `v-model:open` closing path -- backdrop
@@ -129,8 +181,21 @@ export function useMediaDeleteDialog<TFile extends DeleteDialogFile = DeleteDial
     const status = usageStatus.value
     if (status === 'in-use') return 'This image is currently referenced by live content in this World and cannot be deleted.'
     if (status === 'busy') return 'Too many usage checks are running right now. Please wait and try again.'
-    if (status === 'unknown') return "This image's usage could not be fully verified, so deletion is blocked."
+    if (status === 'error') return "Could not check this image's usage -- the request failed. Try again."
+    if (status === 'unknown') {
+      const detail = failedSurfaces.value.length ? ` (unable to check: ${failedSurfaces.value.join(', ')})` : ''
+      return `This image's usage could not be fully verified${detail}, so deletion is blocked.`
+    }
     return ''
+  })
+
+  // "Failed checks need ... an explicit Retry action" -- busy, a request
+  // failure, and a genuinely incomplete server scan are all states where
+  // re-running the SAME check is the correct next step (unlike 'in-use',
+  // a confident result retrying won't change in the next instant).
+  const canRetry = computed(() => {
+    const status = usageStatus.value
+    return !usageChecking.value && (status === 'busy' || status === 'error' || status === 'unknown')
   })
 
   const requiresAcknowledgement = computed(() => usageStatus.value === 'history-only')
@@ -196,13 +261,16 @@ export function useMediaDeleteDialog<TFile extends DeleteDialogFile = DeleteDial
     usageChecking,
     usageStatus,
     usagePlaces,
+    failedSurfaces,
     acknowledgeHistoryOnly,
     deleting,
     error,
     blockedReason,
+    canRetry,
     requiresAcknowledgement,
     disabled,
     openFor,
+    retryCheck,
     close,
     onOpenChange,
     confirm

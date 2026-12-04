@@ -815,15 +815,266 @@ reparenting, no audio playback/upload, no grid/list toggle or adjustable thumbna
 file byte totals/storage-usage display, no change to Maps' re-upload-on-reuse behavior (§1.2 risk
 #2, still open decision #2 in §10), no production provisioning, no real credential/token work.
 
+## 12. Production acceptance repair (owner acceptance pass, post-Pass-2)
+
+Pass 2 (`35afe7a`) shipped and was committed, but the owner's own acceptance pass on the real
+deployment found three problems §11's code/unit coverage could not catch, because none of them are
+wrong *logic* — they are wrong *shape* (two different UIs built on the same data layer) and one
+genuinely new regression in error handling. This section records root cause and fix for each; it does
+not re-litigate anything already decided in §1–§11.
+
+### 12.1 Root cause — delete blocked with "usage could not be fully verified"
+
+Not a Directus permission/schema gap (the task explicitly warned against assuming that, and no
+production evidence was available to confirm or rule one out either way regardless). The actual,
+demonstrated bug was entirely client-side: `useMediaDeleteDialog.ts`'s usage-check catch block
+collapsed **every** thrown error — a network failure, an expired-session 401, a transient 500, a
+malformed response, anything — into the exact same `usageStatus.value = 'unknown'` that a genuine
+*server-computed, scan-genuinely-incomplete* result also produces. The owner's dialog text ("usage
+could not be fully verified") was therefore indistinguishable between "Directus truly could not be
+scanned" and "the client's own HTTP request to `/usage` simply failed," which made the block
+undiagnosable and, per the owner's report, permanent-looking.
+
+Fix: a new, distinct `'error'` status (client request/HTTP failure) separate from `'unknown'`
+(server completed a scan and explicitly reported it incomplete), both in
+`useMediaDeleteDialog.ts` and in the on-demand single-file usage check now in `media.vue`. Server
+side, `server/utils/media-usage.ts` gained `classifyUsageError`/`UsageFailureCategory` and
+`collectSurfaceFailures`, so a genuine `'unknown'` now names which friendly surface(s) failed
+(`diagnostics.failedSurfaces`, e.g. `"Maps"`, `"Content Workspace overrides"` — never a raw
+collection name, record body, or error message) and logs one bounded `console.warn` server-side per
+`loadWorldUsageContext` call. Both `'busy'` and the new `'error'`/`'unknown'` states now expose an
+explicit `canRetry`/`retryCheck()` (never an automatic retry loop) in both the delete dialog and the
+details-panel usage check. A genuinely missing/un-permissioned Content Workspace collection
+(`content-workspace-schema.ts`'s `isDirectusForbidden`) still can't be distinguished from "exists but
+no permission" — noted as a **pre-existing, separate, latent risk in the opposite direction** (could
+under-block a still-referenced file), out of scope for this repair since it isn't the bug reported.
+
+If the owner still sees deletion blocked in production after this fix ships, the actionable next step
+is to open the delete dialog, let the check resolve, and read the exact blocked-reason text: an
+`'error'` message means the request itself is failing (check session/auth, server logs for the
+specific route); an `'unknown'` message now names the actual failed surface(s) directly in the UI, and
+the same names appear in the server's own `console.warn` line for that World — no credential access
+or reproduction steps beyond that are needed to tell the two apart.
+
+### 12.2 Root cause — moving a file into a folder "refreshes the whole page"
+
+`useMediaBrowser.ts`'s `moveFile()` previously called `await refresh()` unconditionally after a
+successful move. `refresh()` replaces `files.value` wholesale and sets `loading.value = true`, and
+every host template renders a full "Loading images..." panel in place of the grid while that flag is
+true — visually indistinguishable from a page reload, and it discarded scroll position, search text,
+folder-tree expansion, and the current selection along the way.
+
+Fix: `moveFile` now mutates `files.value` in place after the server call succeeds — updating the
+moved file's `folderId` if it is still visible under the *current* `folderScope` (`'all'` always;
+`'unfiled'` iff the new folder is `null`; a real folder iff it equals that folder's id), otherwise
+removing it from the current list (it remains visible in "All Media" regardless). A failed move
+leaves `files.value` — and the bound Folder `<select>` — completely untouched automatically, since
+nothing is applied until the request resolves.
+
+### 12.3 Shared components and UI changes
+
+New `app/components/world/media/MediaBrowserPanel.vue` owns the entire browsing layout — compact
+toolbar (search + upload), a left folder tree with "All Media"/"Unfiled" as fixed virtual scopes
+visually separate from real folders, a compact center thumbnail grid, and a right details panel for
+the selected file (metadata, Copy URL, Move, Delete, usage) — used by **both** the standalone Gallery
+(`media.vue`) and the modal Picker (`WorldMediaPicker.vue`), so they now look and behave identically
+per the owner's first complaint. New `MediaFolderTreeItem.vue` is the recursive, expandable tree node
+it renders. Below `lg`, the folder tree and details panel become deliberate `Teleport` overlay
+drawers rather than squeezing three columns.
+
+Mode-specific capability is expressed entirely through props/slots/events on the shared panel, never
+through branching inside it: `mode: 'manager' | 'picker'`, a `toolbar-extra` slot (Manager: New/Rename
+Folder triggers; Picker: Close), a `details-actions` scoped slot (Manager: usage status + Folder move
+`<select>` + Copy URL + Delete; Picker: the Select/`selectLabel` confirm button), an `empty-details`
+slot, and an `activate` emit on double-click (Picker: immediate select+close, its pre-existing
+contract; Manager: opens a full-screen lightbox preview). Usage scanning and the delete dialog stay
+Manager-only and outside the shared panel entirely, so Picker browsing can never trigger a usage scan.
+
+The breadcrumb bug visible in the owner's own screenshot ("All Media / Unfiled / Icons" for a real
+top-level folder named Icons) was purely template-level in both old hosts — `useMediaBrowser.ts`'s own
+`breadcrumbs` computed was already correct. Fixed in the shared panel by only rendering "Unfiled" when
+the scope itself *is* `'unfiled'`, never alongside a real folder's ancestry chain.
+
+`media.vue`'s old per-card usage **batch** scan (every listed file scanned on every page load) is
+removed; usage is now resolved on demand for only the one *selected* file, shown in its details panel
+— matching "detailed usage ... in the selected-file details panel rather than repeating every control
+on every thumbnail," and reusing the same `'checking'/'busy'/'error'/'in-use'/'unknown'
+(+failedSurfaces)/'history-only'/'none'` vocabulary as the delete dialog.
+
+### 12.4 Verification and remaining gaps
+
+Code-level: `nuxt typecheck` run against an isolated `git worktree add --detach HEAD` baseline —
+**zero new diagnostics** (890 errors before and after; 4 new errors were introduced mid-pass by
+`ListOutcome`'s new `category` field conflicting with pre-existing literal-widening fallbacks in
+`loadWorldUsageContext`, found and fixed with `as const`, not left in). Scoped `eslint` on every
+touched/new file, same baseline-diff method for `media.vue`/`WorldMediaPicker.vue` specifically (old
+files had 8/1 pre-existing `no-explicit-any` errors; the rewrites have 5/1 — strictly fewer, no new
+rule categories); the two new shared components (`MediaBrowserPanel.vue`, `MediaFolderTreeItem.vue`)
+are fully lint-clean. `vitest run tests/` — 7149/7152 passing, the same 3 pre-existing unrelated
+failures in `tests/rules/mandatory-decision-discovery.test.ts`. `nuxt build` succeeds. `git diff
+--check` clean. New/extended regression coverage: the actual delete bug (`'error'` vs `'unknown'`,
+`failedSurfaces`, `canRetry`/`retryCheck`, staleness) in `useMediaDeleteDialog.test.ts`;
+`collectSurfaceFailures`/`classifyUsageError` in `media-usage.test.ts`; `moveFile`'s in-place update
+across all three scopes (`'all'`, a real folder, and — newly added this pass — `'unfiled'`
+specifically) plus the failed-move-leaves-state-untouched case in `useMediaBrowser.test.ts`.
+
+**No safe browser environment was available this session** — none of the above proves the Manager and
+Picker actually render identically, that a move visibly preserves scroll/search/selection, that mobile
+drawers behave correctly, or that nested-modal focus/Escape still work from inside the Picker. Source
+reading confirms both hosts now delegate to the same `MediaBrowserPanel.vue`, and
+`WorldMediaPicker.vue`'s own `FocusScope`/capture-phase Escape handling and public prop/emit contract
+were preserved verbatim around the new shared panel — but this is static verification, not a
+substitute for an actual walkthrough. The owner-run acceptance walkthrough from §11.7, items 1–5,
+remains the outstanding step, now also covering: Manager/Picker visual parity, a move viewed while
+scrolled/searched/mid-selection, the delete dialog's new Retry button on a forced failure, and mobile
+width (~390×844) for both the folder and details drawers.
+
+### 12.5 Deployment requirements
+
+None beyond what §11.6 already documents — this pass changed no Directus schema, no persisted field,
+and no server route's external contract (the `usage`/`usage-batch` endpoints gained an additive,
+optional `diagnostics` field; existing consumers ignoring unknown JSON keys are unaffected). Nothing
+here requires `bootstrap.mjs` or any new permission grant.
+
+## 13. Final delete-and-scan-check follow-up (§12's own owner re-review)
+
+A second owner pass asked four specific things about §12: (1) separate the confirmed catch-all bug
+from what actually happened in production; (2) trace whether a denied/ambiguous Content Workspace
+read could pass as "no references"; (3) stop the per-selection usage check from scanning on every
+click/arrow-key; (4) demonstrate the real outcomes through actual routes. All four are addressed here;
+none of §12's other findings changed.
+
+### 13.1 The catch-all fix vs. the original production failure
+
+These are genuinely two different questions, and only the first is answered with confidence. The
+catch-all bug (§12.1) is a confirmed, demonstrated defect in `useMediaDeleteDialog.ts` independent of
+any production evidence — fixing it was correct regardless of what actually happened to the owner.
+But its existence does not prove it was *the* cause: a genuine server-reported `'unknown'` (a real,
+completed-but-incomplete scan) reaches the client in a normal 200 response and was **already**
+correctly surfaced before this repair — it never passed through the buggy catch block at all, since
+that block only ever ran on an HTTP-level failure (a thrown/non-2xx request). So the fact that the
+owner saw "usage could not be fully verified" is consistent with either: (a) a real, completed scan
+that found a genuinely inaccessible surface (most consistent with existing evidence — CLAUDE.md's own
+documented precedent that `scene_layer_objects` was once live-broken in production from exactly this
+schema/permission gap, and §13.2 below independently confirms Content Workspace item-read permission
+is a real, plausible gap class in this codebase), or (b) an HTTP-level failure (a route bug, an
+expired session, a transient 500) that the old client collapsed into the same text. **Static reading
+cannot distinguish these for certain — no server logs or production Directus state were available
+this session, and none were accessed.**
+
+**One precise, disposable owner-run check**, now that the diagnostics this repair added are live:
+1. In the Gallery, upload a brand-new, disposable test image (guaranteed zero real references).
+2. Open its Delete dialog immediately (fresh check, per `openFor`'s own contract).
+3. Record the exact status shown:
+   - **"Could not check this image's usage — the request failed"** → candidate (b). Check the
+     browser's network tab for the `/usage` request's actual HTTP status at that moment, and the
+     server process's own request log for that same timestamp/route.
+   - **"This image's usage could not be fully verified (unable to check: X, Y)"** → candidate (a), a
+     genuine incomplete scan. The named surfaces (X, Y) are the exact `SURFACE_LABELS` friendly names
+     from `media-usage.ts`. In the server's own logs for that same request, search for
+     `[media-usage] usage scan incomplete for world <id> -- failed surfaces:` — the SAME line names
+     each surface together with its `UsageFailureCategory` (`forbidden`/`not-found`/`server-error`/
+     `network`/`scan-incomplete`), which the client response deliberately never includes. `forbidden`
+     on a named surface is the single most actionable result: it means the service token's item-read
+     permission on that specific collection, not its schema, is the next thing to check (CLAUDE.md's
+     own "verify both if a newly-provisioned collection still 403s" — schema and item CRUD are
+     separate grants).
+   - A clean **"No references found"** means the scan completed fully and found nothing — if the
+     owner was seeing the blocked message before this repair shipped and now sees this, the bug is
+     fixed; no further diagnosis needed.
+
+No credential access or reproduction steps beyond this single check are required — the correlation is
+by timestamp between the owner's own browser action and the server's own log line.
+
+### 13.2 Content Workspace ambiguous-403 — traced and fixed, not just noted
+
+§12.1 had flagged this as a *separate, pre-existing, opposite-direction* risk and left it out of
+scope. This follow-up traced it fully: `loadWorkspaceSchemaRows` (the shared loader behind both
+`content_workspace_entities` and `content_entity_revisions`) caught `ContentWorkspaceSchemaError` —
+thrown by `withWorkspaceSchema` for **every** 403, per `content-workspace-schema.ts`'s own
+empirically-observed header comment ("a collection that does not exist answers 403 FORBIDDEN, on both
+`/items/<collection>` and `/collections/<collection>`") — and reported `{ ok: true, data: [] }`,
+"genuinely nothing to find," unconditionally. Confirmed this is a real fail-*open* bug: a service token
+with schema-level access but no item-read grant on either collection (CLAUDE.md's own standing
+warning that these are separate Directus permissions) would 403 on the item query, get swallowed into
+"nothing to find," and could let a file still referenced by a live Content Workspace override or its
+revision history pass as unreferenced.
+
+No cheap API call resolves the ambiguity — the same header comment already established that the
+obvious alternative (`/collections/<collection>`) answers 403 identically for a missing collection on
+this deployment's Directus version, so querying it would not establish absence either. Per "skip an
+optional collection only when its absence can be established," and since absence is never establishable
+from a bare 403 here, **the skip was removed entirely**: `loadWorkspaceSchemaRows` now reports
+`{ ok: false, category: 'forbidden' }` for a `ContentWorkspaceSchemaError`, exactly like every other
+surface's failure path. A deployment that genuinely never installed Content Workspaces will now see
+this surface as permanently `'unknown'` rather than silently `'none'` — Gallery availability loses to
+deletion safety when the two states can't be told apart, which is the explicit, deliberate trade here.
+This does **not** touch `withWorkspaceSchema`'s behavior for the actual Content Workspace CRUD routes
+elsewhere (`content-workspace-entities.ts`, `content-workspaces.ts`, etc.) — those still fail open to a
+visible 503 "schema not provisioned," which is a UX/availability question for a non-destructive read,
+not a deletion-safety one, and changing it was out of scope here.
+
+Regression coverage: `tests/server/utils/media-usage.test.ts` — a 403 on `content_entity_revisions`
+and, separately, on `content_workspace_entities` (the live row) each now assert `'unknown'` with the
+correct `failedSurfaces` label (previously asserted `'none'` for the first case — that assertion was
+the bug, now corrected to match the fixed behavior), plus a test confirming a confirmed `in-use` result
+from an unrelated, successfully-scanned surface still wins outright over an ambiguous 403 elsewhere.
+Route-level: three new tests in `tests/server/api/worlds/[id]/media/[fileId]/index.delete.test.ts`
+using the **real** `checkFileUsage` (via `vi.importActual`, bypassing the file's usual module mock)
+prove a 403 on either Content Workspace collection results in a 409 and **zero** calls to the real
+Directus file DELETE, through the actual route handler — not just a correct value from the usage
+module tested in isolation — plus a clean sanity-check proving the real wiring still allows a normal
+delete when nothing fails.
+
+### 13.3 Cheap browsing path restored
+
+The on-demand per-selection usage check added in §12.3 was itself a regression against "cheap
+browsing": it fired automatically on every selection change, meaning clicking or arrow-keying across
+the grid silently triggered one full `loadWorldUsageContext` scan (8–10 Directus queries) per file
+landed on, sharing the same bounded admission pool Delete/Retry depend on — a short burst of browsing
+could exhaust that pool for every other concurrent user.
+
+Fixed in `media.vue`: a new selection now resets to an **`'idle'`** status ("Usage not checked")
+instead of auto-firing a check. The details panel shows an explicit **"Check usage"** button; usage is
+only ever fetched when that button (or a subsequent "Retry") is clicked. Deletion safety is completely
+unaffected by this change either way — `useMediaDeleteDialog.ts`'s `openFor()` always runs its own
+fresh check the moment the Delete dialog opens, and `index.delete.ts` always runs its own fresh
+`checkFileUsage` again at the moment of the actual delete call — neither has ever depended on, or been
+skipped by, this on-demand display-only check. Picker browsing already triggered zero usage scans
+(§12.3) and still does — `MediaBrowserPanel.vue` itself never calls a usage endpoint. The shared
+admission cap, the distinct `busy`/`error`/`unknown` states, and manual (never automatic-loop) Retry
+are all unchanged.
+
+### 13.4 Outcomes demonstrated, and what remains browser-only
+
+Exercised through the real routes/modules this session (not just asserted by a mocked return value):
+a completed scan finding nothing allows deletion (13.2's sanity-check test, and the pre-existing
+`'none'` delete test); history-only requires explicit acknowledgement (pre-existing
+`requiresAcknowledgement`/`acknowledgeHistoryOnly` coverage in `useMediaDeleteDialog.test.ts` and the
+route's own acknowledgement-body test); a current reference blocks deletion with zero DELETE calls
+(pre-existing `'in-use'` test, and 13.2's "confirmed in-use wins over an ambiguous 403" test); an
+incomplete/unknown scan blocks deletion with zero DELETE calls (13.2's two new real-`checkFileUsage`
+tests); denied admission (the scan-concurrency pool genuinely full) blocks deletion with zero DELETE
+calls (pre-existing admission-bound tests, unchanged by this pass). All of the above ran as real
+Vitest route/unit tests against this repo's actual code paths (mocking only `directusServiceRequest`,
+never `checkFileUsage` itself, for the Content Workspace cases specifically) — not browser-observed.
+
+**Still browser-only / not exercised this session**: whether the Manager's new "Check usage"/Retry
+buttons render and behave correctly in an actual browser; whether a real, disposable Directus instance
+with a genuinely permission-denied (not just absent) Content Workspace collection produces the exact
+`'forbidden'`-categorized log line in practice; and everything already listed as outstanding in
+§12.4's last paragraph (Manager/Picker visual parity, mobile drawers, nested-modal focus). No safe
+browser environment or disposable Directus instance was available this session for any of these —
+source/unit/route-level verification is not a substitute, and is not presented as one.
+
 ## Status
 
-Pass 1 (`dbeff32`) is committed on `main`. **Pass 2 (this document's §11) is implemented in the
-working tree and stopped for review per its own task's explicit "Return a Final Report and STOP FOR
-REVIEW. No commit, push, deploy, production changes, or real-file cleanup" instruction.** No
-production Directus access was used or required; the new schema is additive and has not been run
-against any real instance. Four product decisions from §10 remain open for owner input; none of
-them blocked this pass (folder depth was decided — explicit cap of 5 — without needing an answer to
-the open "is nesting wanted at all" question, since the cap costs nothing if nesting goes unused).
-Browser acceptance is the one genuinely open verification gap (§11.7) — code/unit coverage is
-complete and passing, but no disposable Directus instance was available this session to drive an
-actual browser pass.
+Pass 1 (`dbeff32`) and Pass 2 (`35afe7a`) are committed on `main`. **The production acceptance repair
+and this final delete-and-scan-check follow-up (this document's §12–§13) are implemented in the
+working tree and stopped for review, per their own tasks' explicit "Stop for review. No commit, push,
+deployment, credential changes, or production mutations" instruction.** No production Directus access
+was used, needed, or attempted; no schema changed (the Content Workspace fix in §13.2 changes only
+this module's own error classification, not any collection, field, or permission). The one genuinely
+open verification gap remains browser acceptance (§13.4's last paragraph) — code/unit/route-level
+coverage is complete and passing, but no disposable Directus instance or browser environment was
+available this session to drive an actual visual/interactive pass.

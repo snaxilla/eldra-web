@@ -150,6 +150,35 @@ describe('DELETE /api/worlds/:id/media/:fileId -- usage-gated deletion', () => {
     expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
   })
 
+  // Production acceptance follow-up -- the owner saw "usage could not be
+  // fully verified" with zero indication of why. When media-usage.ts's
+  // own fail-closed computation names which surface(s) it couldn't scan
+  // (diagnostics.failedSurfaces), this route must surface that detail in
+  // BOTH the message and a structured `data.failedSurfaces`, not swallow
+  // it the way the generic message above did.
+  it('includes diagnostics.failedSurfaces in both the message and response data, when the server named them', async () => {
+    checkFileUsageMock.mockResolvedValue({
+      status: 'unknown',
+      places: [],
+      diagnostics: { failedSurfaces: ['Content Workspace overrides'] }
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({
+      statusCode: 409,
+      statusMessage: expect.stringContaining('Content Workspace overrides'),
+      data: { code: 'usage-unknown', failedSurfaces: ['Content Workspace overrides'] }
+    })
+  })
+
+  it('falls back to the generic message, with no parenthetical, when no diagnostics are present', async () => {
+    checkFileUsageMock.mockResolvedValue({ status: 'unknown', places: [] })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({
+      statusCode: 409,
+      statusMessage: "Could not fully verify this image's usage -- try again."
+    })
+  })
+
   it('blocks with 409 and a distinct message, never deletes, when usage is history-only and acknowledgement was NOT given', async () => {
     checkFileUsageMock.mockResolvedValue({
       status: 'history-only',
@@ -293,6 +322,74 @@ describe('DELETE /api/worlds/:id/media/:fileId -- scan-admission bound (no more 
     const result = await handler(fakeEvent('6', 'file-123', adminPrincipal('6')))
 
     expect(checkFileUsageMock).toHaveBeenCalledTimes(MAX_CONCURRENT_USAGE_SCANS + 1)
+    expect(result).toEqual({ success: true, id: 'file-123' })
+    expect(directusServiceRequestMock).toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+  })
+})
+
+// Gallery acceptance repair, Section 2 -- every test above mocks
+// checkFileUsage wholesale, which proves this ROUTE reacts correctly to
+// an arbitrary status, but never actually exercises media-usage.ts's own
+// Content Workspace scanning (covered unit-level in media-usage.test.ts).
+// This block uses the REAL checkFileUsage (via importActual, bypassing
+// the module-level mock above just for these tests) so the traced
+// ambiguous-403 bug is proven end-to-end: a denied/ambiguous Content
+// Workspace collection read must result in zero calls to the real
+// Directus file DELETE, through this actual route handler, not just a
+// correct return value from the usage module in isolation.
+describe('DELETE /api/worlds/:id/media/:fileId -- real checkFileUsage, Content Workspace permission/absence ambiguity', () => {
+  it('a 403 on content_workspace_entities (schema-absent OR permission-denied -- indistinguishable) blocks deletion with 409 and never calls the Directus file DELETE', async () => {
+    const real = await vi.importActual<typeof import('../../../../../../../server/utils/media-usage')>(
+      '../../../../../../../server/utils/media-usage'
+    )
+    checkFileUsageMock.mockImplementation(real.checkFileUsage)
+
+    const forbidden = Object.assign(new Error('forbidden'), { statusCode: 403 })
+    directusServiceRequestMock.mockImplementation(async (path: string, opts?: any) => {
+      if (path === '/items/content_workspace_entities') throw forbidden
+      if (path === '/items/content_entity_revisions') throw forbidden
+      if (path === '/files/file-123' && opts?.method === 'DELETE') throw new Error('must not be called')
+      return { data: [] }
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({ statusCode: 409 })
+
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+    expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
+  })
+
+  it('the same ambiguous 403, but on content_entity_revisions only, also blocks deletion and never calls DELETE', async () => {
+    const real = await vi.importActual<typeof import('../../../../../../../server/utils/media-usage')>(
+      '../../../../../../../server/utils/media-usage'
+    )
+    checkFileUsageMock.mockImplementation(real.checkFileUsage)
+
+    const forbidden = Object.assign(new Error('forbidden'), { statusCode: 403 })
+    directusServiceRequestMock.mockImplementation(async (path: string, opts?: any) => {
+      if (path === '/items/content_entity_revisions') throw forbidden
+      if (path === '/files/file-123' && opts?.method === 'DELETE') throw new Error('must not be called')
+      return { data: [] }
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({ statusCode: 409 })
+
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+    expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
+  })
+
+  it('with no failures anywhere, the real checkFileUsage still allows a clean delete (sanity check the real wiring, not just the mock)', async () => {
+    const real = await vi.importActual<typeof import('../../../../../../../server/utils/media-usage')>(
+      '../../../../../../../server/utils/media-usage'
+    )
+    checkFileUsageMock.mockImplementation(real.checkFileUsage)
+
+    directusServiceRequestMock.mockImplementation(async (path: string, opts?: any) => {
+      if (path === '/files/file-123' && opts?.method === 'DELETE') return { data: { id: 'file-123' } }
+      return { data: [] }
+    })
+
+    const result = await handler(fakeEvent('6', 'file-123', adminPrincipal('6')))
+
     expect(result).toEqual({ success: true, id: 'file-123' })
     expect(directusServiceRequestMock).toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
   })

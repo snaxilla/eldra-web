@@ -69,7 +69,10 @@ function toClientUsage(result: FileUsageResult | undefined) {
       label: place.label,
       protected: place.protected,
       kind: place.kind
-    }))
+    })),
+    // Production acceptance follow-up -- see usage.get.ts's own identical
+    // pass-through; only present alongside status 'unknown'.
+    ...(result.diagnostics ? { diagnostics: result.diagnostics } : {})
   }
 }
 

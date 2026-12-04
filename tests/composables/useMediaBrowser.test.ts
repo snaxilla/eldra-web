@@ -195,6 +195,98 @@ describe('useMediaBrowser', () => {
     expect(browser.hasMore.value).toBe(false)
   })
 
+  // Production acceptance follow-up -- moving a file used to always
+  // `refresh()` afterward, which replaced the whole file list and toggled
+  // `loading.value` (rendered by every host as a full-screen "Loading..."
+  // state) -- visually indistinguishable from a page reload. A move must
+  // update ONLY the moved file's folderId in place, never re-fetch.
+  it('moveFile updates the file in place and never calls refresh (no second /media request)', async () => {
+    let mediaGetCalls = 0
+    const fetcher = makeFetcher((url: string) => {
+      if (url.endsWith('/move')) return Promise.resolve({ success: true })
+      if (url.endsWith('/media')) { mediaGetCalls += 1; return Promise.resolve({ files: [fileRow('a', { folderId: null })], hasMore: false, nextOffset: 1 }) }
+      return Promise.resolve({ files: [], hasMore: false, nextOffset: 0 })
+    })
+
+    const browser = useMediaBrowser(ref('6'), { fetcher })
+    await browser.refresh()
+    expect(mediaGetCalls).toBe(1)
+
+    await browser.moveFile('a', '42')
+
+    expect(mediaGetCalls).toBe(1) // unchanged -- no refetch
+    expect(browser.files.value.find((f) => f.id === 'a')?.folderId).toBe('42')
+  })
+
+  it('moveFile drops the file from a folder-scoped view once it no longer belongs there', async () => {
+    const fetcher = makeFetcher((url: string) => {
+      if (url.endsWith('/move')) return Promise.resolve({ success: true })
+      if (url.endsWith('/media/folders')) return Promise.resolve({ folders: [{ id: '42', parentFolderId: null, name: 'Icons' }] })
+      if (url.endsWith('/media')) return Promise.resolve({ files: [fileRow('a', { folderId: '42' })], hasMore: false, nextOffset: 1 })
+      return Promise.resolve({ files: [], hasMore: false, nextOffset: 0 })
+    })
+
+    const browser = useMediaBrowser(ref('6'), { fetcher })
+    browser.folderScope.value = '42'
+    await browser.refresh()
+    expect(browser.files.value.map((f) => f.id)).toEqual(['a'])
+
+    await browser.moveFile('a', null)
+
+    expect(browser.files.value.map((f) => f.id)).toEqual([])
+  })
+
+  it('moveFile keeps the file visible in the "all" scope regardless of its new folder', async () => {
+    const fetcher = makeFetcher((url: string) => {
+      if (url.endsWith('/move')) return Promise.resolve({ success: true })
+      if (url.endsWith('/media')) return Promise.resolve({ files: [fileRow('a', { folderId: null })], hasMore: false, nextOffset: 1 })
+      return Promise.resolve({ files: [], hasMore: false, nextOffset: 0 })
+    })
+
+    const browser = useMediaBrowser(ref('6'), { fetcher })
+    await browser.refresh()
+
+    await browser.moveFile('a', '42')
+
+    expect(browser.files.value.map((f) => f.id)).toEqual(['a'])
+    expect(browser.files.value[0].folderId).toBe('42')
+  })
+
+  it('moveFile keeps a file visible in the Unfiled scope when moved INTO Unfiled, and drops it when moved OUT', async () => {
+    const fetcher = makeFetcher((url: string) => {
+      if (url.endsWith('/move')) return Promise.resolve({ success: true })
+      if (url.endsWith('/media')) return Promise.resolve({ files: [fileRow('a', { folderId: null }), fileRow('b', { folderId: null })], hasMore: false, nextOffset: 2 })
+      return Promise.resolve({ files: [], hasMore: false, nextOffset: 0 })
+    })
+
+    const browser = useMediaBrowser(ref('6'), { fetcher })
+    browser.folderScope.value = 'unfiled'
+    await browser.refresh()
+    expect(browser.files.value.map((f) => f.id)).toEqual(['a', 'b'])
+
+    // Still Unfiled after the move -- stays visible, folderId updated.
+    await browser.moveFile('a', null)
+    expect(browser.files.value.map((f) => f.id)).toEqual(['a', 'b'])
+
+    // No longer Unfiled -- dropped from this scoped view.
+    await browser.moveFile('b', '42')
+    expect(browser.files.value.map((f) => f.id)).toEqual(['a'])
+  })
+
+  it('a FAILED move leaves files.value completely untouched (no partial/optimistic update)', async () => {
+    const fetcher = makeFetcher((url: string) => {
+      if (url.endsWith('/move')) return Promise.reject(new Error('Could not move image.'))
+      if (url.endsWith('/media')) return Promise.resolve({ files: [fileRow('a', { folderId: null })], hasMore: false, nextOffset: 1 })
+      return Promise.resolve({ files: [], hasMore: false, nextOffset: 0 })
+    })
+
+    const browser = useMediaBrowser(ref('6'), { fetcher })
+    await browser.refresh()
+
+    await expect(browser.moveFile('a', '42')).rejects.toThrow('Could not move image.')
+    expect(browser.files.value[0].folderId).toBeNull()
+  })
+
   it('a subsequent normal page clears a previously-set limitReached flag', async () => {
     let call = 0
     const fetcher = makeFetcher(() => {

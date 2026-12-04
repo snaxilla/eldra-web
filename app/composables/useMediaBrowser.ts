@@ -288,6 +288,21 @@ export function useMediaBrowser(worldId: Ref<string> | ComputedRef<string>, opti
     return folder?.folder || null
   }
 
+  // Production acceptance follow-up -- a successful move used to always
+  // `refresh()` afterward: a full re-fetch that replaces `files.value`
+  // wholesale and sets `loading.value` true, which every host renders as
+  // a full "Loading..." screen in place of the grid -- visually
+  // indistinguishable from a page reload, and it discarded scroll
+  // position, search, folder expansion, and any per-card UI state along
+  // the way. A move changes exactly one file's `folderId`; update that
+  // file in place instead. Only DROP it from the currently-displayed list
+  // when the view is scoped to a specific folder (or Unfiled) it no
+  // longer belongs to -- "All Media" shows every file regardless of
+  // folder, so a moved file must stay visible there. Nothing here is
+  // applied until the server call itself succeeds, so a FAILED move
+  // leaves `files.value` -- and therefore the Folder `<select>`'s own
+  // reactive `:value` binding -- completely untouched, which is already
+  // the correct "restore prior state" behavior with no extra code.
   async function moveFile(fileId: string, folderId: string | null) {
     const world = cleanText(worldId.value)
     if (!world) return null
@@ -296,7 +311,14 @@ export function useMediaBrowser(worldId: Ref<string> | ComputedRef<string>, opti
       method: 'POST',
       body: { folderId }
     })
-    await refresh()
+
+    const scope = folderScope.value
+    const stillVisible = scope === 'all' || (scope === 'unfiled' ? folderId === null : folderId === scope)
+
+    files.value = stillVisible
+      ? files.value.map((file) => (file.id === fileId ? { ...file, folderId } : file))
+      : files.value.filter((file) => file.id !== fileId)
+
     return result
   }
 

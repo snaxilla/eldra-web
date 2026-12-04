@@ -121,13 +121,50 @@ export type UsagePlace = {
 // precedes the history-only branch.
 export type FileUsageStatus = 'in-use' | 'history-only' | 'none' | 'unknown'
 
+// Production acceptance follow-up -- "usage could not be fully verified"
+// was reaching the owner with zero detail on WHICH of the ~10 scanned
+// surfaces actually failed or why, collapsing "a genuinely incomplete
+// scan" and "the client's own request never completed" into the exact
+// same opaque message. `diagnostics.failedSurfaces` (friendly names only,
+// e.g. "Content Workspace overrides" -- never a raw error message, a
+// collection name, a record id, or anything from the error's own body)
+// is attached whenever `status` is 'unknown', so the Gallery can show
+// something actionable, and so a server log line (see
+// collectSurfaceFailures's own call site in checkFilesUsageBatch) is
+// enough to diagnose a stuck World from outside a browser, without
+// needing production credentials to reproduce it.
 export type FileUsageResult = {
   status: FileUsageStatus
   places: UsagePlace[]
+  diagnostics?: { failedSurfaces: string[] }
 }
 
-type ListOutcome = { ok: true; data: any[] } | { ok: false; data: never[] }
-type OneOutcome = { ok: true; data: any | null } | { ok: false; data: null }
+// Coarse, content-agnostic categories for a failed surface query -- never
+// the raw Directus error body (which can carry collection/field detail
+// not meant for a client, even an authorized one). Distinguishes the
+// classes of failure the owner asked to be told apart: a real
+// request/permission problem (forbidden/not-found/server-error/network)
+// versus the scan's own explicit pagination bound being hit (genuinely
+// too much data to finish in one check, not a request failure at all).
+export type UsageFailureCategory = 'forbidden' | 'not-found' | 'server-error' | 'network' | 'scan-incomplete' | 'unknown'
+
+function classifyUsageError(error: unknown): UsageFailureCategory {
+  const e = error as { statusCode?: number; status?: number; response?: { status?: number } } | null
+  const status = e?.statusCode ?? e?.status ?? e?.response?.status ?? null
+
+  if (status === 403) return 'forbidden'
+  if (status === 404) return 'not-found'
+  if (typeof status === 'number' && status >= 500) return 'server-error'
+  if (status === null || status === undefined) return 'network'
+  return 'unknown'
+}
+
+type ListOutcome =
+  | { ok: true; data: any[] }
+  | { ok: false; data: never[]; category: UsageFailureCategory }
+type OneOutcome =
+  | { ok: true; data: any | null }
+  | { ok: false; data: null; category: UsageFailureCategory }
 
 // Real offset/limit pagination, not `limit: -1`. Directus interprets
 // `-1` as "no limit" only when the instance's own `QUERY_LIMIT_MAX`
@@ -180,13 +217,13 @@ async function safeList(path: string, query: Record<string, unknown>): Promise<L
       if (page === SCAN_MAX_PAGES - 1) {
         // Still a full page at the last allowed page -- there may be
         // MORE rows beyond it. Incomplete, not "done."
-        return { ok: false, data: [] as never[] }
+        return { ok: false, data: [] as never[], category: 'scan-incomplete' }
       }
     }
 
     return { ok: true, data: rows }
-  } catch {
-    return { ok: false, data: [] as never[] }
+  } catch (error) {
+    return { ok: false, data: [] as never[], category: classifyUsageError(error) }
   }
 }
 
@@ -194,8 +231,8 @@ async function safeOne(path: string, query: Record<string, unknown>): Promise<On
   try {
     const res: any = await directusServiceRequest(path, { method: 'GET', query })
     return { ok: true, data: res?.data ?? null }
-  } catch {
-    return { ok: false, data: null }
+  } catch (error) {
+    return { ok: false, data: null, category: classifyUsageError(error) }
   }
 }
 
@@ -370,18 +407,40 @@ type WorldUsageContext = {
   appSettings: OneOutcome
 }
 
-// Shared by both Content Workspace surfaces below -- "the collection
-// does not exist on this deployment" (ContentWorkspaceSchemaError) is a
-// legal, common state (trace doc §3's own framing), not a scan failure,
-// so it reports `ok: true, data: []` ("genuinely nothing to find here")
-// rather than `ok: false` ("could not determine"). Any OTHER error (a
-// real Directus outage, a permissions problem on an OTHERWISE-provisioned
-// collection, a wrong field name) still fails this surface closed, like
-// every other surface in this module -- this is the one place that
-// distinction has to be made explicitly, since every other surface here
-// queries a collection that is either always-core or already proven to
-// exist (worlds/entities/maps/etc.), with no "maybe this whole feature
-// isn't installed" branch to begin with.
+// Shared by both Content Workspace surfaces below.
+//
+// Owner acceptance follow-up #2 -- this used to treat ANY
+// `ContentWorkspaceSchemaError` (thrown by `withWorkspaceSchema` for
+// EVERY 403, per content-workspace-schema.ts's own observed-behavior
+// header: "a collection that does not exist answers 403 FORBIDDEN, on
+// both /items/<collection> and /collections/<collection>") as proof the
+// collection simply isn't installed on this deployment, reporting
+// `ok: true, data: []` ("genuinely nothing to find here"). That
+// conflates two states a bare 403 on THIS Directus version cannot tell
+// apart: the collection never provisioned (a legal, common "feature not
+// installed" state) versus the collection EXISTING but the service token
+// lacking item-read permission on it -- CLAUDE.md's own standing
+// deployment warning: "Collection schema permission and collection item
+// CRUD permission are separate Directus concerns -- creating a
+// collection does not by itself guarantee the service account can
+// read/write items in it." A silent "nothing found" in the second case
+// could let a file still referenced by a Content Workspace override or
+// its revision history be deleted.
+//
+// No cheap API call distinguishes the two cases here (the same header
+// comment above also tried the obvious alternative, `/collections/
+// <collection>`, and found it answers 403 identically for a missing
+// collection on this deployment's Directus version) -- so absence is
+// never INFERRED from a 403 for this surface. Every error here,
+// including a schema-absence 403, now fails CLOSED exactly like every
+// other surface in this module ('forbidden' for the former
+// ContentWorkspaceSchemaError case, since the underlying HTTP status was
+// always a 403 even though the wrapped error object itself no longer
+// carries it). A deployment that genuinely never installed Content
+// Workspaces will see this surface as permanently 'unknown' (forcing the
+// explicit Retry path, never a silent "no references") -- the deliberate
+// trade of Gallery availability for deletion safety when this specific
+// ambiguity can't be resolved from here.
 //
 // This does NOT get the same `safeList` offset/limit pagination as every
 // other surface -- `withWorkspaceSchema` wraps ONE Directus call, and
@@ -404,13 +463,13 @@ async function loadWorkspaceSchemaRows(collection: string, query: Record<string,
       rows.push(...data)
 
       if (data.length < SCAN_PAGE_SIZE) return { ok: true, data: rows }
-      if (page === SCAN_MAX_PAGES - 1) return { ok: false, data: [] as never[] }
+      if (page === SCAN_MAX_PAGES - 1) return { ok: false, data: [] as never[], category: 'scan-incomplete' }
     }
 
     return { ok: true, data: rows }
   } catch (error) {
-    if (error instanceof ContentWorkspaceSchemaError) return { ok: true, data: [] }
-    return { ok: false, data: [] as never[] }
+    if (error instanceof ContentWorkspaceSchemaError) return { ok: false, data: [] as never[], category: 'forbidden' }
+    return { ok: false, data: [] as never[], category: classifyUsageError(error) }
   }
 }
 
@@ -483,7 +542,7 @@ async function loadWorldUsageContext(worldId: string): Promise<WorldUsageContext
         filter: { entity_id: { _in: entityIds } },
         fields: 'id,entity_id,block_key,data'
       })
-    : { ok: true, data: [] }
+    : { ok: true as const, data: [] }
 
   // `maps.world` -- NOT `maps.world_id` -- is the real scoping column
   // (confirmed: directus-maps.ts's listMaps/createMap, maps.get.ts, and
@@ -504,14 +563,14 @@ async function loadWorldUsageContext(worldId: string): Promise<WorldUsageContext
         filter: { map_id: { _in: mapIds }, object_type: { _eq: 'image-overlay' } },
         fields: 'id,map_id,name,properties'
       })
-    : { ok: true, data: [] }
+    : { ok: true as const, data: [] }
 
   const mapPins = mapIds.length
     ? await safeList('/items/map_pins', {
         filter: { map_id: { _in: mapIds } },
         fields: 'id,map_id,title,image'
       })
-    : { ok: true, data: [] }
+    : { ok: true as const, data: [] }
 
   // `eras` (timelines) has NO `world_id` column at all -- World scoping
   // is purely a slug-prefix convention (`w${worldId}-...`), confirmed in
@@ -530,7 +589,7 @@ async function loadWorldUsageContext(worldId: string): Promise<WorldUsageContext
         filter: { era: { _in: eraIds } },
         fields: 'id,title,era,body,visibility'
       })
-    : { ok: true, data: [] }
+    : { ok: true as const, data: [] }
 
   // Unscoped by design (trace doc §4) -- Content Workspace entities/
   // revisions have no `world_id` column (platform-scoped, bound into a
@@ -817,6 +876,43 @@ function matchFile(
   return { places: dedupePlaces(places), anyFailed }
 }
 
+// Friendly, non-sensitive names for each surface in WorldUsageContext --
+// used ONLY for diagnostics (a server log line, and the `failedSurfaces`
+// list returned to an already-authorized caller alongside a genuinely
+// incomplete scan). These are the same kind of plain English labels
+// already sent to the client for a FOUND reference (UsagePlace.label),
+// never a raw collection name, error message, or record id.
+const SURFACE_LABELS: Record<keyof WorldUsageContext, string> = {
+  world: 'World settings',
+  pagePresentations: 'Page backgrounds',
+  entities: 'Entities',
+  blocks: 'Entity content blocks',
+  maps: 'Maps',
+  sceneLayerObjects: 'Map image overlays',
+  mapPins: 'Map pins',
+  events: 'Timeline events',
+  contentWorkspace: 'Content Workspace overrides',
+  contentEntityRevisions: 'Content Workspace history',
+  appSettings: 'Platform settings'
+}
+
+// Production acceptance follow-up -- computed ONCE per `loadWorldUsageContext`
+// call, not per file: every surface's `ok` flag is a property of the shared
+// World-wide context, never of an individual fileId, so recomputing this
+// inside the per-file loop below (as `matchFile`'s own `anyFailed` does,
+// for the same boolean) would just repeat identical work N times. Reused
+// for every file in the batch whose own status lands on 'unknown'.
+function collectSurfaceFailures(ctx: WorldUsageContext): { surface: string; category: UsageFailureCategory }[] {
+  const failures: { surface: string; category: UsageFailureCategory }[] = []
+
+  for (const key of Object.keys(SURFACE_LABELS) as (keyof WorldUsageContext)[]) {
+    const outcome = ctx[key]
+    if (!outcome.ok) failures.push({ surface: SURFACE_LABELS[key], category: outcome.category })
+  }
+
+  return failures
+}
+
 // The Gallery-listing shape: one World context load, then every
 // requested file id matched in memory against it. `fileIds` should be
 // exactly the ids the caller is about to display -- there is no reason
@@ -833,6 +929,24 @@ export async function checkFilesUsageBatch(
 
   const ctx = await loadWorldUsageContext(worldId)
   const results = new Map<string, FileUsageResult>()
+
+  const failures = collectSurfaceFailures(ctx)
+
+  // Bounded, server-side-only diagnostic: surface names and error
+  // categories, never a raw Directus error body, a record id, or
+  // anything credential-shaped. This is the one thing an operator without
+  // production Directus access can't get any other way -- the exact
+  // surface a stuck "usage could not be verified" World is failing on.
+  // Logged once per scan (not once per file) -- every file in a failed
+  // batch shares the identical cause.
+  if (failures.length) {
+    console.warn(
+      '[media-usage] usage scan incomplete for world', worldId,
+      '-- failed surfaces:', failures.map((f) => `${f.surface} (${f.category})`).join(', ')
+    )
+  }
+
+  const diagnostics = failures.length ? { failedSurfaces: failures.map((f) => f.surface) } : undefined
 
   for (const fileId of fileIds) {
     const { places, anyFailed } = matchFile(ctx, worldId, fileId, principal)
@@ -855,7 +969,7 @@ export async function checkFilesUsageBatch(
           ? 'history-only'
           : 'none'
 
-    results.set(fileId, { status, places })
+    results.set(fileId, status === 'unknown' ? { status, places, diagnostics } : { status, places })
   }
 
   return results

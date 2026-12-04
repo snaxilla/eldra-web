@@ -67,7 +67,11 @@ export default defineEventHandler(async (event) => {
         label: place.label,
         protected: place.protected,
         kind: place.kind
-      }))
+      })),
+      // Production acceptance follow-up -- only present alongside a
+      // genuinely incomplete scan (status 'unknown'); friendly surface
+      // names only, see media-usage.ts's own SURFACE_LABELS.
+      ...(usage.diagnostics ? { diagnostics: usage.diagnostics } : {})
     }
   }
 })

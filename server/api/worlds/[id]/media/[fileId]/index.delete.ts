@@ -88,9 +88,19 @@ export default defineEventHandler(async (event) => {
   }
 
   if (usage.status === 'unknown') {
+    // Production acceptance follow-up -- name WHICH surface(s) the scan
+    // could not complete, rather than a single opaque message
+    // indistinguishable from every other cause. `diagnostics.failedSurfaces`
+    // is only ever present on a genuinely incomplete scan (media-usage.ts's
+    // own fail-closed computation) -- friendly names only, same labels
+    // already used for a found reference, never a raw Directus error.
+    const failedSurfaces = usage.diagnostics?.failedSurfaces || []
+    const detail = failedSurfaces.length ? ` (unable to check: ${failedSurfaces.join(', ')})` : ''
+
     throw createError({
       statusCode: 409,
-      statusMessage: "Could not fully verify this image's usage -- try again."
+      statusMessage: `Could not fully verify this image's usage${detail} -- try again.`,
+      data: { code: 'usage-unknown', failedSurfaces }
     })
   }
 

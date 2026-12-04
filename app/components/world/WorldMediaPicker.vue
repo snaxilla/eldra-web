@@ -67,6 +67,30 @@ function cleanText(value: any) {
 const activeWorldId = computed(() => (props.open ? cleanText(props.worldId) : ''))
 const browser = useMediaBrowser(activeWorldId)
 
+// MEDIA PICKER REGRESSION -- Items/Spells "Change Image" opens blank.
+// useMediaBrowser's own worldId watcher (see its header comment) only
+// fires on a CHANGE, which is exactly right for every OTHER caller here:
+// they all mount CLOSED (activeWorldId starts '') and activeWorldId only
+// becomes the real id once the user clicks to open this picker, a genuine
+// change the composable's watcher catches correctly. StudioEntityEditor's
+// `autoOpenImagePicker` (driven by the category-page "Change Image" card
+// action) is the one caller that can mount this component ALREADY open --
+// `open` is already `true` the moment this component's own setup() runs,
+// so activeWorldId never "changes" from '' to the real id, the
+// composable's internal watcher never fires, and the picker was left
+// permanently empty with no error (no fetch ever attempted, so no loading
+// or error state to show either -- just the toolbar/frame with nothing
+// underneath). One conditional call here, mirroring the explicit initial
+// load app/pages/worlds/[id]/media.vue's own Gallery already does for the
+// identical reason, closes exactly this gap -- harmless for every other
+// caller, since activeWorldId is '' for all of them at this point, and
+// loadFolders/refresh both no-op on an empty worldId (see their own
+// `if (!world) return` guards in useMediaBrowser.ts).
+if (activeWorldId.value) {
+  browser.loadFolders()
+  browser.refresh()
+}
+
 const selectedFile = ref<MediaFile | null>(null)
 
 const isOpen = computed({
@@ -104,6 +128,13 @@ function onCaptureKeydown(event: KeyboardEvent) {
   close()
 }
 
+// `immediate: true` -- the same auto-open gap as activeWorldId's own
+// initial-load call above: StudioEntityEditor's `autoOpenImagePicker` can
+// mount this component with `open` already `true`, which is never a
+// "change" without this, leaving Escape unable to close an auto-opened
+// picker. A harmless no-op for every other caller (mounts with
+// `open === false`, so this only ever removes a listener that was never
+// added).
 watch(
   () => props.open,
   (value) => {
@@ -114,7 +145,8 @@ watch(
     } else {
       window.removeEventListener('keydown', onCaptureKeydown, { capture: true })
     }
-  }
+  },
+  { immediate: true }
 )
 
 onBeforeUnmount(() => {

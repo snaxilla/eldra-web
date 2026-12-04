@@ -302,4 +302,29 @@ describe('useMediaBrowser', () => {
     await browser.refresh()
     expect(browser.limitReached.value).toBe(false)
   })
+
+  // MEDIA PICKER REGRESSION -- Items/Spells "Change Image" opens blank.
+  // Locks in the exact contract WorldMediaPicker.vue's own fix depends on:
+  // the internal `watch(worldId, ...)` below only fires on a CHANGE, never
+  // on construction, no matter what value worldId already holds. Every
+  // existing caller relies on this correctly (they construct with an empty
+  // worldId, then a later real change triggers the first load) -- but a
+  // caller that constructs with a worldId that is ALREADY non-empty (as
+  // WorldMediaPicker.vue can, when mounted pre-opened by
+  // StudioEntityEditor's `autoOpenImagePicker`) gets zero automatic loads,
+  // ever, with no error state to show either. This is exactly why
+  // WorldMediaPicker.vue's own fix calls loadFolders()/refresh() itself,
+  // once, right after construction, whenever activeWorldId is already
+  // non-empty -- the same explicit-initial-load pattern
+  // app/pages/worlds/[id]/media.vue's Gallery already uses. If this
+  // composable's own watcher is ever changed to be `immediate`, this test
+  // (and the explicit calls that work around its absence) should be
+  // revisited together.
+  it('constructing with an already-non-empty worldId never auto-loads -- callers must load explicitly', async () => {
+    const fetcher = makeFetcher(() => Promise.resolve({ files: [], folders: [], hasMore: false, nextOffset: 0 }))
+    useMediaBrowser(ref('4'), { fetcher })
+    await nextTick()
+    await nextTick()
+    expect(fetcher).not.toHaveBeenCalled()
+  })
 })

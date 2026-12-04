@@ -8,6 +8,15 @@
 // orchestration (world-ownership gate -> fresh usage check -> delete ->
 // thumbnail cache cleanup), not media-usage.ts's own per-surface
 // behavior (covered exhaustively in tests/server/utils/media-usage.test.ts).
+//
+// Scan-admission-bypass follow-up -- checkFileUsage/verifyFileBelongsToWorld
+// are mocked, but withUsageScanAdmission/UsageScanBusyError are kept REAL
+// via a partial mock (importOriginal): this route now shares the genuine
+// module-level admission counter with the batch-listing and usage-detail
+// endpoints (no more exemption), and the busy-state tests below need the
+// real gate, not a stub. A test exercising the SHARED pool across
+// multiple route handlers at once lives in
+// tests/server/api/worlds/[id]/media/usage-admission-shared.test.ts.
 import type { H3Event } from 'h3'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -28,10 +37,16 @@ vi.mock('../../../../../../../server/utils/media-thumbnails', () => ({
   clearCachedThumbnail: clearCachedThumbnailMock
 }))
 
-vi.mock('../../../../../../../server/utils/media-usage', () => ({
-  checkFileUsage: checkFileUsageMock,
-  verifyFileBelongsToWorld: verifyFileBelongsToWorldMock
-}))
+vi.mock('../../../../../../../server/utils/media-usage', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../../../../server/utils/media-usage')>()
+  return {
+    ...actual,
+    checkFileUsage: checkFileUsageMock,
+    verifyFileBelongsToWorld: verifyFileBelongsToWorldMock
+  }
+})
+
+const { MAX_CONCURRENT_USAGE_SCANS } = await import('../../../../../../../server/utils/media-usage')
 
 const handlerModule = await import('../../../../../../../server/api/worlds/[id]/media/[fileId]/index.delete')
 const handler = handlerModule.default
@@ -132,5 +147,56 @@ describe('DELETE /api/worlds/:id/media/:fileId -- usage-gated deletion', () => {
     expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
     expect(verifyFileBelongsToWorldMock).not.toHaveBeenCalled()
     expect(checkFileUsageMock).not.toHaveBeenCalled()
+  })
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+describe('DELETE /api/worlds/:id/media/:fileId -- scan-admission bound (no more exemption)', () => {
+  it('a delete denied admission returns a controlled 503, makes NO Directus DELETE call, and never clears the thumbnail cache', async () => {
+    const gates = Array.from({ length: MAX_CONCURRENT_USAGE_SCANS }, () => deferred<any>())
+    let gateIndex = 0
+    checkFileUsageMock.mockImplementation(() => gates[gateIndex++]!.promise)
+
+    // Fill every admission slot with other, still-pending usage checks.
+    const inFlight = gates.map((_gate, i) => handler(fakeEvent('6', `held-${i}`, adminPrincipal('6'))))
+
+    // One more delete, while the pool is genuinely full -- must be
+    // rejected immediately, before it ever reaches the actual delete.
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({ statusCode: 503 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+    expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
+
+    gates.forEach((gate) => gate.resolve({ status: 'none', places: [] }))
+    await Promise.all(inFlight)
+  })
+
+  it('once capacity frees, a retried delete performs a FRESH checkFileUsage call before actually deleting -- the earlier blocked attempt never counted as a check', async () => {
+    const gates = Array.from({ length: MAX_CONCURRENT_USAGE_SCANS }, () => deferred<any>())
+    let gateIndex = 0
+    checkFileUsageMock.mockImplementation(() => gates[gateIndex++]!.promise)
+
+    const inFlight = gates.map((_gate, i) => handler(fakeEvent('6', `held-${i}`, adminPrincipal('6'))))
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({ statusCode: 503 })
+    expect(checkFileUsageMock).toHaveBeenCalledTimes(MAX_CONCURRENT_USAGE_SCANS) // the blocked attempt never reached checkFileUsage at all
+
+    gates.forEach((gate) => gate.resolve({ status: 'none', places: [] }))
+    await Promise.all(inFlight)
+
+    // Capacity is free now -- retry must call checkFileUsage again,
+    // fresh, not reuse/trust anything from the earlier blocked attempt.
+    checkFileUsageMock.mockResolvedValueOnce({ status: 'none', places: [] })
+    const result = await handler(fakeEvent('6', 'file-123', adminPrincipal('6')))
+
+    expect(checkFileUsageMock).toHaveBeenCalledTimes(MAX_CONCURRENT_USAGE_SCANS + 1)
+    expect(result).toEqual({ success: true, id: 'file-123' })
+    expect(directusServiceRequestMock).toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
   })
 })

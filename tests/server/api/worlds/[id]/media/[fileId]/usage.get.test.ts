@@ -19,10 +19,18 @@ const { checkFileUsageMock, verifyFileBelongsToWorldMock } = vi.hoisted(() => ({
   verifyFileBelongsToWorldMock: vi.fn()
 }))
 
-vi.mock('../../../../../../../server/utils/media-usage', () => ({
-  checkFileUsage: checkFileUsageMock,
-  verifyFileBelongsToWorld: verifyFileBelongsToWorldMock
-}))
+// Unified Gallery Pass 1 -- withUsageScanAdmission/UsageScanBusyError are
+// kept REAL (via importOriginal) rather than stubbed, so this file's own
+// busy-state test below exercises the genuine admission gate this route
+// now calls through, not a mock standing in for it.
+vi.mock('../../../../../../../server/utils/media-usage', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../../../../server/utils/media-usage')>()
+  return {
+    ...actual,
+    checkFileUsage: checkFileUsageMock,
+    verifyFileBelongsToWorld: verifyFileBelongsToWorldMock
+  }
+})
 
 const handlerModule = await import('../../../../../../../server/api/worlds/[id]/media/[fileId]/usage.get')
 const handler = handlerModule.default
@@ -105,5 +113,36 @@ describe('GET /api/worlds/:id/media/:fileId/usage', () => {
     for (const place of result.usage.places) {
       expect(place).not.toHaveProperty('recordId')
     }
+  })
+
+  // Unified Gallery Pass 1 -- this on-demand detail/retry call shares the
+  // same process-local admission bound as the batch-listing endpoint
+  // (server/utils/media-usage.ts's own withUsageScanAdmission). A stuck
+  // checkFileUsage call must surface as a controlled 503, never silently
+  // resolve as "no references found."
+  it('surfaces the admission bound\'s busy state as a 503, never as a resolved usage status, and recovers once slots free', async () => {
+    const { MAX_CONCURRENT_USAGE_SCANS } = await import('../../../../../../../server/utils/media-usage')
+
+    const resolvers: Array<(value: any) => void> = []
+    checkFileUsageMock.mockImplementation(() => new Promise((resolve) => { resolvers.push(resolve) }))
+
+    const blockers = Array.from({ length: MAX_CONCURRENT_USAGE_SCANS }, (_unused, i) =>
+      handler(fakeEvent('6', `blocker-${i}`, adminPrincipal('6')))
+    )
+
+    // Let each blocker's synchronous-until-the-admission-check path run,
+    // occupying every slot, before testing the overflow case.
+    await Promise.resolve()
+
+    await expect(handler(fakeEvent('6', 'file-overflow', adminPrincipal('6')))).rejects.toMatchObject({ statusCode: 503 })
+
+    // Release every blocker so no slot remains held past this test.
+    resolvers.forEach((resolve) => resolve({ status: 'none', places: [] }))
+    await Promise.all(blockers)
+
+    checkFileUsageMock.mockResolvedValueOnce({ status: 'none', places: [] })
+    await expect(handler(fakeEvent('6', 'file-recovered', adminPrincipal('6')))).resolves.toMatchObject({
+      usage: { status: 'none', places: [] }
+    })
   })
 })

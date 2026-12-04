@@ -128,6 +128,19 @@ function cleanText(value: any) {
   return String(value || '').trim()
 }
 
+// Unified Gallery Pass 1 -- BEFORE this pass, opening this picker DID
+// indirectly trigger a full usage scan: `loadMedia` below calls the same
+// GET .../media listing endpoint media.vue uses, and that endpoint used
+// to run a full checkFilesUsageBatch scan inline on every call,
+// regardless of caller. This picker never DISPLAYED that usage data
+// (selecting artwork is not a deletion flow) -- it just paid the cost of
+// the scan as an unavoidable side effect of listing files at all.
+// AFTER this pass removed the inline scan from media.get.ts, opening
+// this picker performs ZERO usage scans. What did NOT change: this
+// picker never explicitly requested a scan of its own (it does not call
+// POST .../media/usage-batch, see media.vue's own runUsageBatch for the
+// surface that does), and still doesn't -- picking/previewing an image
+// here must never trigger a usage scan.
 async function loadMedia() {
   const worldId = cleanText(props.worldId)
   if (!worldId) return

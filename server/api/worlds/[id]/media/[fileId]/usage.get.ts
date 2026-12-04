@@ -9,7 +9,12 @@
 // requirement.
 import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { requireCapability } from '../../../../../utils/authorization'
-import { checkFileUsage, verifyFileBelongsToWorld } from '../../../../../utils/media-usage'
+import {
+  checkFileUsage,
+  verifyFileBelongsToWorld,
+  withUsageScanAdmission,
+  UsageScanBusyError
+} from '../../../../../utils/media-usage'
 
 function cleanText(value: any) {
   return String(value || '').trim()
@@ -38,7 +43,19 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, statusMessage: 'File not found in this world' })
   }
 
-  const usage = await checkFileUsage(worldId, fileId, principal)
+  // Unified Gallery Pass 1 -- this on-demand detail/retry call shares the
+  // SAME process-local admission bound as the batch listing endpoint
+  // (media-usage.ts's own comment) -- a burst of "Retry" clicks is the
+  // same kind of concurrent-scan risk as a burst of Gallery page loads.
+  let usage
+  try {
+    usage = await withUsageScanAdmission(() => checkFileUsage(worldId, fileId, principal))
+  } catch (error) {
+    if (error instanceof UsageScanBusyError) {
+      throw createError({ statusCode: 503, statusMessage: error.message })
+    }
+    throw error
+  }
 
   return {
     worldId,

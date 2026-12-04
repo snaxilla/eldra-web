@@ -783,7 +783,7 @@ onBeforeRouteUpdate(() => confirmDiscardTimelineDetailDraftIfDirty())
     <WorldMediaPicker
       :open="eventImagePickerOpen"
       :world-id="worldId"
-      @close="eventImagePickerOpen = false"
+      @update:open="eventImagePickerOpen = $event"
       @select="pickEventImage"
     />
 

@@ -10,15 +10,13 @@
 // (scripts/directus/create-media-world-scope-schema.mjs), so World A's
 // listing can never surface World B's files.
 //
-// Media Gallery Usage Indicators pass -- the response now also carries a
-// per-file `usage` snapshot (server/utils/media-usage.ts's
-// checkFilesUsageBatch), which itself issues several MORE
-// directusServiceRequest calls (one per usage surface) alongside the
-// `/files` listing call. Mocks route by PATH rather than by call order
-// (unlike this file's own prior version) so adding those extra calls
-// does not perturb which response goes to which request -- the same
-// technique tests/server/utils/media-usage.test.ts and this directory's
-// own index.delete.test.ts already use.
+// Unified Gallery Pass 1 (responsive browsing + batched usage) -- this
+// route used to also run a full checkFilesUsageBatch scan inline on
+// every listing request (one query per usage surface, alongside the
+// `/files` call). That scan is now a SEPARATE, caller-initiated endpoint
+// (POST .../media/usage-batch -- see usage-batch.post.test.ts) and never
+// runs as a side effect of listing -- the "zero usage scans on listing"
+// describe block below is this pass's own regression test for that.
 //
 // requireCapability is exercised for REAL (not mocked), matching
 // tests/server/api/worlds/[id]/rolls/index.get.test.ts's own precedent --
@@ -192,8 +190,8 @@ describe('GET /api/worlds/:id/media', () => {
   })
 })
 
-describe('GET /api/worlds/:id/media -- usage indicators', () => {
-  it('attaches a usage snapshot to every returned file, batched (one set of surface queries, not one per file)', async () => {
+describe('GET /api/worlds/:id/media -- Unified Gallery Pass 1: zero usage scans on listing', () => {
+  it('never attaches usage to a returned file -- usage is a separate, caller-initiated concern now', async () => {
     mockFilesResponse({
       data: [
         { id: 'file-1', title: 'A' },
@@ -203,46 +201,29 @@ describe('GET /api/worlds/:id/media -- usage indicators', () => {
 
     const result = await handler(fakeEvent('6', adminPrincipal('6')))
 
-    expect(result.files[0].usage).toEqual({ status: 'none', places: [] })
-    expect(result.files[1].usage).toEqual({ status: 'none', places: [] })
-
-    // Exactly one call per usage surface for the whole page, regardless
-    // of how many files are on it (server/utils/media-usage.ts's own
-    // cost model) -- e.g. exactly one `maps` query, not two.
-    const mapCalls = directusServiceRequestMock.mock.calls.filter(([path]) => path === '/items/maps')
-    expect(mapCalls).toHaveLength(1)
+    expect(result.files[0]).not.toHaveProperty('usage')
+    expect(result.files[1]).not.toHaveProperty('usage')
   })
 
-  it('reports in-use with a label when a listed file is referenced, via the real shared usage module', async () => {
-    mockFilesResponse({ data: [{ id: 'file-1', title: 'Hero' }] })
-
-    directusServiceRequestMock.mockImplementation(async (path: string) => {
-      if (path === '/files') return { data: [{ id: 'file-1', title: 'Hero' }] }
-      if (path === '/items/entities') return { data: [{ id: 'e1', title: 'Hero', image: 'file-1', visibility: 'world', owner_account_id: null }] }
-      if (path.startsWith('/items/worlds/')) return { data: { id: 'w' } }
-      return { data: [] }
+  it('issues exactly one Directus call (/files) -- no usage-surface query runs as a side effect of listing', async () => {
+    mockFilesResponse({
+      data: [
+        { id: 'file-1', title: 'A' },
+        { id: 'file-2', title: 'B' }
+      ]
     })
 
-    const result = await handler(fakeEvent('6', adminPrincipal('6')))
+    await handler(fakeEvent('6', adminPrincipal('6')))
 
-    expect(result.files[0].usage.status).toBe('in-use')
-    expect(result.files[0].usage.places).toEqual([{ surface: 'entity-image', label: 'Entity image: Hero', protected: false }])
-  })
+    expect(directusServiceRequestMock).toHaveBeenCalledTimes(1)
+    expect(directusServiceRequestMock).toHaveBeenCalledWith('/files', expect.anything())
 
-  it('never includes an internal recordId in the client-facing usage places', async () => {
-    mockFilesResponse({ data: [{ id: 'file-1', title: 'Hero' }] })
-
-    directusServiceRequestMock.mockImplementation(async (path: string) => {
-      if (path === '/files') return { data: [{ id: 'file-1', title: 'Hero' }] }
-      if (path === '/items/entities') return { data: [{ id: 'e1', title: 'Hero', image: 'file-1', visibility: 'world', owner_account_id: null }] }
-      if (path.startsWith('/items/worlds/')) return { data: { id: 'w' } }
-      return { data: [] }
-    })
-
-    const result = await handler(fakeEvent('6', adminPrincipal('6')))
-
-    for (const place of result.files[0].usage.places) {
-      expect(place).not.toHaveProperty('recordId')
+    // None of checkFilesUsageBatch's own surfaces (loadWorldUsageContext)
+    // were ever queried -- confirms the scan genuinely does not run here
+    // anymore, not merely that its RESULT was stripped from the response.
+    for (const surface of ['/items/worlds/', '/items/world_page_presentations', '/items/entities', '/items/maps', '/items/eras']) {
+      const calls = directusServiceRequestMock.mock.calls.filter(([path]) => String(path).startsWith(surface))
+      expect(calls).toHaveLength(0)
     }
   })
 })

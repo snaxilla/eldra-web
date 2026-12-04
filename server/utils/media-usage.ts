@@ -803,3 +803,97 @@ export async function verifyFileBelongsToWorld(worldId: string, fileId: string):
     return false
   }
 }
+
+// Unified Gallery Pass 1 (responsive browsing + batched usage) -- the
+// batched sibling of verifyFileBelongsToWorld above. A batched usage
+// endpoint cannot afford one `/files/:id` round trip PER requested id
+// (that would reintroduce exactly the N-requests-for-N-cards problem
+// this pass exists to remove, just on the ownership check instead of the
+// usage scan) -- this asks Directus the same question for the WHOLE
+// requested set in one call. Same fail-closed posture as the single-id
+// form: any query failure returns an EMPTY set (nothing confirmed to
+// belong here), never silently treated as "everything belongs."
+export async function verifyFilesBelongToWorld(worldId: string, fileIds: string[]): Promise<Set<string>> {
+  if (!fileIds.length) return new Set()
+
+  try {
+    const res: any = await directusServiceRequest('/files', {
+      method: 'GET',
+      query: {
+        filter: { id: { _in: fileIds }, world_id: { _eq: Number(worldId) } },
+        limit: fileIds.length,
+        fields: 'id'
+      }
+    })
+
+    const rows = Array.isArray(res?.data) ? res.data : []
+    return new Set(rows.map((row: any) => String(row.id)))
+  } catch {
+    return new Set()
+  }
+}
+
+// Unified Gallery Pass 1 -- server-side scan-concurrency admission bound.
+//
+// checkFilesUsageBatch/checkFileUsage are expensive: loadWorldUsageContext
+// issues one query per usage surface (up to SCAN_MAX_PAGES paginated
+// requests each) EVERY time either is called -- there is no cache to fall
+// back on (see FRESHNESS above). Without a limit, a burst of Gallery
+// opens/retries (one batch request each) or usage-detail retries (one
+// request each) could each independently kick off that same full-surface
+// scan concurrently, multiplying load with no bound.
+//
+// This is a small, explicit, PROCESS-LOCAL admission bound -- a plain
+// in-memory counter, not a distributed limiter or queue. It has no
+// visibility into any other replica/server process this app may be
+// running behind a load balancer, so it protects THIS process from
+// unbounded concurrent scan work; it does NOT bound the aggregate load
+// across a multi-replica deployment. A request beyond the bound fails
+// immediately with a controlled, typed error -- it is never queued
+// (an unbounded wait queue would just move the pile-up from "concurrent
+// scans" to "concurrent waiters," solving nothing) and never silently
+// dropped.
+//
+// Applied uniformly to EVERY full-scan caller, including the pre-delete
+// usage check -- batch-listing, on-demand detail, AND index.delete.ts
+// all share this one pool. An earlier version of this pass deliberately
+// exempted deletion from this gate, reasoning that a delete's own fresh
+// check must never be blocked by unrelated Gallery browsing/retry
+// traffic. That reasoning was wrong: exempting the single most
+// consequential caller (the one that gates an actual file deletion) from
+// the ONLY concurrency bound in this module meant an unbounded number of
+// concurrent delete attempts could each still kick off a full, un-gated
+// scan -- defeating the bound's purpose for exactly the traffic it most
+// needs to cover. A denied delete fails closed with a controlled busy
+// error (never proceeding to the actual delete without a completed
+// check, and never silently bypassing this gate) -- it degrades
+// availability under load, which is the correct tradeoff, not a
+// correctness bypass. Applying this gate is still each CALLER's own
+// explicit choice structurally (checkFilesUsageBatch/checkFileUsage
+// themselves are not wrapped internally, to keep exactly one admission
+// per logical scan and avoid any risk of nested acquisition) -- it is
+// simply no longer optional in practice, since all three real callers
+// now opt in.
+export const MAX_CONCURRENT_USAGE_SCANS = 3
+
+export class UsageScanBusyError extends Error {
+  constructor() {
+    super('Too many media usage checks are already running on this server process -- try again shortly.')
+    this.name = 'UsageScanBusyError'
+  }
+}
+
+let activeUsageScans = 0
+
+export async function withUsageScanAdmission<T>(run: () => Promise<T>): Promise<T> {
+  if (activeUsageScans >= MAX_CONCURRENT_USAGE_SCANS) {
+    throw new UsageScanBusyError()
+  }
+
+  activeUsageScans += 1
+  try {
+    return await run()
+  } finally {
+    activeUsageScans -= 1
+  }
+}

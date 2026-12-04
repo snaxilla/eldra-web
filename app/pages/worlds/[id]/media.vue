@@ -12,8 +12,18 @@ type UsagePlace = {
   protected: boolean
 }
 
+// Unified Gallery Pass 1 -- 'checking' and 'busy' are CLIENT-only states,
+// never returned by the server (server/utils/media-usage.ts's own
+// FileUsageStatus is only 'in-use' | 'none' | 'unknown'). 'checking' is
+// the state every displayed file starts in before its batch result
+// arrives; 'busy' means the batch/detail request itself was rejected by
+// the server's admission bound (see usageStatusLabel/usageStatusClass
+// below) -- both must render distinctly from 'none', never silently
+// falling through to "No references found."
+type ClientUsageStatus = 'in-use' | 'none' | 'unknown' | 'checking' | 'busy'
+
 type FileUsage = {
-  status: 'in-use' | 'none' | 'unknown'
+  status: ClientUsageStatus
   places: UsagePlace[]
 }
 
@@ -29,8 +39,13 @@ type MediaFile = {
   height: number | null
   description: string
   url: string
-  usage?: FileUsage
 }
+
+// DisplayMediaFile -- a listing row with its CLIENT-tracked usage state
+// merged on. The server no longer attaches `usage` to a listing row at
+// all (Unified Gallery Pass 1) -- it is always resolved on the client,
+// starting from 'checking' and settling via the batch endpoint below.
+type DisplayMediaFile = MediaFile & { usage: FileUsage }
 
 const route = useRoute()
 const worldId = computed(() => String(route.params.id || ''))
@@ -42,7 +57,7 @@ const uploadError = ref('')
 const deleteError = ref('')
 const deleteSuccess = ref('')
 const deletingId = ref('')
-const selectedFile = ref<MediaFile | null>(null)
+const selectedFile = ref<DisplayMediaFile | null>(null)
 
 // Media Gallery Thumbnail Performance pass -- the grid requests the
 // `card` preset (server/api/assets/[id].get.ts), never `file.url` itself
@@ -81,60 +96,143 @@ const { data, pending, refresh } = await useFetch(() => `/api/worlds/${worldId.v
   })
 })
 
-// Media Gallery Usage Indicators pass -- per-file usage status comes
-// back inline with the listing (server/utils/media-usage.ts, batched,
-// not one request per card). `usageOverrides` holds only the result of
-// an explicit on-demand re-check (see refreshUsage below), keyed by file
-// id, merged OVER the listing's own snapshot -- never the reverse, so a
-// fresh single-file check always wins over a possibly-stale page load.
-// Cleared on a genuine World switch so a stale override from a
-// DIFFERENT World's file id (component instance reuse across
-// `worlds/[id]/media` navigations, same risk already found and fixed in
-// AdminWorldPropertiesPanel.vue) can never survive into this World's
-// render.
-const usageOverrides = ref<Record<string, FileUsage>>({})
+// Unified Gallery Pass 1 -- usage is no longer part of the listing
+// response at all. `usageState` is populated entirely client-side: every
+// currently-listed file starts 'checking' and is resolved by ONE batch
+// request for the whole displayed page (runUsageBatch below), never one
+// request per card. Cleared on a genuine World switch (component
+// instance reuse across `worlds/[id]/media` navigations, same risk
+// already found and fixed in AdminWorldPropertiesPanel.vue) so a stale
+// result from a DIFFERENT World's file id can never survive into this
+// World's render -- `usageRequestSeq` additionally guards against a
+// slow response from a stale request landing AFTER a newer one has
+// already started (see runUsageBatch's own comment).
+const usageState = ref<Record<string, FileUsage>>({})
 const usageRefreshingId = ref('')
+let usageAbortController: AbortController | null = null
+let usageRequestSeq = 0
 
 watch(worldId, () => {
-  usageOverrides.value = {}
+  usageState.value = {}
   usageRefreshingId.value = ''
+  usageAbortController?.abort()
+  usageAbortController = null
+  usageRequestSeq += 1
 })
 
-const files = computed<MediaFile[]>(() => {
+const files = computed<DisplayMediaFile[]>(() => {
   const value: any = data.value || {}
   const raw = Array.isArray(value.files) ? value.files : []
   return raw.map((file: MediaFile) => ({
     ...file,
-    usage: usageOverrides.value[file.id] || file.usage
+    usage: usageState.value[file.id] || { status: 'checking' as const, places: [] }
   }))
 })
 
 const filteredFiles = computed(() => files.value)
 
-async function refreshUsage(file: MediaFile) {
+// Issues exactly ONE batch usage request for the whole currently-listed
+// page of files -- never one per card (server/utils/media-usage.ts's own
+// cost model: a usage scan is a full-surface scan regardless of how many
+// ids are requested, so N separate per-file requests would multiply that
+// cost by N for no benefit). At most one batch is ever in flight: a new
+// call aborts whatever previous one was still running and bumps
+// `usageRequestSeq`, so an in-flight call's eventual response (success OR
+// failure) is recognized as superseded and discarded rather than applied
+// -- "coalesce to the newest displayed set," not a queue of stale
+// requests. A 503 from the server's admission bound (UsageScanBusyError)
+// is surfaced as an explicit 'busy' status, never folded into 'unknown'
+// or 'none'.
+async function runUsageBatch() {
+  const targetWorldId = worldId.value
+  const ids = (Array.isArray((data.value as any)?.files) ? (data.value as any).files : [])
+    .map((file: MediaFile) => file.id)
+    .filter(Boolean)
+
+  if (!ids.length) return
+
+  usageAbortController?.abort()
+  const controller = new AbortController()
+  usageAbortController = controller
+  const seq = ++usageRequestSeq
+
+  const checking = { ...usageState.value }
+  for (const id of ids) {
+    if (!checking[id]) checking[id] = { status: 'checking', places: [] }
+  }
+  usageState.value = checking
+
+  try {
+    const res: any = await $fetch(`/api/worlds/${targetWorldId}/media/usage-batch`, {
+      method: 'POST',
+      body: { fileIds: ids },
+      signal: controller.signal
+    })
+
+    // Superseded by a newer batch, or the World changed underneath us --
+    // this is a "last checked" snapshot, not a continuously-live stream,
+    // so a response that is no longer current must never be applied.
+    if (seq !== usageRequestSeq || targetWorldId !== worldId.value) return
+
+    const next = { ...usageState.value }
+    for (const id of ids) {
+      next[id] = res?.usage?.[id] || { status: 'unknown', places: [] }
+    }
+    usageState.value = next
+  } catch (error: any) {
+    if (controller.signal.aborted) return
+    if (seq !== usageRequestSeq || targetWorldId !== worldId.value) return
+
+    const busy = Number(error?.statusCode ?? error?.response?.status) === 503
+    const next = { ...usageState.value }
+    for (const id of ids) {
+      next[id] = { status: busy ? 'busy' : 'unknown', places: [] }
+    }
+    usageState.value = next
+  }
+}
+
+// Fires on the initial load and after every listing refetch (search
+// change, explicit Refresh, post-upload/post-delete refresh) -- never
+// automatically retried beyond that (no retry storm): a failed/busy batch
+// just leaves cards in their 'unknown'/'busy' state until the next
+// listing change or an explicit per-file retry (refreshUsage below).
+watch(() => (data.value as any)?.files, (value) => {
+  if (Array.isArray(value) && value.length) runUsageBatch()
+}, { immediate: true })
+
+async function refreshUsage(file: DisplayMediaFile) {
   usageRefreshingId.value = file.id
 
   try {
     const res: any = await $fetch(`/api/worlds/${worldId.value}/media/${file.id}/usage`)
-    usageOverrides.value = { ...usageOverrides.value, [file.id]: res.usage }
-  } catch {
-    // Leave the card showing its last known status -- the retry control
-    // stays available either way, never silently swapped to "No
-    // references found."
+    usageState.value = { ...usageState.value, [file.id]: res.usage }
+  } catch (error: any) {
+    const busy = Number(error?.statusCode ?? error?.response?.status) === 503
+    if (busy) {
+      usageState.value = { ...usageState.value, [file.id]: { status: 'busy', places: [] } }
+    }
+    // Otherwise leave the card showing its last known status -- the
+    // retry control stays available either way, never silently swapped
+    // to "No references found."
   } finally {
     if (usageRefreshingId.value === file.id) usageRefreshingId.value = ''
   }
 }
 
-function usageStatusLabel(file: MediaFile) {
+function usageStatusLabel(file: DisplayMediaFile) {
   const status = file.usage?.status
+  if (status === 'checking') return 'Checking usage...'
+  if (status === 'busy') return 'Usage check busy'
   if (status === 'in-use') return 'In use'
   if (status === 'unknown') return 'Usage unknown'
   return 'No references found'
 }
 
-function usageStatusClass(file: MediaFile) {
+function usageStatusClass(file: DisplayMediaFile) {
   const status = file.usage?.status
+  if (status === 'checking') return 'border-[rgba(201,164,90,0.25)] bg-black/20 text-[#9f9278]'
+  if (status === 'busy') return 'border-amber-500/25 bg-amber-500/10 text-amber-200'
   if (status === 'in-use') return 'border-amber-500/30 bg-amber-500/10 text-amber-200'
   if (status === 'unknown') return 'border-red-500/25 bg-red-500/10 text-red-200'
   return 'border-emerald-500/25 bg-emerald-500/10 text-emerald-200'
@@ -167,7 +265,7 @@ function formatDate(value: any) {
   })
 }
 
-function selectFile(file: MediaFile) {
+function selectFile(file: DisplayMediaFile) {
   selectedFile.value = file
 }
 
@@ -175,7 +273,7 @@ function closePreview() {
   selectedFile.value = null
 }
 
-async function copyUrl(file: MediaFile) {
+async function copyUrl(file: DisplayMediaFile) {
   try {
     await navigator.clipboard.writeText(file.url)
     deleteSuccess.value = 'Asset URL copied.'
@@ -388,6 +486,22 @@ async function deleteFile(file: MediaFile) {
                   <li v-for="(place, index) in file.usage.places" :key="index">{{ place.label }}</li>
                 </ul>
 
+                <p v-else-if="file.usage.status === 'checking'" class="mt-2">
+                  Checking usage...
+                </p>
+
+                <p v-else-if="file.usage.status === 'busy'" class="mt-2">
+                  Too many usage checks are running right now.
+                  <button
+                    type="button"
+                    class="ml-1 underline disabled:opacity-50"
+                    :disabled="usageRefreshingId === file.id"
+                    @click.stop="refreshUsage(file)"
+                  >
+                    {{ usageRefreshingId === file.id ? 'Checking...' : 'Retry' }}
+                  </button>
+                </p>
+
                 <p v-else-if="file.usage.status === 'unknown'" class="mt-2">
                   Could not fully verify this image's usage.
                   <button
@@ -400,7 +514,7 @@ async function deleteFile(file: MediaFile) {
                   </button>
                 </p>
 
-                <p v-else class="mt-2">
+                <p v-else-if="file.usage.status === 'none'" class="mt-2">
                   No references found among this World's maps, pins, entities, article text, timelines, or
                   settings. This does not guarantee the image is safe to delete -- images pasted into article
                   text as an external link, copies saved outside the app, or set as a character sheet's own

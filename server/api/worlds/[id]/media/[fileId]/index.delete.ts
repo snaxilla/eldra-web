@@ -9,7 +9,12 @@ import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { directusServiceRequest } from '../../../../../utils/directus'
 import { requireCapability } from '../../../../../utils/authorization'
 import { clearCachedThumbnail } from '../../../../../utils/media-thumbnails'
-import { checkFileUsage, verifyFileBelongsToWorld } from '../../../../../utils/media-usage'
+import {
+  checkFileUsage,
+  verifyFileBelongsToWorld,
+  withUsageScanAdmission,
+  UsageScanBusyError
+} from '../../../../../utils/media-usage'
 
 function cleanText(value: any) {
   return String(value || '').trim()
@@ -50,7 +55,28 @@ export default defineEventHandler(async (event) => {
   // note). `checkFileUsage` is the SAME shared implementation the
   // Gallery listing and the on-demand usage-detail endpoint use -- this
   // route no longer has its own private usage-check logic.
-  const usage = await checkFileUsage(worldId, fileId, principal)
+  //
+  // Scan-admission bypass fix -- this call now goes through the SAME
+  // process-local admission bound as the batch-listing and usage-detail
+  // endpoints (media-usage.ts's withUsageScanAdmission). The earlier
+  // choice to exempt deletion from the bound was wrong: it meant an
+  // unbounded number of concurrent delete attempts could each kick off a
+  // full, un-gated scan, defeating the bound's entire purpose for the
+  // most expensive, most consequential caller of checkFileUsage. A
+  // caller denied admission gets a controlled 503 -- never a queued
+  // wait, and critically, NEVER a fall-through to the actual Directus
+  // DELETE call below: this is the one real check that gate must not be
+  // skipped for, so admission denial throws before this function reaches
+  // line `directusServiceRequest(.../files/:id, DELETE)` at all.
+  let usage
+  try {
+    usage = await withUsageScanAdmission(() => checkFileUsage(worldId, fileId, principal))
+  } catch (error) {
+    if (error instanceof UsageScanBusyError) {
+      throw createError({ statusCode: 503, statusMessage: error.message })
+    }
+    throw error
+  }
 
   if (usage.status === 'unknown') {
     throw createError({

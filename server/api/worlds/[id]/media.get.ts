@@ -1,7 +1,6 @@
 import { createError, defineEventHandler, getQuery, getRouterParam } from 'h3'
 import { directusServiceRequest } from '../../../utils/directus'
 import { requireCapability } from '../../../utils/authorization'
-import { checkFilesUsageBatch, type FileUsageResult } from '../../../utils/media-usage'
 
 function assetUrl(id: any) {
   const value = String(id || '').trim()
@@ -28,25 +27,6 @@ function normalizeFile(file: any) {
     description: cleanText(file?.description || ''),
     tags: Array.isArray(file?.tags) ? file.tags : [],
     url: assetUrl(id)
-  }
-}
-
-// Media Gallery Usage Indicators pass -- strips the internal `recordId`
-// (server/utils/media-usage.ts's own dedup key, never meant to reach a
-// client) and passes through only what a card needs to render a status
-// badge and an expandable details list. A `protected` place's `label` is
-// already the generic string by the time it gets here (media-usage.ts's
-// own privacy rule); this function has nothing further to redact.
-function toClientUsage(result: FileUsageResult | undefined) {
-  if (!result) return { status: 'unknown' as const, places: [] }
-
-  return {
-    status: result.status,
-    places: result.places.map((place) => ({
-      surface: place.surface,
-      label: place.label,
-      protected: place.protected
-    }))
   }
 }
 
@@ -129,17 +109,19 @@ export default defineEventHandler(async (event) => {
   const files = Array.isArray(filesRes?.data) ? filesRes.data : []
   const normalized = files.map(normalizeFile)
 
-  // Media Gallery Usage Indicators pass -- ONE batched usage check for
-  // the whole page of files (server/utils/media-usage.ts's own cost
-  // model: one query per surface per listing request, not one per
-  // card), computed fresh on every load, never cached across requests.
-  const usageByFile = await checkFilesUsageBatch(worldId, normalized.map((file: any) => file.id), principal)
-
+  // Unified Gallery Pass 1 (responsive browsing + batched usage) -- this
+  // route used to run a full checkFilesUsageBatch scan (every usage
+  // surface, World-wide) inline on EVERY listing load, blocking the file
+  // list itself behind it. That scan is genuinely expensive (see
+  // media-usage.ts's own COST MODEL note) and is NOT something a per-card
+  // or per-request pattern can make cheap by batching alone -- the fix is
+  // to not run it here at all. Usage is now a separate, explicit request
+  // the client makes for whichever files it is actually displaying --
+  // see POST /api/worlds/:id/media/usage-batch. This route returns file
+  // metadata only, and is correspondingly now just the one `/files` call
+  // below, independent of World size or scan cost.
   return {
     worldId,
-    files: normalized.map((file: any) => ({
-      ...file,
-      usage: toClientUsage(usageByFile.get(file.id))
-    }))
+    files: normalized
   }
 })

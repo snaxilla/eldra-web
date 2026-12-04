@@ -12,7 +12,17 @@ import type { Principal, WorldCapability } from '../../../server/utils/authoriza
 const { directusServiceRequestMock } = vi.hoisted(() => ({ directusServiceRequestMock: vi.fn() }))
 vi.mock('../../../server/utils/directus', () => ({ directusServiceRequest: directusServiceRequestMock }))
 
-const { checkFileUsage, checkFilesUsageBatch, verifyFileBelongsToWorld, stringContainsAssetReference, SCAN_PAGE_SIZE } = await import('../../../server/utils/media-usage')
+const {
+  checkFileUsage,
+  checkFilesUsageBatch,
+  verifyFileBelongsToWorld,
+  verifyFilesBelongToWorld,
+  withUsageScanAdmission,
+  UsageScanBusyError,
+  MAX_CONCURRENT_USAGE_SCANS,
+  stringContainsAssetReference,
+  SCAN_PAGE_SIZE
+} = await import('../../../server/utils/media-usage')
 
 const WORLD_ID = '6'
 const FILE_ID = 'file-aaaa-bbbb-cccc-dddd'
@@ -677,5 +687,104 @@ describe('verifyFileBelongsToWorld', () => {
   it('returns false, not throw, when the file lookup fails', async () => {
     directusServiceRequestMock.mockRejectedValueOnce(new Error('not found'))
     expect(await verifyFileBelongsToWorld(WORLD_ID, FILE_ID)).toBe(false)
+  })
+})
+
+// Unified Gallery Pass 1 -- verifyFilesBelongToWorld is the batched
+// sibling of verifyFileBelongsToWorld above: one Directus call for the
+// WHOLE requested id set, not one call per id (the batching boundary
+// this pass exists to establish).
+describe('verifyFilesBelongToWorld', () => {
+  it('returns exactly the ids Directus confirms belong to this World, via ONE call for the whole set', async () => {
+    directusServiceRequestMock.mockResolvedValueOnce({ data: [{ id: 'a' }, { id: 'c' }] })
+
+    const owned = await verifyFilesBelongToWorld(WORLD_ID, ['a', 'b', 'c'])
+
+    expect(owned).toEqual(new Set(['a', 'c']))
+    expect(directusServiceRequestMock).toHaveBeenCalledTimes(1)
+    expect(directusServiceRequestMock).toHaveBeenCalledWith('/files', expect.objectContaining({
+      query: expect.objectContaining({
+        filter: { id: { _in: ['a', 'b', 'c'] }, world_id: { _eq: Number(WORLD_ID) } }
+      })
+    }))
+  })
+
+  it('returns an empty set for an empty request, without calling Directus at all', async () => {
+    const owned = await verifyFilesBelongToWorld(WORLD_ID, [])
+    expect(owned).toEqual(new Set())
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  it('fails closed -- an empty set, never "everything belongs," when the lookup throws', async () => {
+    directusServiceRequestMock.mockRejectedValueOnce(new Error('directus unavailable'))
+    const owned = await verifyFilesBelongToWorld(WORLD_ID, ['a', 'b'])
+    expect(owned).toEqual(new Set())
+  })
+})
+
+// Unified Gallery Pass 1 -- the process-local scan-concurrency admission
+// bound shared by the batch-listing and on-demand detail endpoints.
+// Deliberately exercised directly here (not only through an API-route
+// test) since its correctness (admit up to the bound, reject beyond it,
+// always release on both success AND failure, recover once a slot frees)
+// is independent of which route happens to call it.
+describe('withUsageScanAdmission', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  it('admits up to MAX_CONCURRENT_USAGE_SCANS concurrent calls, and rejects the next one with UsageScanBusyError', async () => {
+    const gates = Array.from({ length: MAX_CONCURRENT_USAGE_SCANS }, () => deferred<any>())
+
+    const inFlight = gates.map((gate) => withUsageScanAdmission(() => gate.promise))
+
+    // One more, beyond the bound, while all of the above are still
+    // pending -- must be rejected immediately, not queued.
+    await expect(withUsageScanAdmission(async () => 'should never run')).rejects.toBeInstanceOf(UsageScanBusyError)
+
+    gates.forEach((gate) => gate.resolve(undefined))
+    await Promise.all(inFlight)
+  })
+
+  it('releases its slot on success, allowing a subsequent call to be admitted', async () => {
+    for (let i = 0; i < MAX_CONCURRENT_USAGE_SCANS + 2; i++) {
+      await expect(withUsageScanAdmission(async () => 'ok')).resolves.toBe('ok')
+    }
+  })
+
+  it('releases its slot on FAILURE too -- a thrown error inside the guarded work does not leak a permanently-held slot', async () => {
+    const gates = Array.from({ length: MAX_CONCURRENT_USAGE_SCANS - 1 }, () => deferred<any>())
+    const inFlight = gates.map((gate) => withUsageScanAdmission(() => gate.promise))
+
+    await expect(withUsageScanAdmission(async () => { throw new Error('boom') })).rejects.toThrow('boom')
+
+    // The failed call above must have released its slot immediately --
+    // confirmed by admitting one more right now, while the other
+    // MAX_CONCURRENT_USAGE_SCANS - 1 calls are still genuinely pending.
+    await expect(withUsageScanAdmission(async () => 'ok')).resolves.toBe('ok')
+
+    gates.forEach((gate) => gate.resolve(undefined))
+    await Promise.all(inFlight)
+  })
+
+  it('recovers after a busy rejection once an earlier slot frees up', async () => {
+    const gates = Array.from({ length: MAX_CONCURRENT_USAGE_SCANS }, () => deferred<any>())
+    const inFlight = gates.map((gate) => withUsageScanAdmission(() => gate.promise))
+
+    await expect(withUsageScanAdmission(async () => 'should never run')).rejects.toBeInstanceOf(UsageScanBusyError)
+
+    gates[0]!.resolve()
+    await inFlight[0]
+
+    await expect(withUsageScanAdmission(async () => 'ok')).resolves.toBe('ok')
+
+    gates.slice(1).forEach((gate) => gate.resolve(undefined))
+    await Promise.all(inFlight.slice(1))
   })
 })

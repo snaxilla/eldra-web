@@ -65,7 +65,8 @@ export default defineEventHandler(async (event) => {
       places: usage.places.map((place) => ({
         surface: place.surface,
         label: place.label,
-        protected: place.protected
+        protected: place.protected,
+        kind: place.kind
       }))
     }
   }

@@ -70,7 +70,7 @@ describe('checkFileUsage -- World Banner / sidebar image', () => {
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
 
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'world-banner', recordId: WORLD_ID, label: 'World Banner', protected: false }])
+    expect(result.places).toEqual([{ surface: 'world-banner', recordId: WORLD_ID, label: 'World Banner', protected: false, kind: 'current' }])
   })
 
   it('redacts the same World Banner reference to a Worldbuilder (no world.settings.edit)', async () => {
@@ -79,7 +79,7 @@ describe('checkFileUsage -- World Banner / sidebar image', () => {
     const result = await checkFileUsage(WORLD_ID, FILE_ID, WORLDBUILDER)
 
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'world-banner', recordId: WORLD_ID, label: 'Protected reference', protected: true }])
+    expect(result.places).toEqual([{ surface: 'world-banner', recordId: WORLD_ID, label: 'Protected reference', protected: true, kind: 'current' }])
   })
 
   it('reports the sidebar image column independently of the banner column', async () => {
@@ -100,7 +100,7 @@ describe('checkFileUsage -- page background (world_key, not world_id)', () => {
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
 
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'page-background', recordId: 'p1', label: 'Page background: world-default', protected: false }])
+    expect(result.places).toEqual([{ surface: 'page-background', recordId: 'p1', label: 'Page background: world-default', protected: false, kind: 'current' }])
 
     const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/items/world_page_presentations')
     expect(call?.[1]?.query?.filter).toEqual({ world_key: { _eq: WORLD_ID } })
@@ -125,7 +125,7 @@ describe('checkFileUsage -- entities and record-level visibility', () => {
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.places).toEqual([{ surface: 'entity-image', recordId: 'e1', label: 'Entity image: Hero', protected: false }])
+    expect(result.places).toEqual([{ surface: 'entity-image', recordId: 'e1', label: 'Entity image: Hero', protected: false, kind: 'current' }])
   })
 
   it('redacts a private entity image reference the caller cannot read, but still blocks on it', async () => {
@@ -136,7 +136,7 @@ describe('checkFileUsage -- entities and record-level visibility', () => {
     const result = await checkFileUsage(WORLD_ID, FILE_ID, WORLDBUILDER)
 
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'entity-image', recordId: 'e1', label: 'Protected reference', protected: true }])
+    expect(result.places).toEqual([{ surface: 'entity-image', recordId: 'e1', label: 'Protected reference', protected: true, kind: 'current' }])
     // No title, owner, or id leaked into the label itself.
     expect(result.places[0].label).not.toContain('Secret Vault')
   })
@@ -147,7 +147,7 @@ describe('checkFileUsage -- entities and record-level visibility', () => {
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.places).toEqual([{ surface: 'entity-image', recordId: 'e1', label: 'Entity image: Secret Vault', protected: false }])
+    expect(result.places).toEqual([{ surface: 'entity-image', recordId: 'e1', label: 'Entity image: Secret Vault', protected: false, kind: 'current' }])
   })
 })
 
@@ -217,7 +217,7 @@ describe('checkFileUsage -- embedded rich-text/Markdown image (block_instances d
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
 
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'entity-block', recordId: 'b1', label: 'Entity block (Chronicle): article_override', protected: false }])
+    expect(result.places).toEqual([{ surface: 'entity-block', recordId: 'b1', label: 'Entity block (Chronicle): article_override', protected: false, kind: 'current' }])
   })
 
   it('does not false-positive on a different id that merely shares a prefix', async () => {
@@ -242,7 +242,7 @@ describe('checkFileUsage -- embedded rich-text/Markdown image (block_instances d
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.places).toEqual([{ surface: 'entity-block', recordId: 'b1', label: 'Entity block (Hero): portrait', protected: false }])
+    expect(result.places).toEqual([{ surface: 'entity-block', recordId: 'b1', label: 'Entity block (Hero): portrait', protected: false, kind: 'current' }])
   })
 })
 
@@ -279,7 +279,7 @@ describe('checkFileUsage -- actual Copy URL / pasted-image paste shapes', () => 
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'entity-block', recordId: 'b1', label: 'Entity block (Chronicle): article_override', protected: false }])
+    expect(result.places).toEqual([{ surface: 'entity-block', recordId: 'b1', label: 'Entity block (Chronicle): article_override', protected: false, kind: 'current' }])
   })
 
   // The REAL risk this task asked to trace: not the Copy URL button
@@ -333,7 +333,7 @@ describe('checkFileUsage -- actual Copy URL / pasted-image paste shapes', () => 
 
       const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
       expect(result.status).toBe('in-use')
-      expect(result.places).toEqual([{ surface: 'entity-block', recordId: 'b1', label: 'Entity block (Chronicle): article_override', protected: false }])
+      expect(result.places).toEqual([{ surface: 'entity-block', recordId: 'b1', label: 'Entity block (Chronicle): article_override', protected: false, kind: 'current' }])
     } finally {
       vi.unstubAllEnvs()
     }
@@ -347,7 +347,7 @@ describe('checkFileUsage -- maps, image overlays, pins (maps.world, not maps.wor
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.places).toEqual([{ surface: 'map-image', recordId: 'm1', label: 'Map: Caldera (original image)', protected: false }])
+    expect(result.places).toEqual([{ surface: 'map-image', recordId: 'm1', label: 'Map: Caldera (original image)', protected: false, kind: 'current' }])
 
     const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/items/maps')
     expect(call?.[1]?.query?.filter).toEqual({ world: { _eq: WORLD_ID } })
@@ -360,7 +360,7 @@ describe('checkFileUsage -- maps, image overlays, pins (maps.world, not maps.wor
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.places).toEqual([{ surface: 'image-overlay', recordId: 'o1', label: 'Image Overlay: Harbor Overlay (Map: Caldera)', protected: false }])
+    expect(result.places).toEqual([{ surface: 'image-overlay', recordId: 'o1', label: 'Image Overlay: Harbor Overlay (Map: Caldera)', protected: false, kind: 'current' }])
   })
 
   it('also catches an Image Overlay referencing the file only via properties.imageUrl', async () => {
@@ -380,7 +380,7 @@ describe('checkFileUsage -- maps, image overlays, pins (maps.world, not maps.wor
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.places).toEqual([{ surface: 'map-pin', recordId: 'pin1', label: 'Pin: Lighthouse (Map: Caldera)', protected: false }])
+    expect(result.places).toEqual([{ surface: 'map-pin', recordId: 'pin1', label: 'Pin: Lighthouse (Map: Caldera)', protected: false, kind: 'current' }])
   })
 })
 
@@ -394,7 +394,7 @@ describe('checkFileUsage -- timeline events (eras scoped by slug prefix, not wor
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.places).toEqual([{ surface: 'timeline-event', recordId: 'ev1', label: 'Timeline event: The Sundering', protected: false }])
+    expect(result.places).toEqual([{ surface: 'timeline-event', recordId: 'ev1', label: 'Timeline event: The Sundering', protected: false, kind: 'current' }])
 
     const erasCall = directusServiceRequestMock.mock.calls.find(([path]) => path === '/items/eras')
     expect(erasCall?.[1]?.query?.filter).toEqual({ slug: { _starts_with: `w${WORLD_ID}-` } })
@@ -421,7 +421,7 @@ describe('checkFileUsage -- timeline events (eras scoped by slug prefix, not wor
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, WORLDBUILDER)
-    expect(result.places).toEqual([{ surface: 'timeline-event', recordId: 'ev1', label: 'Protected reference', protected: true }])
+    expect(result.places).toEqual([{ surface: 'timeline-event', recordId: 'ev1', label: 'Protected reference', protected: true, kind: 'current' }])
   })
 
   it('a pinned regression against the real serialization format -- a future format change would break this test, not silently find nothing', async () => {
@@ -447,7 +447,7 @@ describe('checkFileUsage -- Content Workspace overrides and platform app_setting
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
 
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'content-workspace', recordId: 'cwe1', label: 'Used in a Content Workspace override', protected: true }])
+    expect(result.places).toEqual([{ surface: 'content-workspace', recordId: 'cwe1', label: 'Used in a Content Workspace override', protected: true, kind: 'current' }])
   })
 
   it('never reveals the override even to a GM -- unscoped surfaces are always generic, regardless of capability', async () => {
@@ -467,7 +467,7 @@ describe('checkFileUsage -- Content Workspace overrides and platform app_setting
     })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
-    expect(result.places).toEqual([{ surface: 'app-settings', recordId: '1', label: 'Used as the platform background', protected: true }])
+    expect(result.places).toEqual([{ surface: 'app-settings', recordId: '1', label: 'Used as the platform background', protected: true, kind: 'current' }])
   })
 
   it('a non-media PortableAssetRef kind (pack/dataset/external) never false-matches', async () => {
@@ -497,7 +497,12 @@ describe('checkFileUsage -- Content Workspace overrides and platform app_setting
 })
 
 describe('checkFileUsage -- Content Workspace revision history (drafts/history, distinct from the live row)', () => {
-  it('finds a reference inside an autosave diff entry', async () => {
+  // Unified Gallery Pass 2 (owner acceptance correction): a file referenced
+  // ONLY by revision history is 'history-only', not 'in-use' -- this is the
+  // exact owner-reported bug (replaced potion artwork stayed permanently
+  // "In use" solely because saved revision history referenced it). Deletion
+  // is now offered, gated on explicit acknowledgement at the delete route.
+  it('finds a reference inside an autosave diff entry -- reports history-only, not in-use', async () => {
     mockDirectus({
       '/items/content_entity_revisions': {
         data: [{
@@ -510,8 +515,8 @@ describe('checkFileUsage -- Content Workspace revision history (drafts/history, 
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
 
-    expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'content-workspace-history', recordId: 'rev1', label: 'Used in a Content Workspace revision history', protected: true }])
+    expect(result.status).toBe('history-only')
+    expect(result.places).toEqual([{ surface: 'content-workspace-history', recordId: 'content-workspace-history-group', label: 'Referenced by 1 saved revision', protected: true, kind: 'history' }])
   })
 
   it('finds a reference inside a checkpoint snapshot, not just the live content_workspace_entities row', async () => {
@@ -528,8 +533,47 @@ describe('checkFileUsage -- Content Workspace revision history (drafts/history, 
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
 
+    expect(result.status).toBe('history-only')
+    expect(result.places).toEqual([{ surface: 'content-workspace-history', recordId: 'content-workspace-history-group', label: 'Referenced by 1 saved revision', protected: true, kind: 'history' }])
+  })
+
+  // The exact owner complaint: "sometimes showing four identical history
+  // labels." Four separate revision rows each referencing the file must
+  // collapse into ONE summarized place, not four near-identical entries.
+  it('groups multiple matching revision rows into one summarized place, not one place per row', async () => {
+    mockDirectus({
+      '/items/content_entity_revisions': {
+        data: [
+          { id: 'rev1', diff: [{ to: { kind: 'media', fileId: FILE_ID } }], snapshot: null },
+          { id: 'rev2', diff: [{ to: { kind: 'media', fileId: FILE_ID } }], snapshot: null },
+          { id: 'rev3', diff: [{ to: { kind: 'media', fileId: FILE_ID } }], snapshot: null },
+          { id: 'rev4', diff: [{ to: { kind: 'media', fileId: FILE_ID } }], snapshot: null }
+        ]
+      }
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+
+    expect(result.status).toBe('history-only')
+    expect(result.places).toHaveLength(1)
+    expect(result.places[0]).toEqual({ surface: 'content-workspace-history', recordId: 'content-workspace-history-group', label: 'Referenced by 4 saved revisions', protected: true, kind: 'history' })
+  })
+
+  // "Current + historical usage remains blocked" -- a current reference
+  // from ANY surface wins over history-only, regardless of how much
+  // history also references the same file.
+  it('a current reference alongside history still reports in-use, not history-only', async () => {
+    mockDirectus({
+      '/items/entities': { data: [{ id: 'e1', title: 'Hero', image: FILE_ID, visibility: 'world', owner_account_id: null }] },
+      '/items/content_entity_revisions': {
+        data: [{ id: 'rev1', diff: [{ to: { kind: 'media', fileId: FILE_ID } }], snapshot: null }]
+      }
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'content-workspace-history', recordId: 'rev2', label: 'Used in a Content Workspace revision history', protected: true }])
+    expect(result.places.map((p) => p.surface).sort()).toEqual(['content-workspace-history', 'entity-image'])
   })
 
   it('a provisioning-absent Content Workspace feature (403/forbidden) reports none for history, not unknown', async () => {
@@ -542,6 +586,22 @@ describe('checkFileUsage -- Content Workspace revision history (drafts/history, 
 
   it('a genuine query failure on an otherwise-provisioned history collection reports unknown, not none', async () => {
     mockDirectus({ '/items/content_entity_revisions': new Error('Directus is down') })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('unknown')
+  })
+
+  // "Incomplete scan cannot qualify as history-only" -- a found history
+  // match from a surface that DID succeed must not elevate the overall
+  // result past 'unknown' when an UNRELATED surface failed. The failed
+  // surface might have held a current reference this scan never saw.
+  it('a history match alongside an unrelated failed surface reports unknown, never history-only', async () => {
+    mockDirectus({
+      '/items/maps': new Error('Directus is down'),
+      '/items/content_entity_revisions': {
+        data: [{ id: 'rev1', diff: [{ to: { kind: 'media', fileId: FILE_ID } }], snapshot: null }]
+      }
+    })
 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
     expect(result.status).toBe('unknown')
@@ -639,7 +699,7 @@ describe('safeList pagination -- explicit page size, ordering, and scan bound', 
     const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
 
     expect(result.status).toBe('in-use')
-    expect(result.places).toEqual([{ surface: 'entity-image', recordId: 'e-last', label: 'Entity image: Hero', protected: false }])
+    expect(result.places).toEqual([{ surface: 'entity-image', recordId: 'e-last', label: 'Entity image: Hero', protected: false, kind: 'current' }])
   })
 
   it('every page request uses the same explicit page size and a deterministic sort', async () => {

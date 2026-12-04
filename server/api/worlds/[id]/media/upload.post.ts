@@ -5,6 +5,7 @@ import { createError, defineEventHandler, getRequestHeader, getRouterParam } fro
 import { directusServiceRequest } from '../../../../utils/directus'
 import { requireCapability } from '../../../../utils/authorization'
 import { DEFAULT_MAX_UPLOAD_BYTES, MultipartFileTooLargeError, readStreamingMultipartForm } from '../../../../utils/streaming-multipart'
+import { folderBelongsToWorld } from '../../../../utils/media-folders'
 
 // Media Gallery follow-up pass. Same root cause as the Maps upload route
 // fixed in 8fe6f78: this route called h3's own readMultipartFormData,
@@ -86,6 +87,19 @@ export default defineEventHandler(async (event) => {
 
   const title = cleanText(fields.title) || cleanText(file.filename) || 'Eldra image'
 
+  // Unified Gallery Pass 2 (folders) -- "Upload into the selected
+  // folder." An empty/missing field means Unfiled, exactly like today's
+  // behavior for every file uploaded before folders existed. A
+  // folderId that does not belong to THIS World is rejected outright,
+  // same cross-World convention as every other folder-aware route in
+  // this pass (media-folders.ts's own getFolder) -- never silently
+  // falling back to Unfiled on a bad id, which would file an upload
+  // somewhere the caller did not actually choose.
+  const requestedFolderId = cleanText(fields.folderId)
+  if (requestedFolderId && !(await folderBelongsToWorld(worldId, requestedFolderId))) {
+    throw createError({ statusCode: 404, statusMessage: 'Destination folder not found in this world.' })
+  }
+
   // Media ownership policy follow-up -- `world_id` (and title/description,
   // which used to ride a SEPARATE, failure-swallowed PATCH after this same
   // POST) are set in the SAME multipart request that creates the file,
@@ -114,6 +128,9 @@ export default defineEventHandler(async (event) => {
   uploadForm.append('title', title)
   uploadForm.append('description', `Eldra media upload for world ${worldId}`)
   uploadForm.append('world_id', worldId)
+  // FIELD ORDER IS LOAD-BEARING (see this route's own comment above) --
+  // `folder_ref` must be appended before `file`, same as every other field.
+  if (requestedFolderId) uploadForm.append('folder_ref', requestedFolderId)
   uploadForm.append('file', blob, file.filename || 'eldra-media-upload')
 
   const uploaded = await directusServiceRequest('/files', {
@@ -137,6 +154,7 @@ export default defineEventHandler(async (event) => {
     type: cleanText(uploaded?.data?.type || file.mimeType),
     filesize: Number(uploaded?.data?.filesize || file.data.length || 0),
     uploadedOn: uploaded?.data?.uploaded_on || uploaded?.data?.created_on || null,
-    url: `/api/assets/${fileId}`
+    url: `/api/assets/${fileId}`,
+    folderId: requestedFolderId || null
   }
 })

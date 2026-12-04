@@ -102,6 +102,24 @@ describe('GET /api/worlds/:id/media/:fileId/usage', () => {
     })
   })
 
+  it('passes through a history-only status and each place\'s current/history kind', async () => {
+    checkFileUsageMock.mockResolvedValue({
+      status: 'history-only',
+      places: [{ surface: 'content-workspace-history', recordId: 'content-workspace-history-group', label: 'Referenced by 2 saved revisions', protected: true, kind: 'history' }]
+    })
+
+    const result = await handler(fakeEvent('6', 'file-1', adminPrincipal('6')))
+
+    expect(result).toEqual({
+      worldId: '6',
+      fileId: 'file-1',
+      usage: {
+        status: 'history-only',
+        places: [{ surface: 'content-workspace-history', label: 'Referenced by 2 saved revisions', protected: true, kind: 'history' }]
+      }
+    })
+  })
+
   it('never includes an internal recordId in the response', async () => {
     checkFileUsageMock.mockResolvedValue({
       status: 'in-use',

@@ -17,14 +17,23 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Principal } from '../../../../../../server/utils/authorization'
 
-const { directusServiceRequestMock, requireCapabilityMock, readStreamingMultipartFormMock } = vi.hoisted(() => ({
+const { directusServiceRequestMock, requireCapabilityMock, readStreamingMultipartFormMock, folderBelongsToWorldMock } = vi.hoisted(() => ({
   directusServiceRequestMock: vi.fn(),
   requireCapabilityMock: vi.fn(),
-  readStreamingMultipartFormMock: vi.fn()
+  readStreamingMultipartFormMock: vi.fn(),
+  folderBelongsToWorldMock: vi.fn()
 }))
 
 vi.mock('../../../../../../server/utils/directus', () => ({
   directusServiceRequest: directusServiceRequestMock
+}))
+
+// Unified Gallery Pass 2 (folders) -- "Upload into the selected folder."
+// Mocked directly so these tests exercise only this route's own
+// forwarding/validation, not media-folders.ts's own ownership logic
+// (covered in tests/server/utils/media-folders.test.ts).
+vi.mock('../../../../../../server/utils/media-folders', () => ({
+  folderBelongsToWorld: folderBelongsToWorldMock
 }))
 
 vi.mock('../../../../../../server/utils/authorization', async () => {
@@ -100,6 +109,7 @@ function fakeEvent(worldId: string, principal: Principal | null, body: Buffer, e
 beforeEach(() => {
   directusServiceRequestMock.mockReset()
   requireCapabilityMock.mockReset()
+  folderBelongsToWorldMock.mockReset().mockResolvedValue(true)
 })
 
 describe('POST /api/worlds/:id/media/upload', () => {
@@ -179,7 +189,8 @@ describe('POST /api/worlds/:id/media/upload', () => {
       type: 'image/png',
       filesize: 3,
       uploadedOn: '2026-01-01T00:00:00Z',
-      url: '/api/assets/file-42'
+      url: '/api/assets/file-42',
+      folderId: null
     })
     // Only ONE Directus call ever happens -- no second, failure-swallowed
     // PATCH exists anymore for a failure to silently hide behind.
@@ -257,5 +268,64 @@ describe('POST /api/worlds/:id/media/upload', () => {
 
     await expect(handler(event)).rejects.toMatchObject({ statusCode: 400 })
     expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  // Unified Gallery Pass 2 (folders) -- "Upload into the selected folder."
+  describe('folder destination', () => {
+    it('forwards folder_ref, appended BEFORE file (field order is load-bearing, same as every other field)', async () => {
+      directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+        if (path === '/files' && options?.method === 'POST') {
+          expect(options.body.get('folder_ref')).toBe('folder-1')
+          const order = [...(options.body as FormData).entries()].map(([key]) => key)
+          expect(order.indexOf('folder_ref')).toBeLessThan(order.indexOf('file'))
+          return { data: { id: 'file-99' } }
+        }
+        throw new Error(`unexpected directusServiceRequest call: ${path}`)
+      })
+
+      const body = buildMultipartBody([
+        { name: 'title', value: 'Sword Coast' },
+        { name: 'folderId', value: 'folder-1' },
+        { name: 'file', filename: 'map.png', contentType: 'image/png', data: Buffer.from([1, 2, 3]) }
+      ])
+
+      const result = await handler(fakeEvent('6', ownerPrincipal('6'), body))
+
+      expect(folderBelongsToWorldMock).toHaveBeenCalledWith('6', 'folder-1')
+      expect(result).toMatchObject({ folderId: 'folder-1' })
+    })
+
+    it('rejects with 404, and never calls Directus, when the requested folder does not belong to this World', async () => {
+      folderBelongsToWorldMock.mockResolvedValue(false)
+
+      const body = buildMultipartBody([
+        { name: 'title', value: 'Sword Coast' },
+        { name: 'folderId', value: 'foreign-folder' },
+        { name: 'file', filename: 'map.png', contentType: 'image/png', data: Buffer.from([1, 2, 3]) }
+      ])
+
+      await expect(handler(fakeEvent('6', ownerPrincipal('6'), body))).rejects.toMatchObject({ statusCode: 404 })
+      expect(directusServiceRequestMock).not.toHaveBeenCalled()
+    })
+
+    it('an upload with no folderId lands as Unfiled, unchanged from today\'s behavior -- no folder_ref field sent at all', async () => {
+      directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+        if (path === '/files' && options?.method === 'POST') {
+          expect(options.body.has('folder_ref')).toBe(false)
+          return { data: { id: 'file-100' } }
+        }
+        throw new Error(`unexpected directusServiceRequest call: ${path}`)
+      })
+
+      const body = buildMultipartBody([
+        { name: 'title', value: 'Sword Coast' },
+        { name: 'file', filename: 'map.png', contentType: 'image/png', data: Buffer.from([1, 2, 3]) }
+      ])
+
+      const result = await handler(fakeEvent('6', ownerPrincipal('6'), body))
+
+      expect(folderBelongsToWorldMock).not.toHaveBeenCalled()
+      expect(result).toMatchObject({ folderId: null })
+    })
   })
 })

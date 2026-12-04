@@ -5,7 +5,7 @@
 // server/api/worlds/[id]/media.get.ts's own header). h3's exports are the
 // exact functions Nitro auto-imports at runtime, so this changes nothing
 // about production behavior.
-import { createError, defineEventHandler, getRouterParam } from 'h3'
+import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
 import { directusServiceRequest } from '../../../../../utils/directus'
 import { requireCapability } from '../../../../../utils/authorization'
 import { clearCachedThumbnail } from '../../../../../utils/media-thumbnails'
@@ -36,6 +36,15 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
   requireCapability(principal, 'world.entity.edit', { kind: 'world', worldId })
+
+  // Unified Gallery Pass 2 (current vs. history-only usage) -- the ONLY
+  // new input this route accepts. A history-only file requires the
+  // caller's EXPLICIT acknowledgement (set by the styled confirmation
+  // dialog's own checkbox, never defaulted true) before deletion
+  // proceeds; a request with no body at all (or a body missing this
+  // flag) is treated exactly like `false` -- never an implicit "yes."
+  const body = await readBody(event).catch(() => ({}))
+  const acknowledgeHistoryOnly = body?.acknowledgeHistoryOnly === true
 
   // Media Gallery Usage Indicators pass -- `world.entity.edit` authorizes
   // acting within THIS World; it says nothing about whether `fileId` is
@@ -90,6 +99,25 @@ export default defineEventHandler(async (event) => {
     throw createError({
       statusCode: 409,
       statusMessage: `This image is still used by: ${labels.slice(0, 6).join(', ')}${labels.length > 6 ? ', ...' : ''}`
+    })
+  }
+
+  // Unified Gallery Pass 2 (current vs. history-only usage) -- a
+  // history-only file is deletable, but ONLY with the caller's explicit
+  // acknowledgement, re-checked against this SAME fresh `usage` result
+  // (never a stale value from when the confirmation dialog first opened).
+  // This is exactly the "if new current usage appears after dialog
+  // opening, reject deletion" requirement: if the file genuinely became
+  // 'in-use' or 'unknown' since the dialog opened, THAT branch above
+  // already fired and this line is never reached; if it is still
+  // 'history-only' right now but the caller never checked the
+  // acknowledgement box (or replayed an old request), this blocks with a
+  // distinct message, never silently falling through to delete.
+  if (usage.status === 'history-only' && !acknowledgeHistoryOnly) {
+    const labels = usage.places.map((place) => place.label)
+    throw createError({
+      statusCode: 409,
+      statusMessage: `This image is only referenced by saved revision history (${labels.join(', ')}). Deleting it will not change that history, but restoring an old revision may then show missing artwork. Confirm to delete anyway.`
     })
   }
 

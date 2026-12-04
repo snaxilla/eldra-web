@@ -29,6 +29,7 @@ const SCRIPTS = [
   'create-eldra-sessions-schema.mjs',
   'create-character-ownership-schema.mjs',
   'create-media-world-scope-schema.mjs',
+  'create-media-folders-schema.mjs',
   'create-content-workspaces-schema.mjs',
   'alter-world-content-pack-bindings-binding-modes.mjs',
   'alter-content-workspaces-revision-counters.mjs',

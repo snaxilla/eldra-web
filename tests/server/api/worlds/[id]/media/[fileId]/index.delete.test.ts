@@ -22,12 +22,26 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Principal } from '../../../../../../../server/utils/authorization'
 
-const { directusServiceRequestMock, clearCachedThumbnailMock, checkFileUsageMock, verifyFileBelongsToWorldMock } = vi.hoisted(() => ({
+const { directusServiceRequestMock, clearCachedThumbnailMock, checkFileUsageMock, verifyFileBelongsToWorldMock, h3Mocks } = vi.hoisted(() => ({
   directusServiceRequestMock: vi.fn(),
   clearCachedThumbnailMock: vi.fn(),
   checkFileUsageMock: vi.fn(),
-  verifyFileBelongsToWorldMock: vi.fn()
+  verifyFileBelongsToWorldMock: vi.fn(),
+  h3Mocks: { body: {} as any }
 }))
+
+// Unified Gallery Pass 2 (current vs. history-only usage) -- this route
+// now reads a real JSON body (`acknowledgeHistoryOnly`), so `readBody`
+// needs an actual implementation rather than the fake event's missing
+// `node.req` stream (which the real h3 readBody would throw on). Mirrors
+// usage-batch.post.test.ts's own identical pattern for the same reason.
+vi.mock('h3', async () => {
+  const actual = await vi.importActual<typeof import('h3')>('h3')
+  return {
+    ...actual,
+    readBody: async () => h3Mocks.body
+  }
+})
 
 vi.mock('../../../../../../../server/utils/directus', () => ({
   directusServiceRequest: directusServiceRequestMock
@@ -72,6 +86,7 @@ beforeEach(() => {
   clearCachedThumbnailMock.mockReset()
   checkFileUsageMock.mockReset()
   verifyFileBelongsToWorldMock.mockReset()
+  h3Mocks.body = {}
 
   verifyFileBelongsToWorldMock.mockResolvedValue(true)
   checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
@@ -133,6 +148,88 @@ describe('DELETE /api/worlds/:id/media/:fileId -- usage-gated deletion', () => {
 
     expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
     expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
+  })
+
+  it('blocks with 409 and a distinct message, never deletes, when usage is history-only and acknowledgement was NOT given', async () => {
+    checkFileUsageMock.mockResolvedValue({
+      status: 'history-only',
+      places: [{ surface: 'content-workspace-history', recordId: 'content-workspace-history-group', label: 'Referenced by 4 saved revisions', protected: true, kind: 'history' }]
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({
+      statusCode: 409,
+      statusMessage: expect.stringContaining('Referenced by 4 saved revisions')
+    })
+
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+    expect(clearCachedThumbnailMock).not.toHaveBeenCalled()
+  })
+
+  it('a missing body is treated exactly like acknowledgeHistoryOnly: false -- never an implicit yes', async () => {
+    h3Mocks.body = undefined
+    checkFileUsageMock.mockResolvedValue({
+      status: 'history-only',
+      places: [{ surface: 'content-workspace-history', recordId: 'content-workspace-history-group', label: 'Referenced by 1 saved revision', protected: true, kind: 'history' }]
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({ statusCode: 409 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+  })
+
+  it('deletes when usage is history-only AND acknowledgeHistoryOnly: true was explicitly sent', async () => {
+    h3Mocks.body = { acknowledgeHistoryOnly: true }
+    checkFileUsageMock.mockResolvedValue({
+      status: 'history-only',
+      places: [{ surface: 'content-workspace-history', recordId: 'content-workspace-history-group', label: 'Referenced by 1 saved revision', protected: true, kind: 'history' }]
+    })
+
+    const result = await handler(fakeEvent('6', 'file-123', adminPrincipal('6')))
+
+    expect(result).toEqual({ success: true, id: 'file-123' })
+    expect(directusServiceRequestMock).toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+    expect(clearCachedThumbnailMock).toHaveBeenCalledWith('file-123')
+  })
+
+  // "If new current usage appears after dialog opening, reject deletion" --
+  // acknowledgement is only meaningful against the FRESH status this
+  // request's own check just returned. A stale acknowledgement sent
+  // alongside a status that has since become 'in-use' must still block,
+  // not be treated as a bypass.
+  it('acknowledgeHistoryOnly: true does NOT bypass a FRESH in-use result -- never a general force-delete', async () => {
+    h3Mocks.body = { acknowledgeHistoryOnly: true }
+    checkFileUsageMock.mockResolvedValue({
+      status: 'in-use',
+      places: [{ surface: 'entity-image', recordId: 'e1', label: 'Entity image: Hero', protected: false, kind: 'current' }]
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({ statusCode: 409 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
+  })
+
+  // Boundary review -- "a current protected reference still blocks
+  // history-acknowledged deletion." The route's own branching (index.delete.ts)
+  // only ever reads `usage.status`, never a place's own `protected` flag --
+  // that flag only swaps the label text for a caller who can't read the
+  // underlying record (media-usage.ts's PRIVACY note). The test above
+  // already covers status === 'in-use' blocking regardless of
+  // acknowledgement; this test confirms the SAME blocking behavior holds
+  // when the current place is specifically the privacy-redacted
+  // (`protected: true`, label "Protected reference") shape, since that is
+  // the literal "protected reference" the review names -- not a separate
+  // code path, but worth pinning explicitly so a future change that
+  // special-cased `protected` places cannot silently slip through here.
+  it('a current reference the caller cannot read (protected: true, label "Protected reference") still blocks deletion even with acknowledgeHistoryOnly: true', async () => {
+    h3Mocks.body = { acknowledgeHistoryOnly: true }
+    checkFileUsageMock.mockResolvedValue({
+      status: 'in-use',
+      places: [{ surface: 'world-banner', recordId: '6', label: 'Protected reference', protected: true, kind: 'current' }]
+    })
+
+    await expect(handler(fakeEvent('6', 'file-123', adminPrincipal('6')))).rejects.toMatchObject({
+      statusCode: 409,
+      statusMessage: expect.stringContaining('Protected reference')
+    })
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files/file-123', { method: 'DELETE' })
   })
 
   it('never clears the thumbnail cache when the caller lacks world.entity.edit', async () => {

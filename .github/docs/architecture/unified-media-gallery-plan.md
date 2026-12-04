@@ -490,11 +490,340 @@ Pass 4/5 are additive.
    (e.g. `localStorage`, matching the Sheet-theme precedent at §1.1) or reset per session? Pure UX
    preference, no architectural consequence either way.
 
+## 11. Unified Gallery Pass 2 — shared browser, folders, current/history-only usage, styled delete (this pass)
+
+**Correction to §Status below (now stale):** Pass 1 is no longer "implemented, not committed" —
+it is `dbeff32` on `main` (`feat(media): Gallery Pass 1 — batched usage scanning, admission bound,
+picker fix`), confirmed by `git log`. This pass (Pass 2) was built on top of that commit, in the
+working tree, per the task's own "stop for review, no commit" instruction — nothing in this
+section is pushed or committed either.
+
+**Recovered vs. newly completed, precisely:** the handoff task arrived mid-session. Recovered
+(already done in working-tree state before this continuation): the `media_folders`/`folder_ref`
+schema script and its `bootstrap.mjs` registration, `server/utils/media-folders.ts` (create/
+rename/move/depth/cycle/duplicate-name validation), the four new folder/move API routes and their
+tests, and the full current-vs-history-only usage policy in `server/utils/media-usage.ts` plus the
+`acknowledgeHistoryOnly` body/409 branch in `index.delete.ts`. Newly completed in this
+continuation: Section C's real pagination/folder-scoping on `media.get.ts` (replacing the old
+`limit: 240` ceiling) and its tests; the `useMediaBrowser` composable (Section A) and the full
+rewrite of `media.vue` and `WorldMediaPicker.vue` on top of it, including folder navigation/tree/
+breadcrumbs/New Folder/Rename Folder/Move-to-folder UI, the `'history-only'` status chip + grouped-
+summary + restoration-consequence UI, and the `UModal`-based delete confirmation dialog replacing
+`window.confirm` (Section E's UI half — its server half, the fresh-check/acknowledgement logic in
+`index.delete.ts`, was already recovered).
+
+### 11.1 Section A — shared browser foundation
+
+`app/composables/useMediaBrowser.ts` (new) is the reusable core, superseding §4's original sketch
+in one material way: **usage scheduling and delete confirmation deliberately stay OUT of it**,
+living only in `media.vue`. That sketch had proposed folding usage-batch scheduling into the shared
+core; the handoff task's own explicit "keep host-specific responsibilities explicit" instruction
+overrides it. What the composable DOES own, shared by both hosts: listing (search/folder-scoped,
+paginated), folder list/breadcrumbs/child-folder computeds, upload (destination-aware), thumbnail
+retry bookkeeping (`failedThumbnails`/`retryTokens`/`thumbnailUrl`), and the folder management
+actions (`createFolder`/`renameFolder`/`moveFile`) as plain callable functions — a host simply
+chooses whether to render any UI calling them. `WorldMediaPicker.vue` renders folder *navigation*
+(breadcrumbs + child-folder chips) but no New/Rename/Move controls, which is what keeps it
+management-free without the composable needing a mode flag.
+
+**Zero-work-while-closed, preserved without a new composable option:** the picker passes
+`computed(() => props.open ? worldId : '')` as the composable's `worldId` ref. The composable's
+existing "falsy worldId early-returns before any fetch" guard (needed anyway for SSR/pre-mount
+safety) means a worldId change while the picker is closed resets local state but makes zero
+requests — reusing an existing guard rather than adding a `shouldAutoLoad` flag. Opening the picker
+(worldId flipping from `''` to the real id) is what triggers the first load, matching the
+previous `watch(() => props.open, ..., { immediate: true })` behavior exactly.
+
+**Preserved, verified against the current code, not assumed:**
+- Original selected file object/id — `selectFile`'s own emit is unchanged; the composable never
+  wraps or re-shapes a file object inside `upload`/listing (it only adds `folderId`, read below).
+- Explicit "Use This Image" / deliberate double-click — `pickFile` (single click → local
+  `selectedFile` only) vs. `selectFile` (double-click or the button) is unchanged in
+  `WorldMediaPicker.vue`; browsing/highlighting never emits `select` and never touches any calling
+  form's own draft state.
+- Teleport/FocusScope/Escape/focus-return — untouched; `WorldMediaPicker.vue`'s capture-phase
+  Escape handler, `FocusScope` wrapping, and Teleport-to-body shell are byte-identical to before
+  this pass except for the folder-navigation strip inserted into the header.
+- Preview/Copy URL/upload/single-file deletion — Copy URL and the full-screen preview in
+  `media.vue` are unchanged; upload now routes through `browser.upload()` (same multipart contract,
+  `folderId` appended before `file`, matching `upload.post.ts`'s "field order is load-bearing" note);
+  single-file deletion is the new styled dialog (§11.4 below), not removed, just restyled.
+- Thumbnail derivatives only — `browser.thumbnailUrl()` is the exact extracted
+  `buildCardThumbnailUrl` call both hosts always used; no path anywhere requests a full original for
+  a passive preview.
+
+**11 consumers audited against the preserved contract, not rewritten:** `grep -rn "<WorldMediaPicker"
+app/` finds exactly 11 real usages (confirmed count, matching the plan's own §1.2 inventory). None
+of their `@select` handlers were touched — `EldraRichTextEditor.vue`, `AdminWorldPropertiesPanel.vue`,
+`StudioEntityEditor.vue`, `WorldEntityInteractivePage.vue`, `WorldPagePresentationPanel.vue`,
+`AdminHomebrewDraftImagePicker.vue`, `MapImageOverlayEditor.vue`,
+`entities/[entityId]/index.vue`, `maps.vue`, and `timelines/[timelineId].vue` all destructure the
+selected file loosely (`{ id, url }`, `{ id }`, or `any`) — none assert an exact shape, so the one
+new field every listing/upload response row now carries (`folderId`) is inert to every consumer.
+The `open`/`update:open`/`select` prop-and-emit contract (including the Timeline picker's
+Pass‑1‑fixed `v-model:open` usage) is byte-identical; zero consumer files were edited.
+
+**Known, accepted tradeoff — SSR prefetch on the Gallery page is now equivalent to the Picker's
+(client-first-load) behavior.** The original `media.vue` used `await useFetch(...)` at the
+top level, which pre-rendered the file grid during SSR. The rewrite keeps the SAME top-level
+`await Promise.all([browser.loadFolders(), browser.refresh()])` pattern (Nuxt's `$fetch` is
+universal, so this still runs during SSR) — so this is **not actually a regression**: first-visit
+behavior is unchanged. What DID change is that folder/search/pagination navigation AFTER that
+initial load is plain client-side `$fetch`, same as the Picker always was — not a new risk, since
+that's also what every other Pass‑1‑era interactive control (search, Refresh) already did.
+
+### 11.2 Section B — folders (schema recovered; UI newly completed)
+
+Schema/backend (recovered, already committed to the working tree before this continuation, not
+re-verified line-by-line again here beyond re-running its tests — see §3 above for the full
+reasoning, unchanged): `media_folders` (id, `world_id` integer required, `parent_folder_id`
+integer nullable self-reference, `name` string required ≤80 chars, `created_at` timestamp
+required) + `directus_files.folder_ref` (integer, nullable). `MAX_FOLDER_DEPTH = 5` (explicit,
+not arbitrary — deep enough for "Maps / Region A / Region A – Detail," shallow enough no
+recursive op risks unbounded work). Same-parent duplicate names rejected case-insensitively.
+Cross-World folder access is "404, not 403," matching `index.delete.ts`'s own convention. Folder
+deletion and reparenting remain unimplemented, exactly as scoped.
+
+**New in this continuation — the UI.** `media.vue` gained: a left-hand folder tree (indented,
+built client-side from the flat `GET .../media/folders` response — no N+1 per-level requests), a
+breadcrumb strip (`All Media` / `Unfiled` / nested path), a "New Folder" button (creates as a
+child of the current folder scope, or top-level from `All Media`/`Unfiled`), a "Rename Folder"
+button (visible only when the current scope is a real folder), and a per-card "Folder" `<select>`
+that calls `moveFile`. All four folder-management actions are **Gallery-only** — `WorldMediaPicker.vue`
+renders the breadcrumb strip and child-folder chips (read navigation) but none of the
+create/rename/move controls, per §11.1's "management stays out of the picker" decision. Moving a
+file is confirmed, by code (not just by the pre-existing `moveFileToFolder` implementation), to be
+metadata-only: `move.post.ts`'s own test (`move.post.test.ts`, recovered, re-run clean) asserts the
+file id in the response equals the id in the request, and no byte transfer, re-upload, or
+`/api/assets/{id}` URL change is reachable from that code path.
+
+### 11.3 Section C — listing/pagination/search (newly completed this continuation)
+
+`server/api/worlds/[id]/media.get.ts`: the old hardcoded `limit: 240` (silent ceiling, no client
+visibility past it) is replaced with real offset pagination — `PAGE_SIZE = 60` (fixed server-side;
+there is no client-adjustable `limit` param at all), `MAX_OFFSET = 10_000_000` (sanity bound on a
+client-supplied offset, not a realistic expectation), sort `'-uploaded_on,id'` (an explicit `id`
+tie-breaker — `uploaded_on` alone is not unique). Response now carries `hasMore` (true only when a
+full page came back — "a full page is inconclusive, a short page is the only confident signal
+there's nothing further," the same principle `media-usage.ts`'s own pagination already uses) and
+`nextOffset`. `folder` query param has exactly three meanings, matching the UI labels one-to-one:
+omitted/`'all'` → whole World, no folder filter; `'unfiled'` → `folder_ref IS NULL`; any other value
+→ `folder_ref = that id`, **non-recursive** (a nested folder's files are never silently pulled into
+its parent's view). Search (`_or` over title/filename/description) is applied inside whichever
+folder filter is already active, so a search while browsing a specific folder or Unfiled never
+broadens scope to descendants or to the whole World — exactly matching "search scope must match
+visible labels."
+
+21 tests cover this (`media.get.test.ts`: 11 pre-existing + 10 new covering folder scoping — all/
+unfiled/specific-folder/folder+search-combined — and pagination — fixed sort+limit+offset-0 by
+default, offset forwarding, negative/non-numeric offset clamped to 0, `hasMore`/`nextOffset`
+correctness on both a full and a short page). `useMediaBrowser.test.ts` (new, 10 tests) covers the
+client side of the same contract: folder-scope changes re-query with the right `folder` value and
+reset to offset 0; search changes are debounced into one reload; `loadMore` appends using
+`nextOffset` rather than replacing the list and is a no-op once `hasMore` is false; a stale
+(superseded) response is discarded, never applied over a newer one; a World switch resets folder
+scope/search and reloads from the new World; upload correctly appends/omits `folderId` before
+`file` depending on destination.
+
+### 11.4 Section D — current vs. history-only usage (backend recovered; UI newly completed)
+
+Backend (recovered, re-verified by re-running its tests clean): `UsagePlace.kind: 'current' |
+'history'`; only the `content_entity_revisions` surface produces `kind: 'history'`, and it is
+grouped into exactly ONE place per file (`"Referenced by N saved revisions"`), never one place per
+matching row; every other surface is `'current'`. Status priority: `hasCurrent → 'in-use'`, else
+`anyFailed → 'unknown'`, else `hasHistory → 'history-only'`, else `'none'` — an incomplete scan can
+never report `'history-only'`, even if every surface that DID finish found only history matches
+(enforced by a dedicated test: `media-usage.test.ts`'s incomplete-scan-with-history case).
+
+**New in this continuation — the UI.** `media.vue`'s per-card usage chip gained a fifth state,
+`'History only'` (distinct styling, a sky-toned border rather than the amber `'in-use'` or red
+`'unknown'` treatments), and its `<details>` disclosure renders the grouped place labels as-is
+(already pre-summarized server-side, so no client-side grouping logic was needed). The delete
+dialog (§11.5) is where the owner's reported acceptance gap actually gets fixed end-to-end: a
+history-only file's dialog explicitly states the restoration consequence — *"Revision history
+itself is never deleted or rewritten. If an old revision is ever restored afterward, it may show
+missing artwork where this image used to be — the image itself will not be recoverable from that
+reference once deleted"* — and requires a checkbox acknowledgement before Delete enables.
+Protected/shared/cross-World confidentiality is unchanged (grouped labels never expose a record id,
+title, or owner — confirmed by `media-usage.test.ts`'s existing privacy-label tests, untouched by
+this pass). Documented blind spots (localStorage-only Sheet themes, external/copied-URL uses) are
+restated verbatim in the dialog's own "No references found" branch, same wording `media.vue`
+already used before this pass — "No references found" is never presented as a universal safety
+guarantee.
+
+### 11.5 Section E — styled single-delete confirmation (server recovered; dialog UI newly completed)
+
+Server (recovered, re-verified clean): `DELETE .../media/:fileId` reads `{ acknowledgeHistoryOnly
+?: boolean }` from the body (missing body/field = `false`, never an implicit yes), runs a FRESH
+`checkFileUsage` (never the listing/dialog's own earlier snapshot) through the same
+`withUsageScanAdmission` bound batch/detail already use, and blocks on `'unknown'`, `'in-use'`, or
+(`'history-only'` AND not acknowledged) — in that order, before any real Directus DELETE call.
+Because acknowledgement is checked against this SAME fresh result, "new current usage appeared
+after the dialog opened" is handled for free: that case is already `'in-use'` by the time this
+runs, so the `'in-use'` branch fires first and acknowledgement never reaches the bypass path — there
+is no second, separate "did it change" check needed.
+
+**New in this continuation — the dialog itself.** `media.vue`'s Delete button now opens a `UModal`
+(this codebase's established dialog primitive, `v-model:open`/`title`/`description`/`#body`,
+confirmed against `CharacterSpellcastingPanel.vue`'s own usage) instead of calling
+`window.confirm`. Opening it fires one fresh `GET .../media/:fileId/usage` call (never trusts the
+card's own batch/cached status) and shows: filename + thumbnail, a "Checking usage..." state while
+that call is in flight, then exactly one of — blocked (in-use/unknown/busy, with the reason spelled
+out and no Delete path at all), history-only (the restoration-consequence text + a required
+acknowledgement checkbox), or none (a plain "No references found" notice with the same blind-spot
+caveat). Cancel and the backdrop/Escape path (`UModal`'s own `@update:open`) both route through one
+`closeDeleteDialog()` that resets all dialog state — neither ever deletes. The Delete button is
+disabled while checking, while busy/blocked, while an unacknowledged history-only file sits unchecked,
+and while a delete request is already in flight (`deleting` ref) — the last of these is also
+re-checked at the top of `confirmDelete()` itself, not just via the disabled attribute, so a queued
+duplicate submit (e.g. an Enter-key repeat) cannot slip through. A failed delete (the server
+rejecting with a fresh 409 the dialog's own earlier check didn't see — e.g. a race) shows its
+message inline and leaves the dialog open, exactly as required — it never silently closes on
+failure.
+
+### 11.6 Section F — schema/permissions/compatibility
+
+**Idempotent provisioning, registered:** `scripts/directus/create-media-folders-schema.mjs`
+(check-before-create for the collection and both new fields) is registered in
+`scripts/directus/bootstrap.mjs`'s `SCRIPTS` array, immediately after
+`create-media-world-scope-schema.mjs`.
+
+**Exact migration order (boundary-review correction — supersedes the deploy-first order this
+section previously gave):** `media.get.ts`'s plain "All Media" listing now has its own
+pre-migration-compatibility fallback (removes `folder_ref` from the query and retries once if the
+first attempt fails — see this file's own Section C notes), so deploying this code ahead of
+migration would not actually break ordinary browsing/upload. The order below is still the
+deliberately *stricter* one, chosen to remove even that window rather than rely on the fallback in
+production:
+
+```
+# 1. Push the code (merge/push this branch to main).
+# 2. Run the STANDALONE schema script -- not the full bootstrap -- against the real deployment's
+#    Directus, using a SCHEMA-privileged credential (DIRECTUS_SCHEMA_TOKEN, falling back to
+#    DIRECTUS_TOKEN if unset -- see the script's own header):
+node scripts/directus/create-media-folders-schema.mjs
+#    (idempotent; the full bootstrap.mjs also works but is not required for just this schema.)
+# 3. Verify RUNTIME service-role permissions -- NOT the schema token's access, which proves
+#    nothing about the token the deployed app actually uses (server/utils/directus.ts only ever
+#    reads DIRECTUS_TOKEN, never DIRECTUS_SCHEMA_TOKEN). A bare GET only proves read access.
+#    Required runtime grants: media_folders -- create, read, update (no delete; folder
+#    deletion/reparenting isn't implemented by the app). directus_files -- read, update,
+#    specifically covering the new folder_ref field. Verify with a DISPOSABLE create -> update ->
+#    read cycle against media_folders, plus a disposable directus_files.folder_ref write/revert,
+#    using the runtime token -- then clean up the disposable row. A 403 despite step 2 succeeding
+#    means permissions, not schema, are missing (CLAUDE.md's own standing warning, confirmed again
+#    directly against this script: it does not grant permissions itself).
+# 4. Deploy the application build (unchanged Dokploy flow).
+# 5. Verify application functionality: open the Gallery, confirm "All Media"/"Unfiled" both load,
+#    create a disposable folder, upload into it, move a file via its Folder dropdown, rename the
+#    folder, refresh and confirm the folder/file still show correctly.
+```
+
+**Pre-migration behavior (before step 2 has ever run on a given deployment):** every
+folder-aware route and the composable's own `folderBelongsToWorld`/`listFolders` calls hit
+`directus_files`/`media_folders` fields or a collection that do not exist yet on that instance —
+Directus's own behavior for an unknown field/collection (a 400/403 from Directus itself, not a
+silently-empty result) propagates as a real error, which is the CORRECT behavior per CLAUDE.md's
+own standing instruction ("do not silently break existing browsing/upload by ... swallowing
+unrelated backend failures as 'schema absent'"). **This does mean the Gallery's folder UI and the
+new pagination fields are not safely callable until migration runs** — but `GET .../media` itself
+still degrades to "every file looks Unfiled" only once `folder_ref` exists and is queried; before
+that, this same route's EXISTING `world_id`-scoping query (already a hard dependency since Pass 0)
+would already be failing identically if that migration had never run either, so this is not a new
+class of pre-migration fragility, just the same one extended to one more field.
+
+**Ownership validation, confirmed end-to-end:** `upload.post.ts` validates the destination folder
+via `folderBelongsToWorld` before accepting a file into it (404 if not this World's folder);
+`move.post.ts` validates FILE ownership via the existing `verifyFileBelongsToWorld` (media-usage.ts)
+and FOLDER ownership via `media-folders.ts`'s own `getFolder` — the two checks are deliberately
+split across two modules rather than duplicated, since each module already owned exactly one half
+of that check. Directus's own native folder system is confirmed, again, not to be touched anywhere
+in this pass (no `directus_folders`/`.folder` reference exists outside `node_modules` — re-checked
+by grep, unchanged from §3's original finding).
+
+### 11.7 Verification evidence (this continuation)
+
+- **Unit/integration tests**: full suite, 7115 tests, 7112 passing — the only 3 failures are the
+  pre-existing, already-documented Rules Engine decision-discovery drift failures
+  (`tests/rules/mandatory-decision-discovery.test.ts`), unrelated to Media Gallery work and
+  explicitly out of scope for this pass. New/changed test files this continuation:
+  `media.get.test.ts` (+10), `useMediaBrowser.test.ts` (new, 10 tests) — all passing.
+- **Typecheck**: `nuxt typecheck` run both on this working tree and, separately, in a detached
+  `git worktree` pinned to committed HEAD (`dbeff32`) for a true before/after diff (per the task's
+  own "compare diagnostics against isolated committed HEAD, verify exact differences, not just
+  totals" instruction). Baseline: 895 errors. Current: **894** errors — one FEWER, not more. The
+  one file-level difference between the two runs is `app/pages/worlds/[id]/media.vue` (1 error at
+  baseline → 0 now); every other file's error count is byte-identical between the two runs. None of
+  this pass's new files (`useMediaBrowser.ts`, the four new folder/move routes, `media-folders.ts`)
+  appear in either error list at all.
+- **Lint**: same before/after worktree comparison via `eslint . --format json`. Baseline: 5956
+  errors / 290 warnings (confirming CLAUDE.md's own note that `no-explicit-any` is pervasive,
+  pre-existing debt across ~530 files, not a clean gate today). Current: 5998 errors (+42), all
+  `@typescript-eslint/no-explicit-any` in this pass's own new files, consistent with the dominant
+  existing pattern at Directus response boundaries (`server/utils/*.ts` already uses `any`
+  extensively for the same reason, per CLAUDE.md's own "Loose typing at the Directus boundary" debt
+  note) — not a new category of lint failure, and not something this pass's scope calls for fixing
+  project-wide. One file-level IMPROVEMENT: `WorldMediaPicker.vue` dropped from 5 baseline errors to
+  1. The one delta NOT attributable to this pass: `app/pages/worlds/[id]/enemies.vue` moved from 33
+  to 34 errors — that file was never touched in this session; it is part of the unrelated,
+  pre-existing dirty work already in the tree (confirmed via `git status`) and is called out here
+  only so it is not mistaken for something this pass introduced.
+- **Build**: `nuxt build` run against the full working tree (see this report's own build-log
+  evidence) — exit code and warnings recorded in the Final Report, not duplicated here.
+- **`git diff --check`**: clean (zero whitespace errors) across every file this pass touched.
+- **MemAvailable**: checked before each heavy step (typecheck/build/full-suite), never dropped
+  below ~7.4GB of ~16GB total — no resource pressure at any point, nothing stopped or throttled.
+- **Browser acceptance: NOT performed.** No disposable Directus instance with real
+  `DIRECTUS_URL`/`DIRECTUS_TOKEN` was available in this session to drive a real browser against (per
+  CLAUDE.md's own "Local dev/testing requires a running Directus instance" note) — this is a gap,
+  not a finding of safety. **Explicit remaining acceptance gaps**, each needing a disposable
+  instance + real browser pass before this ships: (1) Gallery → create folder → upload → move →
+  rename → refresh, observed visually; (2) Picker → navigate/search → select → confirm/cancel,
+  including the nested-modal case (picker opened from inside `WorldPagePresentationPanel.vue`'s own
+  `UModal`) and the Timeline caller specifically; (3) the history-only styled dialog's
+  acknowledgement/cancel/successful-delete flow against a real file with real revision history; (4)
+  a genuinely current-referenced file's deletion actually blocked in the real UI, not just by unit
+  test; (5) a visual check at desktop width and at ~390×844. Everything in §11.1–§11.6 above is
+  code-level/unit-test-level verification only, clearly distinguished from browser evidence, per the
+  task's own explicit "separate observed browser evidence from code/unit/API checks" instruction.
+
+### 11.8 Exact files changed, this continuation
+
+New: `app/composables/useMediaBrowser.ts`, `tests/composables/useMediaBrowser.test.ts`.
+Rewritten (same external contract, internals replaced): `app/pages/worlds/[id]/media.vue`,
+`app/components/world/WorldMediaPicker.vue`. Modified:
+`server/api/worlds/[id]/media.get.ts` (pagination/folder-scoping), `tests/server/api/worlds/[id]/media.get.test.ts`
+(+10 tests), this document.
+
+Recovered this session but predating this specific continuation (already in the working tree when
+it began, re-verified not re-written): `scripts/directus/create-media-folders-schema.mjs`,
+`scripts/directus/bootstrap.mjs`, `server/utils/media-folders.ts`,
+`server/api/worlds/[id]/media/folders.get.ts`, `server/api/worlds/[id]/media/folders.post.ts`,
+`server/api/worlds/[id]/media/folders/[folderId].patch.ts`,
+`server/api/worlds/[id]/media/[fileId]/move.post.ts`, `server/utils/media-usage.ts`
+(current/history-only policy), `server/api/worlds/[id]/media/[fileId]/index.delete.ts`
+(acknowledgement body/409 branch), `server/api/worlds/[id]/media/[fileId]/usage.get.ts` and
+`server/api/worlds/[id]/media/usage-batch.post.ts` (`kind` passthrough), plus their respective test
+files (`media-folders.test.ts`, `folders.get.test.ts`, `folders.post.test.ts`,
+`[folderId].patch.test.ts`, `move.post.test.ts`, `media-usage.test.ts`, `index.delete.test.ts`,
+`usage.get.test.ts`).
+
+**Not done, explicitly out of scope for this pass** (per the task's own scope cut and §10's open
+decisions): no multi-select/bulk delete (§6, still just a proposal), no folder deletion or
+reparenting, no audio playback/upload, no grid/list toggle or adjustable thumbnail size (Pass 3 per
+§8's numbering, "Grid/list controls..." in the handoff's own "Current Delivery Order"), no original-
+file byte totals/storage-usage display, no change to Maps' re-upload-on-reuse behavior (§1.2 risk
+#2, still open decision #2 in §10), no production provisioning, no real credential/token work.
+
 ## Status
 
-Initial investigation pass: documentation only, no code changed. Follow-up pass ("Unified Gallery
-— Pass 1: Responsive Browsing + Batched Usage"): **implemented in the working tree, not yet
-committed** — stopped for review per that task's own explicit instruction. No schema change in
-either pass; no folders, bulk delete, or Maps re-upload behavior touched. Four product decisions
-are still open for owner input (§10) before Pass 4 (folders) in particular should begin; Passes
-2–3 can proceed on the recommendations above without further input.
+Pass 1 (`dbeff32`) is committed on `main`. **Pass 2 (this document's §11) is implemented in the
+working tree and stopped for review per its own task's explicit "Return a Final Report and STOP FOR
+REVIEW. No commit, push, deploy, production changes, or real-file cleanup" instruction.** No
+production Directus access was used or required; the new schema is additive and has not been run
+against any real instance. Four product decisions from §10 remain open for owner input; none of
+them blocked this pass (folder depth was decided — explicit cap of 5 — without needing an answer to
+the open "is nesting wanted at all" question, since the cap costs nothing if nesting goes unused).
+Browser acceptance is the one genuinely open verification gap (§11.7) — code/unit coverage is
+complete and passing, but no disposable Directus instance was available this session to drive an
+actual browser pass.

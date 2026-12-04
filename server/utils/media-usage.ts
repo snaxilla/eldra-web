@@ -42,10 +42,28 @@
 //
 // FAIL-CLOSED ON PARTIAL FAILURE: if ANY per-surface query throws, the
 // overall result for every file that did not already have a confirmed
-// reference is `'unknown'`, never silently `'none'`. A confirmed
-// reference from a surface that DID succeed still reports `'in-use'`
-// even if an unrelated surface failed -- a found reference is a stronger
-// fact than an unrelated outage.
+// CURRENT reference is `'unknown'`, never silently `'none'` or
+// `'history-only'`. A confirmed CURRENT reference from a surface that DID
+// succeed still reports `'in-use'` even if an unrelated surface failed --
+// a found current reference is a stronger fact than an unrelated outage.
+// A confirmed HISTORY-only reference does NOT get this same override: an
+// incomplete scan can never be confident enough to call a file
+// "history only," since the surface that failed to report might have
+// held a current reference this file never got to see -- see the status
+// computation in checkFilesUsageBatch, where `anyFailed` is always
+// checked before the history-only branch.
+//
+// CURRENT VS. HISTORY-ONLY (Unified Gallery Pass 2): every surface in
+// this module reports a live, current reference (`kind: 'current'`)
+// EXCEPT `content_entity_revisions` (`kind: 'history'`), the ONLY
+// append-only history surface here. `'history-only'` is reported when
+// the scan completed in full, found zero current references, and found
+// at least one history reference -- the Gallery then offers deletion
+// with an explicit "this will not affect the file itself, only
+// restoring an old revision may show missing artwork" acknowledgement
+// (`index.delete.ts`'s `acknowledgeHistoryOnly`). A file with ANY current
+// reference is never offered that path, no matter how much history also
+// references it.
 //
 // PRIVACY: a reference is detected and counted (and blocks deletion)
 // even when the caller cannot read its details. `places[].label` is the
@@ -72,14 +90,36 @@ import { mayReadRecord } from './record-visibility'
 import { CONTENT_ENTITY_REVISIONS_COLLECTION, CONTENT_WORKSPACE_ENTITIES_COLLECTION } from './content-workspaces'
 import { ContentWorkspaceSchemaError, withWorkspaceSchema } from './content-workspace-schema'
 
+// Unified Gallery Pass 2 (current vs. history-only usage) -- `kind`
+// distinguishes a LIVE reference (the image is actually used by
+// something a GM would see/render today) from a HISTORY-only one (the
+// image is mentioned only inside append-only revision history --
+// `content_entity_revisions.diff`/`.snapshot`, the ONLY surface this
+// module treats as history; every other surface is a live row by
+// construction, never a historical copy). A file with ONLY history
+// references is safe to delete with the owner's explicit acknowledgement
+// (restoring an old revision may then show missing artwork -- the
+// revision row itself is never touched); a file with ANY current
+// reference is never offered that path, regardless of how much history
+// also references it.
+export type UsagePlaceKind = 'current' | 'history'
+
 export type UsagePlace = {
   surface: string
   recordId: string
   label: string
   protected: boolean
+  kind: UsagePlaceKind
 }
 
-export type FileUsageStatus = 'in-use' | 'none' | 'unknown'
+// 'history-only' is reported ONLY when the scan actually completed
+// (every surface `ok: true`) and found zero CURRENT references -- never
+// as a best-effort guess from a partial scan. An incomplete scan with
+// only history matches so far still reports 'unknown', exactly like an
+// incomplete scan with zero matches so far -- see the status computation
+// in checkFilesUsageBatch below, where the `anyFailed` check always
+// precedes the history-only branch.
+export type FileUsageStatus = 'in-use' | 'history-only' | 'none' | 'unknown'
 
 export type FileUsageResult = {
   status: FileUsageStatus
@@ -537,7 +577,8 @@ function matchFile(
         surface: 'world-banner',
         recordId: String(worldId),
         label: mayEditWorldSettings ? 'World Banner' : 'Protected reference',
-        protected: !mayEditWorldSettings
+        protected: !mayEditWorldSettings,
+        kind: 'current'
       })
     }
     if (row && String(row.sidebar_image || '') === fileId) {
@@ -545,7 +586,8 @@ function matchFile(
         surface: 'world-sidebar',
         recordId: String(worldId),
         label: mayEditWorldSettings ? 'World sidebar image' : 'Protected reference',
-        protected: !mayEditWorldSettings
+        protected: !mayEditWorldSettings,
+        kind: 'current'
       })
     }
   } else {
@@ -559,7 +601,8 @@ function matchFile(
           surface: 'page-background',
           recordId: String(row.id),
           label: mayEditWorldSettings ? `Page background: ${row.page_key || row.id}` : 'Protected reference',
-          protected: !mayEditWorldSettings
+          protected: !mayEditWorldSettings,
+          kind: 'current'
         })
       }
     }
@@ -583,7 +626,8 @@ function matchFile(
           surface: 'entity-image',
           recordId: String(entity.id),
           label: readable ? `Entity image: ${entity.title || entity.id}` : 'Protected reference',
-          protected: !readable
+          protected: !readable,
+          kind: 'current'
         })
       }
     }
@@ -607,7 +651,8 @@ function matchFile(
         label: readable
           ? `Entity block (${entity?.title || block.entity_id}): ${block.block_key || block.id}`
           : 'Protected reference',
-        protected: !readable
+        protected: !readable,
+        kind: 'current'
       })
     }
   } else {
@@ -625,7 +670,8 @@ function matchFile(
           surface: 'map-image',
           recordId: String(map.id),
           label: `Map: ${map.title || map.id} (original image)`,
-          protected: false
+          protected: false,
+          kind: 'current'
         })
       }
     }
@@ -646,7 +692,8 @@ function matchFile(
           surface: 'image-overlay',
           recordId: String(row.id),
           label: `Image Overlay: ${row.name || row.id} (Map: ${map?.title || row.map_id})`,
-          protected: false
+          protected: false,
+          kind: 'current'
         })
       }
     }
@@ -662,7 +709,8 @@ function matchFile(
           surface: 'map-pin',
           recordId: String(row.id),
           label: `Pin: ${row.title || row.id} (Map: ${map?.title || row.map_id})`,
-          protected: false
+          protected: false,
+          kind: 'current'
         })
       }
     }
@@ -681,7 +729,8 @@ function matchFile(
           surface: 'timeline-event',
           recordId: String(row.id),
           label: readable ? `Timeline event: ${row.title || row.id}` : 'Protected reference',
-          protected: !readable
+          protected: !readable,
+          kind: 'current'
         })
       }
     }
@@ -697,7 +746,13 @@ function matchFile(
           surface: 'content-workspace',
           recordId: String(row.id),
           label: 'Used in a Content Workspace override',
-          protected: true
+          protected: true,
+          // A LIVE override -- genuinely current, even though it is not
+          // guaranteed to be the version currently rendered anywhere
+          // (trace doc §4's own framing: unscoped, "does ANY row
+          // reference this file"). Distinct from the history surface
+          // below, which can ONLY ever be a past, append-only copy.
+          kind: 'current'
         })
       }
     }
@@ -705,20 +760,40 @@ function matchFile(
     anyFailed = true
   }
 
+  // Unified Gallery Pass 2 (current vs. history-only usage, owner
+  // acceptance correction) -- the owner reported replaced artwork
+  // staying permanently "In use" purely because saved revision history
+  // referenced it, sometimes showing four identical "Used in a Content
+  // Workspace revision history" labels (one per matching row). Two
+  // corrections here, both approved: (1) `kind: 'history'`, so this
+  // surface alone never contributes to an 'in-use' status by itself
+  // (see the status computation in checkFilesUsageBatch below) -- a
+  // file referenced ONLY here is eligible for "History only" deletion
+  // with explicit acknowledgement, never silently blocked forever; (2)
+  // every matching row is counted, not pushed as its own place -- a
+  // single summarized place ("Referenced by N saved revisions") replaces
+  // what used to be N near-identical entries, per the task's own
+  // "group repeated historical matches into readable summaries"
+  // requirement. Revision rows are never read/written/deleted here --
+  // only counted.
   if (ctx.contentEntityRevisions.ok) {
+    let historyMatchCount = 0
     for (const row of ctx.contentEntityRevisions.data) {
       const refs = [
         ...findFileReferencesDeep(row?.diff, fileId),
         ...findFileReferencesDeep(row?.snapshot, fileId)
       ]
-      if (refs.length) {
-        places.push({
-          surface: 'content-workspace-history',
-          recordId: String(row.id),
-          label: 'Used in a Content Workspace revision history',
-          protected: true
-        })
-      }
+      if (refs.length) historyMatchCount += 1
+    }
+
+    if (historyMatchCount > 0) {
+      places.push({
+        surface: 'content-workspace-history',
+        recordId: 'content-workspace-history-group',
+        label: `Referenced by ${historyMatchCount} saved revision${historyMatchCount === 1 ? '' : 's'}`,
+        protected: true,
+        kind: 'history'
+      })
     }
   } else {
     anyFailed = true
@@ -731,7 +806,8 @@ function matchFile(
         surface: 'app-settings',
         recordId: String(row.id),
         label: 'Used as the platform background',
-        protected: true
+        protected: true,
+        kind: 'current'
       })
     }
   } else {
@@ -760,7 +836,25 @@ export async function checkFilesUsageBatch(
 
   for (const fileId of fileIds) {
     const { places, anyFailed } = matchFile(ctx, worldId, fileId, principal)
-    const status: FileUsageStatus = places.length ? 'in-use' : anyFailed ? 'unknown' : 'none'
+    const hasCurrent = places.some((place) => place.kind === 'current')
+    const hasHistory = places.some((place) => place.kind === 'history')
+
+    // Order matters: a CURRENT reference always wins regardless of what
+    // else is true ("current + historical usage remains blocked"); an
+    // incomplete scan (`anyFailed`) always reports 'unknown' before
+    // history-only is ever considered, even if every surface that DID
+    // complete found only history matches -- an incomplete scan can
+    // never be confident enough to call something "history only," since
+    // a surface that failed to report might have held a current
+    // reference this file never got to see.
+    const status: FileUsageStatus = hasCurrent
+      ? 'in-use'
+      : anyFailed
+        ? 'unknown'
+        : hasHistory
+          ? 'history-only'
+          : 'none'
+
     results.set(fileId, { status, places })
   }
 

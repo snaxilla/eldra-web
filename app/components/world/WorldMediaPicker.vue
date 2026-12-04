@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 // PAGE BACKGROUND PICKER UX CORRECTION -- this overlay previously had no
 // focus management of its own at all, which only became a visible
 // problem once it could be opened nested inside another dialog
@@ -23,20 +22,8 @@ import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 // standalone (its only other current context) -- there is no outer
 // FocusScope to pause, and loop/trapped are a correct default.
 import { FocusScope } from 'reka-ui'
-
-type MediaFile = {
-  id: string
-  title: string
-  filename: string
-  type: string
-  filesize: number
-  uploadedOn: string | null
-  modifiedOn?: string | null
-  width?: number | null
-  height?: number | null
-  description?: string
-  url: string
-}
+import { useMediaBrowser } from '~/composables/useMediaBrowser'
+import type { MediaFile } from '~/composables/useMediaBrowser'
 
 const props = withDefaults(defineProps<{
   open: boolean
@@ -53,47 +40,26 @@ const emit = defineEmits<{
   (e: 'select', file: MediaFile): void
 }>()
 
-const search = ref('')
-const files = ref<MediaFile[]>([])
-const loading = ref(false)
+function cleanText(value: any) {
+  return String(value || '').trim()
+}
+
+// Unified Gallery Pass 2, Section A -- this picker is a thin host on top
+// of the SAME useMediaBrowser composable the Gallery uses, now with
+// folder NAVIGATION (never management -- no New/Rename/Move controls
+// render here). `activeWorldId` is '' whenever the picker is closed,
+// which the composable's own `loadFiles`/`loadFolders` guards already
+// treat as "nothing to load" -- so a worldId change while the picker is
+// CLOSED causes zero requests (picker browsing must trigger zero work,
+// not just zero usage scans), and opening it (worldId flipping from ''
+// to the real id) is what actually triggers the first load, exactly like
+// this component's own previous `watch(() => props.open, ..., {immediate})`
+// did before this extraction.
+const activeWorldId = computed(() => (props.open ? cleanText(props.worldId) : ''))
+const browser = useMediaBrowser(activeWorldId)
+
 const uploadInput = ref<HTMLInputElement | null>(null)
-const uploading = ref(false)
-const error = ref('')
 const selectedFile = ref<MediaFile | null>(null)
-
-// Media Gallery Thumbnail Performance pass -- the grid requests the
-// `card` preset. `selectedFile.url` itself (the plain original) is NEVER
-// used for display here -- it is read only by `selectFile`'s own emit,
-// so "Use This Image"/double-click still return the original asset
-// reference unchanged, per that fix's own contract.
-//
-// Owner production acceptance follow-up -- the right-hand selected-image
-// side panel below used `selectedFile.url` DIRECTLY for its own preview
-// `<img>`, so merely clicking a card to preview it (not "using" it) still
-// downloaded the full original a second time -- confirmed as the exact
-// reported gap (clicking a ~146MB Caldera image left that panel blank/
-// slow). It now uses `thumbnailUrl()` too, the same derivative the grid
-// already uses, reusing the SAME `failedThumbnails`/`retryTokens` state
-// (keyed by file id) since both surfaces show the identical underlying
-// derivative for the same file -- a failure/retry in one place is
-// correctly a failure/retry for the other.
-const failedThumbnails = ref<Set<string>>(new Set())
-const retryTokens = ref<Record<string, number>>({})
-
-function thumbnailUrl(file: MediaFile) {
-  return buildCardThumbnailUrl(file.url, retryTokens.value[file.id])
-}
-
-function onThumbnailError(file: MediaFile) {
-  failedThumbnails.value = new Set(failedThumbnails.value).add(file.id)
-}
-
-function retryThumbnail(file: MediaFile) {
-  const next = new Set(failedThumbnails.value)
-  next.delete(file.id)
-  failedThumbnails.value = next
-  retryTokens.value = { ...retryTokens.value, [file.id]: Date.now() }
-}
 
 // Tracks which file id's side-panel preview has actually finished
 // loading. Compared against `selectedFile.id` (never set eagerly on
@@ -111,8 +77,6 @@ function onSidePreviewLoad(file: MediaFile) {
   sidePreviewLoadedId.value = file.id
 }
 
-let searchTimer: ReturnType<typeof setTimeout> | null = null
-
 const isOpen = computed({
   get: () => props.open,
   set: (value: boolean) => emit('update:open', value)
@@ -121,74 +85,42 @@ const isOpen = computed({
 function close() {
   isOpen.value = false
   selectedFile.value = null
-  error.value = ''
 }
 
-function cleanText(value: any) {
-  return String(value || '').trim()
+function pickFile(file: MediaFile) {
+  selectedFile.value = file
 }
 
-// Unified Gallery Pass 1 -- BEFORE this pass, opening this picker DID
-// indirectly trigger a full usage scan: `loadMedia` below calls the same
-// GET .../media listing endpoint media.vue uses, and that endpoint used
-// to run a full checkFilesUsageBatch scan inline on every call,
-// regardless of caller. This picker never DISPLAYED that usage data
-// (selecting artwork is not a deletion flow) -- it just paid the cost of
-// the scan as an unavoidable side effect of listing files at all.
-// AFTER this pass removed the inline scan from media.get.ts, opening
-// this picker performs ZERO usage scans. What did NOT change: this
-// picker never explicitly requested a scan of its own (it does not call
-// POST .../media/usage-batch, see media.vue's own runUsageBatch for the
-// surface that does), and still doesn't -- picking/previewing an image
-// here must never trigger a usage scan.
-async function loadMedia() {
-  const worldId = cleanText(props.worldId)
-  if (!worldId) return
+// Original selected file object/id is emitted unchanged -- browsing or
+// previewing never mutates it, and this is the ONLY place a 'select'
+// event is emitted (explicit "Use This Image" click, or a deliberate
+// double-click -- never a single click/highlight alone).
+function selectFile(file: MediaFile | null = selectedFile.value) {
+  if (!file) return
+  emit('select', file)
+  close()
+}
 
-  loading.value = true
-  error.value = ''
+async function onUploadSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
 
-  try {
-    const response: any = await $fetch(`/api/worlds/${worldId}/media`, {
-      query: {
-        search: search.value
-      }
-    })
+  if (!file) return
 
-    files.value = Array.isArray(response?.files) ? response.files : []
-  } catch (err: any) {
-    error.value =
-      err?.data?.statusMessage ||
-      err?.data?.message ||
-      err?.message ||
-      'Could not load media gallery.'
-    files.value = []
-  } finally {
-    loading.value = false
+  const uploaded = await browser.upload(file)
+
+  if (uploaded) {
+    const uploadedId = cleanText(uploaded?.id)
+    const found = uploadedId ? browser.files.value.find((item) => String(item.id) === uploadedId) : null
+    selectedFile.value = found || uploaded || null
   }
+
+  if (input) input.value = ''
 }
 
-watch(
-  () => props.open,
-  (value) => {
-    if (value) loadMedia()
-  },
-  { immediate: true }
-)
-
-watch(
-  () => props.worldId,
-  () => {
-    if (props.open) loadMedia()
-  }
-)
-
-watch(search, () => {
-  if (!props.open) return
-
-  if (searchTimer) clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => loadMedia(), 250)
-})
+function goToFolder(folderId: string) {
+  browser.folderScope.value = folderId
+}
 
 // Escape must close ONLY this dialog, never save, and never let an
 // outer dialog (e.g. Customize Page's own UModal) see the keystroke and
@@ -216,70 +148,7 @@ watch(
   }
 )
 
-function formatBytes(value: number) {
-  const bytes = Number(value || 0)
-  if (!bytes) return 'Unknown size'
-
-  const units = ['B', 'KB', 'MB', 'GB']
-  let size = bytes
-  let index = 0
-
-  while (size >= 1024 && index < units.length - 1) {
-    size /= 1024
-    index += 1
-  }
-
-  return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`
-}
-
-function pickFile(file: MediaFile) {
-  selectedFile.value = file
-}
-
-function selectFile(file: MediaFile | null = selectedFile.value) {
-  if (!file) return
-  emit('select', file)
-  close()
-}
-
-async function onUploadSelected(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-
-  if (!file) return
-
-  uploading.value = true
-  error.value = ''
-
-  try {
-    const form = new FormData()
-    form.append('file', file)
-    form.append('title', file.name)
-
-    const uploaded: any = await $fetch(`/api/worlds/${props.worldId}/media/upload`, {
-      method: 'POST',
-      body: form
-    })
-
-    await loadMedia()
-
-    const uploadedId = cleanText(uploaded?.id)
-    const found = uploadedId ? files.value.find((item) => String(item.id) === uploadedId) : null
-    selectedFile.value = found || uploaded || null
-  } catch (err: any) {
-    error.value =
-      err?.data?.statusMessage ||
-      err?.data?.message ||
-      err?.message ||
-      'Failed to upload image.'
-  } finally {
-    uploading.value = false
-    if (input) input.value = ''
-  }
-}
-
 onBeforeUnmount(() => {
-  if (searchTimer) clearTimeout(searchTimer)
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', onCaptureKeydown, { capture: true })
   }
@@ -323,10 +192,10 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="eldra-button rounded-none px-4 py-2 text-sm disabled:opacity-50"
-                :disabled="uploading"
+                :disabled="browser.uploading.value"
                 @click="uploadInput?.click()"
               >
-                {{ uploading ? 'Uploading...' : 'Upload' }}
+                {{ browser.uploading.value ? 'Uploading...' : 'Upload' }}
               </button>
 
               <button
@@ -339,11 +208,57 @@ onBeforeUnmount(() => {
             </div>
           </header>
 
+          <!-- Folder navigation ONLY -- no New/Rename/Move controls here
+               by design (see this file's own header comment). -->
+          <div class="flex flex-wrap items-center gap-1 border-b border-[rgba(201,164,90,0.16)] px-5 py-2 text-xs text-[#9f9278]">
+            <button
+              type="button"
+              class="rounded-none px-2 py-1 underline-offset-2 hover:underline"
+              :class="browser.folderScope.value === 'all' ? 'text-[#fff7df]' : ''"
+              @click="browser.folderScope.value = 'all'"
+            >
+              All Media
+            </button>
+            <span>/</span>
+            <button
+              type="button"
+              class="rounded-none px-2 py-1 underline-offset-2 hover:underline"
+              :class="browser.folderScope.value === 'unfiled' ? 'text-[#fff7df]' : ''"
+              @click="browser.folderScope.value = 'unfiled'"
+            >
+              Unfiled
+            </button>
+            <template v-for="crumb in browser.breadcrumbs.value" :key="crumb.id">
+              <span>/</span>
+              <button
+                type="button"
+                class="rounded-none px-2 py-1 underline-offset-2 hover:underline"
+                :class="browser.folderScope.value === crumb.id ? 'text-[#fff7df]' : ''"
+                @click="goToFolder(crumb.id)"
+              >
+                {{ crumb.name }}
+              </button>
+            </template>
+
+            <template v-if="browser.childFolders.value.length">
+              <span class="px-1 text-[#6b6450]">|</span>
+              <button
+                v-for="folder in browser.childFolders.value"
+                :key="folder.id"
+                type="button"
+                class="rounded-none px-2 py-1 underline-offset-2 hover:underline"
+                @click="goToFolder(folder.id)"
+              >
+                {{ folder.name }}
+              </button>
+            </template>
+          </div>
+
           <div class="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[minmax(0,1fr)_320px]">
             <main class="min-h-0 overflow-y-auto p-5">
               <div class="mb-4 flex gap-2">
                 <input
-                  v-model="search"
+                  v-model="browser.search.value"
                   type="search"
                   placeholder="Search images..."
                   class="eldra-input w-full rounded-none px-4 py-3 text-sm"
@@ -352,28 +267,28 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="eldra-button rounded-none px-4 py-3 text-sm"
-                  @click="loadMedia"
+                  @click="browser.refresh()"
                 >
                   Refresh
                 </button>
               </div>
 
               <div
-                v-if="error"
+                v-if="browser.error.value"
                 class="mb-4 rounded-none border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200"
               >
-                {{ error }}
+                {{ browser.error.value }}
               </div>
 
               <div
-                v-if="loading"
+                v-if="browser.loading.value"
                 class="eldra-codex-soft rounded-none border border-[rgba(201,164,90,0.18)] p-8 text-center text-[#d8ceb8]"
               >
                 Loading images...
               </div>
 
               <div
-                v-else-if="!files.length"
+                v-else-if="!browser.files.value.length"
                 class="eldra-codex-soft rounded-none border border-[rgba(201,164,90,0.18)] p-8 text-center"
               >
                 <div class="text-lg font-semibold text-white">No images found</div>
@@ -382,7 +297,7 @@ onBeforeUnmount(() => {
 
               <div v-else class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 <button
-                  v-for="file in files"
+                  v-for="file in browser.files.value"
                   :key="file.id"
                   type="button"
                   class="group overflow-hidden rounded-none border text-left transition"
@@ -392,23 +307,23 @@ onBeforeUnmount(() => {
                   @click="pickFile(file)"
                   @dblclick="selectFile(file)"
                 >
-                  <div v-if="failedThumbnails.has(file.id)" class="flex aspect-[4/3] w-full flex-col items-center justify-center gap-2 bg-black/30 px-3 text-center">
+                  <div v-if="browser.failedThumbnails.value.has(file.id)" class="flex aspect-[4/3] w-full flex-col items-center justify-center gap-2 bg-black/30 px-3 text-center">
                     <span class="text-[11px] uppercase tracking-wide text-[#9f9278]">Preview unavailable</span>
                     <button
                       type="button"
                       class="eldra-button rounded-none px-2 py-1 text-[11px]"
-                      @click.stop="retryThumbnail(file)"
+                      @click.stop="browser.retryThumbnail(file)"
                     >
                       Retry
                     </button>
                   </div>
                   <img
                     v-else
-                    :src="thumbnailUrl(file)"
+                    :src="browser.thumbnailUrl(file)"
                     :alt="file.title || file.filename"
                     loading="lazy"
                     class="aspect-[4/3] w-full object-cover transition duration-200 group-hover:scale-[1.02]"
-                    @error="onThumbnailError(file)"
+                    @error="browser.onThumbnailError(file)"
                   >
 
                   <div class="border-t border-[rgba(201,164,90,0.18)] p-3">
@@ -421,20 +336,31 @@ onBeforeUnmount(() => {
                   </div>
                 </button>
               </div>
+
+              <div v-if="browser.hasMore.value" class="mt-4 text-center">
+                <button
+                  type="button"
+                  class="eldra-button rounded-none px-5 py-2 text-xs disabled:opacity-50"
+                  :disabled="browser.loadingMore.value"
+                  @click="browser.loadMore()"
+                >
+                  {{ browser.loadingMore.value ? 'Loading...' : 'Load More' }}
+                </button>
+              </div>
             </main>
 
             <aside class="min-h-0 border-t border-[rgba(201,164,90,0.22)] bg-black/20 p-5 md:border-l md:border-t-0">
               <template v-if="selectedFile">
                 <div class="eldra-image-frame relative h-72 overflow-hidden rounded-none border bg-black/20">
                   <div
-                    v-if="failedThumbnails.has(selectedFile.id)"
+                    v-if="browser.failedThumbnails.value.has(selectedFile.id)"
                     class="flex h-full flex-col items-center justify-center gap-2 px-3 text-center"
                   >
                     <span class="text-[11px] uppercase tracking-wide text-[#9f9278]">Preview unavailable</span>
                     <button
                       type="button"
                       class="eldra-button rounded-none px-2 py-1 text-[11px]"
-                      @click="retryThumbnail(selectedFile)"
+                      @click="browser.retryThumbnail(selectedFile)"
                     >
                       Retry
                     </button>
@@ -448,12 +374,12 @@ onBeforeUnmount(() => {
                     </div>
                     <img
                       :key="selectedFile.id"
-                      :src="thumbnailUrl(selectedFile)"
+                      :src="browser.thumbnailUrl(selectedFile)"
                       :alt="selectedFile.title || selectedFile.filename"
                       class="h-full w-full object-contain transition-opacity duration-150"
                       :class="sidePreviewLoadedId === selectedFile.id ? 'opacity-100' : 'opacity-0'"
                       @load="onSidePreviewLoad(selectedFile)"
-                      @error="onThumbnailError(selectedFile)"
+                      @error="browser.onThumbnailError(selectedFile)"
                     >
                   </template>
                 </div>
@@ -469,7 +395,7 @@ onBeforeUnmount(() => {
 
                 <div class="mt-4 grid gap-2 text-xs text-[#9f9278]">
                   <div>{{ selectedFile.type || 'image' }}</div>
-                  <div>{{ formatBytes(selectedFile.filesize) }}</div>
+                  <div>{{ browser.formatBytes(selectedFile.filesize) }}</div>
                   <div v-if="selectedFile.width || selectedFile.height">
                     {{ selectedFile.width || '?' }} × {{ selectedFile.height || '?' }}
                   </div>

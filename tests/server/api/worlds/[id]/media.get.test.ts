@@ -190,6 +190,185 @@ describe('GET /api/worlds/:id/media', () => {
   })
 })
 
+describe('GET /api/worlds/:id/media -- Unified Gallery Pass 2: folder scoping', () => {
+  it('omitting `folder` (All Media) applies no folder_ref filter at all', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6')))
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.filter).not.toHaveProperty('folder_ref')
+  })
+
+  it('folder=all behaves identically to omitting it', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6'), { folder: 'all' }))
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.filter).not.toHaveProperty('folder_ref')
+  })
+
+  it('folder=unfiled filters to files with no folder at all, not a specific folder id', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6'), { folder: 'unfiled' }))
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.filter?.folder_ref).toEqual({ _null: true })
+  })
+
+  it('a specific folder id scopes to files directly inside that folder, non-recursively', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6'), { folder: '42' }))
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.filter?.folder_ref).toEqual({ _eq: 42 })
+  })
+
+  it('search within a folder view still scopes by folder_ref alongside the search terms', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6'), { folder: '42', search: 'sword' }))
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.filter?.folder_ref).toEqual({ _eq: 42 })
+    expect(call?.[1]?.query?.filter?._or).toBeDefined()
+  })
+})
+
+describe('GET /api/worlds/:id/media -- Unified Gallery Pass 2: pagination', () => {
+  it('uses a fixed, deterministic sort (uploaded_on desc, then id) -- never a client-controlled limit', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6')))
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.sort).toBe('-uploaded_on,id')
+    expect(call?.[1]?.query?.limit).toBeGreaterThan(0)
+    expect(call?.[1]?.query?.offset).toBe(0)
+  })
+
+  it('forwards a client-supplied offset for "Load More"', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6'), { offset: '60' }))
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.offset).toBe(60)
+  })
+
+  it('clamps a negative or non-numeric offset to zero rather than forwarding it to Directus', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6'), { offset: '-5' }))
+    let call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.offset).toBe(0)
+
+    directusServiceRequestMock.mockClear()
+    await handler(fakeEvent('6', adminPrincipal('6'), { offset: 'not-a-number' }))
+    call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.offset).toBe(0)
+  })
+
+  it('hasMore is true when a full page comes back, and nextOffset accounts for the page just returned', async () => {
+    const limit = 60
+    mockFilesResponse({ data: Array.from({ length: limit }, (_, i) => ({ id: `file-${i}`, title: `F${i}` })) })
+
+    const result = await handler(fakeEvent('6', adminPrincipal('6')))
+
+    expect(result.hasMore).toBe(true)
+    expect(result.nextOffset).toBe(limit)
+  })
+
+  it('hasMore is false when a short page comes back -- the only confident "nothing more" signal', async () => {
+    mockFilesResponse({ data: [{ id: 'file-1', title: 'Only one' }] })
+
+    const result = await handler(fakeEvent('6', adminPrincipal('6')))
+
+    expect(result.hasMore).toBe(false)
+  })
+
+  // Boundary review correction -- the original clamp (`Math.min(offset,
+  // MAX_OFFSET)`) silently re-queried the SAME page forever once a
+  // client's own nextOffset first exceeded MAX_OFFSET: hasMore stayed
+  // true (a full page kept coming back), so nothing ever signaled that
+  // paging had actually stopped making progress, and every file beyond
+  // that point became permanently unreachable. Fixed: an offset beyond
+  // MAX_OFFSET is rejected outright with an explicit `limitReached` flag
+  // and hasMore forced false, never clamped-and-reused.
+  it('an offset beyond MAX_OFFSET returns an explicit limitReached state instead of clamping and re-serving an earlier page', async () => {
+    const result = await handler(fakeEvent('6', adminPrincipal('6'), { offset: '10000001' }))
+
+    expect(result.limitReached).toBe(true)
+    expect(result.hasMore).toBe(false)
+    expect(result.files).toEqual([])
+    // No Directus call at all -- a clamp-and-retry would have queried an
+    // EARLIER offset than the client asked for, which is worse than no
+    // query (silently returning data from a different page than requested).
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  it('an offset exactly at MAX_OFFSET is still a normal, valid page request', async () => {
+    await handler(fakeEvent('6', adminPrincipal('6'), { offset: '10000000' }))
+
+    const call = directusServiceRequestMock.mock.calls.find(([path]) => path === '/files')
+    expect(call?.[1]?.query?.offset).toBe(10000000)
+  })
+})
+
+describe('GET /api/worlds/:id/media -- Unified Gallery Pass 2 boundary review: pre-migration compatibility', () => {
+  // `directus_files.folder_ref` does not exist until
+  // scripts/directus/create-media-folders-schema.mjs has been run against
+  // a given Directus instance (CLAUDE.md's Deployment Checklist -- schema
+  // migration is a manual, separate step from deploying this code). These
+  // tests simulate that window: the FIRST `/files` call (which always asks
+  // for folder_ref) fails, exactly as an un-migrated Directus would reject
+  // a request referencing an unknown field.
+  function mockFolderRefUnavailable(successRows: any[] = []) {
+    let call = 0
+    directusServiceRequestMock.mockImplementation(async (path: string, options: any) => {
+      if (path !== '/files') return { data: [] }
+      call += 1
+      if (call === 1) {
+        const err: any = new Error('Forbidden')
+        err.statusCode = 403
+        err.data = { errors: [{ message: 'You don\'t have permission to access this.', extensions: { code: 'FORBIDDEN' } }] }
+        throw err
+      }
+      // Second attempt (fields without folder_ref) succeeds.
+      expect(options?.query?.fields).not.toMatch(/folder_ref/)
+      return { data: successRows }
+    })
+  }
+
+  it('an ordinary "All Media" listing retries without folder_ref and still returns files (pre-migration)', async () => {
+    mockFolderRefUnavailable([{ id: 'file-1', title: 'Shortsword' }])
+
+    const result = await handler(fakeEvent('6', adminPrincipal('6')))
+
+    expect(result.files.map((f: any) => f.id)).toEqual(['file-1'])
+    // Every file is reported Unfiled -- the only honest answer when the
+    // folder system's own field cannot be queried at all yet.
+    expect(result.files[0].folderId).toBeNull()
+
+    const filesCalls = directusServiceRequestMock.mock.calls.filter(([path]) => path === '/files')
+    expect(filesCalls).toHaveLength(2)
+    expect(filesCalls[0][1].query.fields).toMatch(/folder_ref/)
+    expect(filesCalls[1][1].query.fields).not.toMatch(/folder_ref/)
+  })
+
+  it('a folder-scoped request (unfiled/specific folder) does NOT retry -- that is a new capability allowed to fail loudly pre-migration', async () => {
+    mockFolderRefUnavailable()
+
+    await expect(handler(fakeEvent('6', adminPrincipal('6'), { folder: 'unfiled' }))).rejects.toThrow()
+
+    const filesCalls = directusServiceRequestMock.mock.calls.filter(([path]) => path === '/files')
+    expect(filesCalls).toHaveLength(1)
+  })
+
+  it('a failure unrelated to folder_ref (the retry also fails) is rethrown, never mislabeled as "schema absent"', async () => {
+    directusServiceRequestMock.mockImplementation(async (path: string) => {
+      if (path !== '/files') return { data: [] }
+      const err: any = new Error('Forbidden')
+      err.statusCode = 403
+      throw err
+    })
+
+    await expect(handler(fakeEvent('6', adminPrincipal('6')))).rejects.toMatchObject({ statusCode: 403 })
+
+    // Both attempts were made (with and without folder_ref) -- the retry
+    // genuinely happened, it just didn't help, so the real error surfaces.
+    const filesCalls = directusServiceRequestMock.mock.calls.filter(([path]) => path === '/files')
+    expect(filesCalls).toHaveLength(2)
+  })
+})
+
 describe('GET /api/worlds/:id/media -- Unified Gallery Pass 1: zero usage scans on listing', () => {
   it('never attaches usage to a returned file -- usage is a separate, caller-initiated concern now', async () => {
     mockFilesResponse({

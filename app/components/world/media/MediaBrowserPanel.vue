@@ -34,8 +34,20 @@ const props = withDefaults(defineProps<{
   title: string
   description?: string
   modelValue: MediaFile | null
+  // Manager-only presentation preferences (persisted by the host page,
+  // see media.vue's own localStorage-backed useState pair). Picker never
+  // passes these, so it stays pinned to the original grid/comfortable
+  // look regardless of whatever the Manager's owner has saved -- purely
+  // a CSS/layout concern, deliberately never touched by `browser.*`'s own
+  // fetch/usage-scan watchers (those only react to worldId/folderScope/
+  // search, see useMediaBrowser.ts), so switching either one can never
+  // refetch files or start a usage scan.
+  viewMode?: 'grid' | 'list'
+  thumbnailSize?: 'compact' | 'comfortable'
 }>(), {
-  description: ''
+  description: '',
+  viewMode: 'grid',
+  thumbnailSize: 'comfortable'
 })
 
 const emit = defineEmits<{
@@ -160,6 +172,14 @@ const searchValue = computed({
     props.browser.search.value = value
   }
 })
+
+// Pure presentation, derived from the viewMode/thumbnailSize props above --
+// no data/fetch implications, see those props' own comment.
+const gridColsClass = computed(() => (props.thumbnailSize === 'compact'
+  ? 'grid-cols-3 gap-2 sm:grid-cols-4 xl:grid-cols-6'
+  : 'grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4'))
+
+const listThumbSizeClass = computed(() => (props.thumbnailSize === 'compact' ? 'h-10 w-10' : 'h-14 w-14'))
 
 const mobileFoldersOpen = ref(false)
 const mobileDetailsOpen = ref(false)
@@ -328,7 +348,52 @@ watch(() => props.modelValue, (file) => {
           <p class="mt-2 text-sm text-[#9f9278]">Upload an image to add it here.</p>
         </div>
 
-        <div v-else class="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
+        <!-- List view -- Manager-only (viewMode defaults to 'grid', which
+             the Picker never overrides, see the prop's own comment). Same
+             selection/activate contract as the grid below, just rows
+             instead of cards. -->
+        <div v-else-if="viewMode === 'list'" class="divide-y divide-[rgba(201,164,90,0.14)] border border-[rgba(201,164,90,0.18)]">
+          <button
+            v-for="file in browser.files.value"
+            :key="file.id"
+            type="button"
+            class="flex w-full items-center gap-3 px-3 py-2 text-left transition"
+            :class="modelValue?.id === file.id
+              ? 'bg-[rgba(201,164,90,0.14)]'
+              : 'bg-[rgba(20,17,12,0.62)] hover:bg-[rgba(201,164,90,0.10)]'"
+            @click="selectFile(file)"
+            @dblclick="emit('activate', file)"
+          >
+            <div
+              v-if="browser.failedThumbnails.value.has(file.id)"
+              class="flex flex-none items-center justify-center bg-black/30 text-[9px] uppercase tracking-wide text-[#9f9278]"
+              :class="listThumbSizeClass"
+            >
+              N/A
+            </div>
+            <img
+              v-else
+              :src="browser.thumbnailUrl(file)"
+              :alt="file.title || file.filename"
+              loading="lazy"
+              class="flex-none rounded-none object-cover"
+              :class="listThumbSizeClass"
+              @error="browser.onThumbnailError(file)"
+            >
+
+            <div class="min-w-0 flex-1">
+              <div class="truncate text-sm font-semibold text-[#fff7df]">
+                {{ file.title || file.filename || file.id }}
+              </div>
+              <div class="truncate text-xs text-[#9f9278]">{{ file.filename }}</div>
+            </div>
+
+            <div class="flex-none text-xs text-[#9f9278]">{{ browser.formatBytes(file.filesize) }}</div>
+          </button>
+        </div>
+
+        <!-- Grid view -- the original (and still default) layout. -->
+        <div v-else class="grid" :class="gridColsClass">
           <button
             v-for="file in browser.files.value"
             :key="file.id"

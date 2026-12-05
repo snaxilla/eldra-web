@@ -561,25 +561,6 @@ watch(showBackgroundActive, (active) => {
         <UIcon name="i-lucide-menu" class="h-5 w-5" />
       </button>
 
-      <!-- Show Background toggle: shell-owned (like the hamburger above)
-           so it works identically on every page that has a backdrop,
-           with no per-page wiring. Hidden while the mobile drawer is
-           open for the same reason the hamburger is -- avoids ever
-           sharing the same corner as the drawer's own close affordance. -->
-      <button
-        v-if="canShowBackground && !mobileDrawerOpen"
-        type="button"
-        data-show-background-toggle
-        class="fixed right-3 z-[90] inline-flex h-11 items-center gap-2 rounded-none border border-eldra-accent/32 bg-eldra-panel/86 px-3 text-xs font-semibold uppercase tracking-[0.12em] text-eldra-text shadow-[0_8px_24px_rgba(0,0,0,0.4)] backdrop-blur transition hover:border-eldra-accent/55"
-        style="top: calc(0.75rem + env(safe-area-inset-top));"
-        :aria-pressed="showBackgroundActive"
-        :aria-label="showBackgroundActive ? 'Restore page content' : 'Show background artwork'"
-        @click="toggleShowBackground"
-      >
-        <UIcon :name="showBackgroundActive ? 'i-lucide-panel-left-open' : 'i-lucide-image'" class="h-4 w-4" />
-        <span>{{ showBackgroundActive ? 'Restore Content' : 'Show Background' }}</span>
-      </button>
-
       <div class="min-w-0 overflow-hidden relative" :class="mapInsetClass">
         <div
           class="relative h-full w-full overflow-hidden motion-safe:transition-opacity motion-safe:duration-300 motion-reduce:transition-none"
@@ -589,6 +570,35 @@ watch(showBackgroundActive, (active) => {
         >
           <slot />
         </div>
+
+        <!-- Show Background toggle: lives as a sibling of the content it
+             hides (never inside it), so it stays visible/clickable in BOTH
+             states even while the content above gets opacity-0/inert.
+             Positioned relative to this content column itself (not
+             `fixed` to the viewport, unlike the hamburger) so "just right
+             of the sidebar" holds automatically whether the sidebar is
+             expanded, collapsed, or off-canvas below `md` -- this column's
+             own left edge IS wherever the sidebar ends, with no separate
+             width calculation needed. Floating, icon-only, bottom-left --
+             last-pass relocation from the original top-right text+icon
+             control (shell-owned, like the hamburger, so it still works
+             identically on every page with a backdrop, no per-page
+             wiring). Hidden while the mobile drawer is open, same reason
+             the hamburger is -- avoids sharing a corner with the drawer's
+             own close affordance. -->
+        <button
+          v-if="canShowBackground && !mobileDrawerOpen"
+          type="button"
+          data-show-background-toggle
+          class="absolute z-[90] inline-flex h-11 w-11 items-center justify-center rounded-none border border-eldra-accent/32 bg-eldra-panel/86 text-eldra-text shadow-[0_8px_24px_rgba(0,0,0,0.4)] backdrop-blur transition hover:border-eldra-accent/55 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright"
+          style="bottom: calc(0.75rem + env(safe-area-inset-bottom)); left: calc(0.75rem + env(safe-area-inset-left));"
+          :aria-pressed="showBackgroundActive"
+          :aria-label="showBackgroundActive ? 'Restore content' : 'Show background'"
+          :title="showBackgroundActive ? 'Restore content' : 'Show background'"
+          @click="toggleShowBackground"
+        >
+          <UIcon :name="showBackgroundActive ? 'i-lucide-eye-off' : 'i-lucide-eye'" class="h-5 w-5" />
+        </button>
       </div>
     </div>
 

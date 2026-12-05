@@ -70,6 +70,36 @@ const deleteSuccess = ref('')
 const selectedFile = ref<MediaFile | null>(null)
 const lightboxOpen = ref(false)
 
+// Media Manager views + background toggle (last pass) -- Manager-only
+// view/thumbnail-size preferences, persisted via this repo's established
+// browser-preference pattern (see AppSidebar.vue's `eldra-sidebar-collapsed`:
+// useState + an import.meta.client-guarded onMounted read + a watch-to-write).
+// Deliberately NOT part of useMediaBrowser's own state -- that composable's
+// watchers only react to worldId/folderScope/search (loadFolders/refresh),
+// so neither preference can ever retrigger a file fetch or a usage scan;
+// they're pure presentation props passed straight through to
+// MediaBrowserPanel, which the Picker never sets, so it is unaffected.
+const viewMode = useState<'grid' | 'list'>('eldra-media-manager-view-mode', () => 'grid')
+const thumbnailSize = useState<'compact' | 'comfortable'>('eldra-media-manager-thumbnail-size', () => 'comfortable')
+
+if (import.meta.client) {
+  onMounted(() => {
+    const savedView = localStorage.getItem('eldra-media-manager-view-mode')
+    if (savedView === 'grid' || savedView === 'list') viewMode.value = savedView
+
+    const savedSize = localStorage.getItem('eldra-media-manager-thumbnail-size')
+    if (savedSize === 'compact' || savedSize === 'comfortable') thumbnailSize.value = savedSize
+  })
+
+  watch(viewMode, (value) => {
+    localStorage.setItem('eldra-media-manager-view-mode', value)
+  })
+
+  watch(thumbnailSize, (value) => {
+    localStorage.setItem('eldra-media-manager-thumbnail-size', value)
+  })
+}
+
 watch(worldId, () => {
   selectedFile.value = null
   lightboxOpen.value = false
@@ -307,9 +337,69 @@ const deleteDialog = useMediaDeleteDialog<MediaFile>(worldId, {
         mode="manager"
         title="Media Gallery"
         description="Upload, organize, preview, copy, and delete Directus images used by this world."
+        :view-mode="viewMode"
+        :thumbnail-size="thumbnailSize"
         @activate="onActivate"
       >
         <template #toolbar-extra>
+          <div
+            class="flex items-center gap-0.5 rounded-none border border-[rgba(201,164,90,0.24)]"
+            role="group"
+            aria-label="View"
+          >
+            <button
+              type="button"
+              class="px-3 py-2 text-xs transition"
+              :class="viewMode === 'grid' ? 'bg-[rgba(201,164,90,0.18)] text-white' : 'text-[#9f9278] hover:text-white'"
+              :aria-pressed="viewMode === 'grid'"
+              aria-label="Grid view"
+              title="Grid view"
+              @click="viewMode = 'grid'"
+            >
+              <UIcon name="i-lucide-grid-3x3" class="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              class="px-3 py-2 text-xs transition"
+              :class="viewMode === 'list' ? 'bg-[rgba(201,164,90,0.18)] text-white' : 'text-[#9f9278] hover:text-white'"
+              :aria-pressed="viewMode === 'list'"
+              aria-label="List view"
+              title="List view"
+              @click="viewMode = 'list'"
+            >
+              <UIcon name="i-lucide-list" class="h-4 w-4" />
+            </button>
+          </div>
+
+          <div
+            class="flex items-center gap-0.5 rounded-none border border-[rgba(201,164,90,0.24)]"
+            role="group"
+            aria-label="Thumbnail size"
+          >
+            <button
+              type="button"
+              class="px-3 py-2 text-xs transition"
+              :class="thumbnailSize === 'compact' ? 'bg-[rgba(201,164,90,0.18)] text-white' : 'text-[#9f9278] hover:text-white'"
+              :aria-pressed="thumbnailSize === 'compact'"
+              aria-label="Compact thumbnails"
+              title="Compact thumbnails"
+              @click="thumbnailSize = 'compact'"
+            >
+              Compact
+            </button>
+            <button
+              type="button"
+              class="px-3 py-2 text-xs transition"
+              :class="thumbnailSize === 'comfortable' ? 'bg-[rgba(201,164,90,0.18)] text-white' : 'text-[#9f9278] hover:text-white'"
+              :aria-pressed="thumbnailSize === 'comfortable'"
+              aria-label="Comfortable thumbnails"
+              title="Comfortable thumbnails"
+              @click="thumbnailSize = 'comfortable'"
+            >
+              Comfortable
+            </button>
+          </div>
+
           <button
             type="button"
             class="rounded-none border border-[rgba(201,164,90,0.24)] px-4 py-2 text-sm text-[#d8ceb8] transition hover:bg-[rgba(201,164,90,0.10)] hover:text-white"

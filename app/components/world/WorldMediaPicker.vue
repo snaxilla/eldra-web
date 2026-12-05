@@ -30,6 +30,7 @@
 // nested-modal Teleport/FocusScope/Escape-capture behavior above, which
 // is specific to being a modal overlay, not shared browsing UI.
 import { FocusScope } from 'reka-ui'
+import MediaBrowserPanel from '~/components/world/media/MediaBrowserPanel.vue'
 import { useMediaBrowser } from '~/composables/useMediaBrowser'
 import type { MediaFile } from '~/composables/useMediaBrowser'
 

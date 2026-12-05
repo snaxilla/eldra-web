@@ -24,6 +24,7 @@
 //     navigation itself.
 //   - Upload IS shared here (both modes allow it identically today), via
 //     `browser.upload` directly.
+import MediaFolderTreeItem from '~/components/world/media/MediaFolderTreeItem.vue'
 import type { MediaFile, MediaFolder, useMediaBrowser } from '~/composables/useMediaBrowser'
 
 type Browser = ReturnType<typeof useMediaBrowser>
@@ -44,18 +45,29 @@ const props = withDefaults(defineProps<{
   // refetch files or start a usage scan.
   viewMode?: 'grid' | 'list'
   thumbnailSize?: 'compact' | 'comfortable'
+  // Multi-select -- Manager-only (see the `mode === 'manager'` guard on
+  // the checkbox markup below). Picker never passes this prop, so it
+  // never renders a checkbox and this default is never consulted there.
+  // The host (media.vue) owns the actual Set, not this component, so it
+  // can clear it on World/folder/search changes without this panel
+  // needing to know why -- same ownership split as viewMode/thumbnailSize.
+  selectedIds?: Set<string>
 }>(), {
   description: '',
   viewMode: 'grid',
-  thumbnailSize: 'comfortable'
+  thumbnailSize: 'comfortable',
+  selectedIds: () => new Set()
 })
 
 const emit = defineEmits<{
   (e: 'update:modelValue', file: MediaFile | null): void
-  // Double-click (or Enter) on a grid card -- Picker treats this as an
-  // immediate "use this image" confirmation (its existing contract,
-  // preserved); Manager treats it as "open the full-size preview."
-  (e: 'activate', file: MediaFile): void
+  // 'activate': double-click (or Enter) on a grid card -- Picker treats
+  // this as an immediate "use this image" confirmation (its existing
+  // contract, preserved); Manager treats it as "open the full-size
+  // preview." 'toggle-select': Manager-only checkbox toggle -- reports
+  // which file changed; the host decides how to mutate its own
+  // selection Set.
+  (e: 'activate' | 'toggle-select', file: MediaFile): void
 }>()
 
 const uploadInput = ref<HTMLInputElement | null>(null)
@@ -353,83 +365,129 @@ watch(() => props.modelValue, (file) => {
              selection/activate contract as the grid below, just rows
              instead of cards. -->
         <div v-else-if="viewMode === 'list'" class="divide-y divide-[rgba(201,164,90,0.14)] border border-[rgba(201,164,90,0.18)]">
-          <button
+          <div
             v-for="file in browser.files.value"
             :key="file.id"
-            type="button"
-            class="flex w-full items-center gap-3 px-3 py-2 text-left transition"
+            class="flex w-full items-center gap-3 px-3 py-2 transition"
             :class="modelValue?.id === file.id
               ? 'bg-[rgba(201,164,90,0.14)]'
               : 'bg-[rgba(20,17,12,0.62)] hover:bg-[rgba(201,164,90,0.10)]'"
-            @click="selectFile(file)"
-            @dblclick="emit('activate', file)"
           >
-            <div
-              v-if="browser.failedThumbnails.value.has(file.id)"
-              class="flex flex-none items-center justify-center bg-black/30 text-[9px] uppercase tracking-wide text-[#9f9278]"
-              :class="listThumbSizeClass"
+            <!-- Multi-select checkbox -- Manager only, see `selectedIds`
+                 prop comment. A sibling of the activation button below,
+                 not nested inside it, so toggling it never also selects/
+                 previews the file. -->
+            <label
+              v-if="mode === 'manager'"
+              class="flex h-5 w-5 flex-none cursor-pointer items-center justify-center"
+              @click.stop
             >
-              N/A
-            </div>
-            <img
-              v-else
-              :src="browser.thumbnailUrl(file)"
-              :alt="file.title || file.filename"
-              loading="lazy"
-              class="flex-none rounded-none object-cover"
-              :class="listThumbSizeClass"
-              @error="browser.onThumbnailError(file)"
-            >
+              <input
+                type="checkbox"
+                class="h-3.5 w-3.5"
+                :checked="selectedIds.has(file.id)"
+                :aria-label="`Select ${file.title || file.filename || file.id}`"
+                @click.stop
+                @change="emit('toggle-select', file)"
+              >
+            </label>
 
-            <div class="min-w-0 flex-1">
-              <div class="truncate text-sm font-semibold text-[#fff7df]">
-                {{ file.title || file.filename || file.id }}
+            <button
+              type="button"
+              class="flex min-w-0 flex-1 items-center gap-3 text-left"
+              @click="selectFile(file)"
+              @dblclick="emit('activate', file)"
+            >
+              <div
+                v-if="browser.failedThumbnails.value.has(file.id)"
+                class="flex flex-none items-center justify-center bg-black/30 text-[9px] uppercase tracking-wide text-[#9f9278]"
+                :class="listThumbSizeClass"
+              >
+                N/A
               </div>
-              <div class="truncate text-xs text-[#9f9278]">{{ file.filename }}</div>
-            </div>
+              <img
+                v-else
+                :src="browser.thumbnailUrl(file)"
+                :alt="file.title || file.filename"
+                loading="lazy"
+                class="flex-none rounded-none object-cover"
+                :class="listThumbSizeClass"
+                @error="browser.onThumbnailError(file)"
+              >
 
-            <div class="flex-none text-xs text-[#9f9278]">{{ browser.formatBytes(file.filesize) }}</div>
-          </button>
+              <div class="min-w-0 flex-1">
+                <div class="truncate text-sm font-semibold text-[#fff7df]">
+                  {{ file.title || file.filename || file.id }}
+                </div>
+                <div class="truncate text-xs text-[#9f9278]">{{ file.filename }}</div>
+              </div>
+
+              <div class="flex-none text-xs text-[#9f9278]">{{ browser.formatBytes(file.filesize) }}</div>
+            </button>
+          </div>
         </div>
 
         <!-- Grid view -- the original (and still default) layout. -->
         <div v-else class="grid" :class="gridColsClass">
-          <button
+          <div
             v-for="file in browser.files.value"
             :key="file.id"
-            type="button"
-            class="group overflow-hidden rounded-none border text-left transition"
+            class="group relative overflow-hidden rounded-none border transition"
             :class="modelValue?.id === file.id
               ? 'border-[rgba(251,191,36,0.8)] bg-[rgba(201,164,90,0.14)]'
               : 'border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.62)] hover:border-[rgba(201,164,90,0.48)] hover:bg-[rgba(201,164,90,0.10)]'"
-            @click="selectFile(file)"
-            @dblclick="emit('activate', file)"
           >
-            <div v-if="browser.failedThumbnails.value.has(file.id)" class="flex aspect-square w-full flex-col items-center justify-center gap-2 bg-black/30 px-3 text-center">
-              <span class="text-[11px] uppercase tracking-wide text-[#9f9278]">Preview unavailable</span>
-              <button
-                type="button"
-                class="eldra-button rounded-none px-2 py-1 text-[11px]"
-                @click.stop="browser.retryThumbnail(file)"
-              >
-                Retry
-              </button>
-            </div>
-            <img
-              v-else
-              :src="browser.thumbnailUrl(file)"
-              :alt="file.title || file.filename"
-              loading="lazy"
-              class="aspect-square w-full object-cover transition duration-200 group-hover:scale-[1.02]"
-              @error="browser.onThumbnailError(file)"
+            <!-- Multi-select checkbox -- Manager only, see `selectedIds`
+                 prop comment. A sibling of the activation button below,
+                 not nested inside it, so toggling it never also selects/
+                 previews the file. -->
+            <label
+              v-if="mode === 'manager'"
+              class="absolute left-1.5 top-1.5 z-10 flex h-6 w-6 cursor-pointer items-center justify-center rounded-none border border-white/40 bg-black/70"
+              @click.stop
             >
+              <input
+                type="checkbox"
+                class="h-3.5 w-3.5"
+                :checked="selectedIds.has(file.id)"
+                :aria-label="`Select ${file.title || file.filename || file.id}`"
+                @click.stop
+                @change="emit('toggle-select', file)"
+              >
+            </label>
 
-            <div class="border-t border-[rgba(201,164,90,0.18)] p-2">
-              <div class="truncate text-xs font-semibold text-[#fff7df]">
-                {{ file.title || file.filename || file.id }}
+            <button
+              type="button"
+              class="block w-full text-left"
+              @click="selectFile(file)"
+              @dblclick="emit('activate', file)"
+            >
+              <div v-if="browser.failedThumbnails.value.has(file.id)" class="flex aspect-square w-full flex-col items-center justify-center gap-2 bg-black/30 px-3 text-center">
+                <span class="text-[11px] uppercase tracking-wide text-[#9f9278]">Preview unavailable</span>
+                <button
+                  type="button"
+                  class="eldra-button rounded-none px-2 py-1 text-[11px]"
+                  @click.stop="browser.retryThumbnail(file)"
+                >
+                  Retry
+                </button>
               </div>
-            </div>
-          </button>
+              <img
+                v-else
+                :src="browser.thumbnailUrl(file)"
+                :alt="file.title || file.filename"
+                loading="lazy"
+                class="aspect-square w-full object-cover transition duration-200 group-hover:scale-[1.02]"
+                @error="browser.onThumbnailError(file)"
+              >
+
+              <div class="border-t border-[rgba(201,164,90,0.18)] p-2">
+                <div class="truncate text-xs font-semibold text-[#fff7df]">
+                  {{ file.title || file.filename || file.id }}
+                </div>
+              </div>
+            </button>
+          </div>
         </div>
 
         <div v-if="browser.hasMore.value" class="mt-4 text-center">

@@ -105,6 +105,90 @@ watch(worldId, () => {
   lightboxOpen.value = false
 })
 
+// ---------------------------------------------------------------------
+// Multi-select + Move selected (Manager only -- MediaBrowserPanel never
+// renders a checkbox in picker mode, see its own `selectedIds` prop
+// comment). Selection survives a Grid/List or thumbnail-size switch
+// (neither is wired to any of the watchers below), and clears on exactly
+// the same three dependencies useMediaBrowser.ts's own fetch-triggering
+// watchers react to (World, folderScope, search) -- watched directly
+// here rather than inside that shared composable, since selection is a
+// Manager-only concept the Picker must never gain by accident.
+// ---------------------------------------------------------------------
+const MAX_MOVE_SELECTED = 20
+
+const multiSelectedIds = ref<Set<string>>(new Set())
+const selectedCount = computed(() => multiSelectedIds.value.size)
+const moveSelectedExceedsCap = computed(() => selectedCount.value > MAX_MOVE_SELECTED)
+
+function onToggleSelect(file: MediaFile) {
+  const next = new Set(multiSelectedIds.value)
+  if (next.has(file.id)) next.delete(file.id)
+  else next.add(file.id)
+  multiSelectedIds.value = next
+}
+
+function clearSelection() {
+  multiSelectedIds.value = new Set()
+}
+
+watch(worldId, clearSelection)
+watch(() => browser.folderScope.value, clearSelection)
+watch(() => browser.search.value, clearSelection)
+
+const moveSelectedOpen = ref(false)
+const moveSelectedTargetFolder = ref<string>('unfiled')
+const movingSelected = ref(false)
+const moveSelectedError = ref('')
+
+function openMoveSelectedDialog() {
+  if (moveSelectedExceedsCap.value) return
+  moveSelectedTargetFolder.value = currentFolder.value ? currentFolder.value.id : 'unfiled'
+  moveSelectedError.value = ''
+  moveSelectedOpen.value = true
+}
+
+// Sequential, not concurrent -- reuses the existing single-file move
+// endpoint exactly as-is (no new bulk endpoint). Each successful move
+// already updates `browser.files` in place via moveFile's own existing
+// behavior (no full refresh, no usage scan -- see useMediaBrowser.ts's
+// own comment on that function). On partial failure, only the FAILED
+// ids remain selected afterward, so a retry can't re-move an id that
+// already succeeded.
+async function submitMoveSelected() {
+  if (movingSelected.value) return
+
+  const ids = Array.from(multiSelectedIds.value)
+  if (!ids.length) return
+
+  movingSelected.value = true
+  moveSelectedError.value = ''
+
+  const targetFolderId = moveSelectedTargetFolder.value === 'unfiled' ? null : moveSelectedTargetFolder.value
+  const failedIds = new Set<string>()
+  let succeeded = 0
+
+  for (const id of ids) {
+    try {
+      await browser.moveFile(id, targetFolderId)
+      succeeded += 1
+    } catch {
+      failedIds.add(id)
+    }
+  }
+
+  multiSelectedIds.value = failedIds
+  movingSelected.value = false
+
+  if (failedIds.size > 0) {
+    moveSelectedError.value = `${succeeded} of ${ids.length} moved. ${failedIds.size} failed and remain selected -- try again.`
+    return
+  }
+
+  moveSelectedOpen.value = false
+  deleteSuccess.value = `Moved ${succeeded} image${succeeded === 1 ? '' : 's'}.`
+}
+
 function onActivate() {
   lightboxOpen.value = true
 }
@@ -339,9 +423,30 @@ const deleteDialog = useMediaDeleteDialog<MediaFile>(worldId, {
         description="Upload, organize, preview, copy, and delete Directus images used by this world."
         :view-mode="viewMode"
         :thumbnail-size="thumbnailSize"
+        :selected-ids="multiSelectedIds"
         @activate="onActivate"
+        @toggle-select="onToggleSelect"
       >
         <template #toolbar-extra>
+          <div
+            v-if="selectedCount > 0"
+            class="flex items-center gap-2 rounded-none border border-[rgba(201,164,90,0.24)] px-3 py-2 text-xs text-[#d8ceb8]"
+          >
+            <span>{{ selectedCount }} selected</span>
+            <button type="button" class="underline-offset-2 hover:underline" @click="clearSelection">
+              Clear selection
+            </button>
+            <button
+              type="button"
+              class="eldra-button rounded-none px-3 py-1.5 text-xs disabled:opacity-50"
+              :disabled="moveSelectedExceedsCap"
+              :title="moveSelectedExceedsCap ? `Select ${MAX_MOVE_SELECTED} or fewer files to move at once.` : ''"
+              @click="openMoveSelectedDialog"
+            >
+              Move selected
+            </button>
+          </div>
+
           <div
             class="flex items-center gap-0.5 rounded-none border border-[rgba(201,164,90,0.24)]"
             role="group"
@@ -616,6 +721,49 @@ const deleteDialog = useMediaDeleteDialog<MediaFile>(worldId, {
               @click="submitRenameFolder"
             >
               {{ renamingFolder ? 'Renaming...' : 'Rename' }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </UModal>
+
+    <!-- Move Selected (multi-select) -->
+    <UModal
+      v-model:open="moveSelectedOpen"
+      title="Move selected images"
+      :description="`Move ${selectedCount} image${selectedCount === 1 ? '' : 's'} to a folder.`"
+    >
+      <template #body>
+        <div class="grid gap-3">
+          <label class="block">
+            <span class="mb-2 block text-xs uppercase tracking-[0.22em] text-[#9f9278]">Destination folder</span>
+            <select v-model="moveSelectedTargetFolder" class="eldra-input w-full rounded-none px-3 py-2 text-sm">
+              <option value="unfiled">Unfiled</option>
+              <option v-for="row in folderTree" :key="row.id" :value="row.id">
+                {{ '—'.repeat(row.depth) }} {{ row.name }}
+              </option>
+            </select>
+          </label>
+
+          <div v-if="moveSelectedError" class="rounded-none border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            {{ moveSelectedError }}
+          </div>
+
+          <div class="flex gap-2">
+            <button
+              type="button"
+              class="flex-1 rounded-none border border-[rgba(201,164,90,0.24)] px-3 py-2 text-sm text-[#d8ceb8] hover:bg-[rgba(201,164,90,0.10)]"
+              @click="moveSelectedOpen = false"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="eldra-button flex-1 rounded-none px-3 py-2 text-sm font-semibold disabled:opacity-50"
+              :disabled="movingSelected || !selectedCount"
+              @click="submitMoveSelected"
+            >
+              {{ movingSelected ? 'Moving...' : 'Move' }}
             </button>
           </div>
         </div>

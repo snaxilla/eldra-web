@@ -424,13 +424,24 @@ function onShowBackgroundKeydown(event: KeyboardEvent) {
   // Generic "is something else already claiming this" check rather than
   // coordinating with every possible dialog: Reka UI's own DialogContentImpl
   // renders `role="dialog"` (confirmed by reading node_modules/reka-ui's
-  // source directly), and this component's own mobile drawer already sets
-  // it explicitly above. A capture-phase Escape handler that stops
-  // propagation (e.g. WorldMediaPicker's own, while the Media Gallery picker
-  // is open over a Customize Page dialog) halts dispatch before this
-  // bubble-phase listener ever runs, so that case needs no explicit check
-  // here either.
-  const hasOpenDialog = typeof document !== 'undefined' && Boolean(document.querySelector('[role="dialog"]'))
+  // source directly). A capture-phase Escape handler that stops propagation
+  // (e.g. WorldMediaPicker's own, while the Media Gallery picker is open
+  // over a Customize Page dialog) halts dispatch before this bubble-phase
+  // listener ever runs, so that case needs no explicit check here either.
+  //
+  // This layout's own sidebar wrapper (`mobileDrawerRef`) always carries
+  // `role="dialog"` -- it's only ACTUALLY acting as a modal while
+  // `mobileDrawerOpen` is true (the off-canvas mobile drawer); at `md`+ it's
+  // an ordinary grid column, and below `md` it's simply off-canvas until
+  // opened. Counting it unconditionally made `hasOpenDialog` permanently
+  // true, so Escape could never restore content. Excluding it specifically
+  // while it isn't genuinely open -- reusing the existing `mobileDrawerOpen`
+  // state rather than adding a new marker -- still lets a real open drawer
+  // (or any other real dialog) take priority over Escape-restore.
+  const hasOpenDialog = typeof document !== 'undefined' && Array.from(document.querySelectorAll('[role="dialog"]')).some((el) => {
+    if (el === mobileDrawerRef.value && !mobileDrawerOpen.value) return false
+    return true
+  })
   if (shouldRestoreOnEscape(event.key, hasOpenDialog)) {
     event.preventDefault()
     showBackgroundActive.value = false

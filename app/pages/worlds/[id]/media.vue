@@ -4,6 +4,7 @@ import MediaBrowserPanel from '~/components/world/media/MediaBrowserPanel.vue'
 import { useMediaBrowser } from '~/composables/useMediaBrowser'
 import type { MediaFile } from '~/composables/useMediaBrowser'
 import { useMediaDeleteDialog } from '~/composables/useMediaDeleteDialog'
+import { useMediaBulkDeleteDialog } from '~/composables/useMediaBulkDeleteDialog'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -115,11 +116,15 @@ watch(worldId, () => {
 // here rather than inside that shared composable, since selection is a
 // Manager-only concept the Picker must never gain by accident.
 // ---------------------------------------------------------------------
-const MAX_MOVE_SELECTED = 20
+// Gallery Final Pass -- the same 20-file cap now gates BOTH Move Selected
+// and Delete Selected (the latter's server-side delete-batch.post.ts
+// enforces this exact number independently; this is just the client-side
+// mirror so the button disables before a doomed request is even sent).
+const MAX_BULK_SELECTED = 20
 
 const multiSelectedIds = ref<Set<string>>(new Set())
 const selectedCount = computed(() => multiSelectedIds.value.size)
-const moveSelectedExceedsCap = computed(() => selectedCount.value > MAX_MOVE_SELECTED)
+const bulkSelectionExceedsCap = computed(() => selectedCount.value > MAX_BULK_SELECTED)
 
 function onToggleSelect(file: MediaFile) {
   const next = new Set(multiSelectedIds.value)
@@ -142,7 +147,7 @@ const movingSelected = ref(false)
 const moveSelectedError = ref('')
 
 function openMoveSelectedDialog() {
-  if (moveSelectedExceedsCap.value) return
+  if (bulkSelectionExceedsCap.value) return
   moveSelectedTargetFolder.value = currentFolder.value ? currentFolder.value.id : 'unfiled'
   moveSelectedError.value = ''
   moveSelectedOpen.value = true
@@ -187,6 +192,45 @@ async function submitMoveSelected() {
 
   moveSelectedOpen.value = false
   deleteSuccess.value = `Moved ${succeeded} image${succeeded === 1 ? '' : 's'}.`
+}
+
+// ---------------------------------------------------------------------
+// Delete Selected (Gallery Final Pass) -- styled bulk confirmation,
+// mirroring the single-delete dialog's own usage-check/acknowledgement
+// pattern but for the whole selection at once. The stale-check guards and
+// the server-authoritative fresh scan at submit time live in
+// useMediaBulkDeleteDialog.ts itself, same extraction reasoning as
+// useMediaDeleteDialog.ts.
+// ---------------------------------------------------------------------
+const bulkDeleteDialog = useMediaBulkDeleteDialog<MediaFile>(worldId, {
+  onDeleted: (deletedFiles) => {
+    if (!deletedFiles.length) return
+
+    const deletedIds = new Set(deletedFiles.map((file) => file.id))
+
+    // In place, never a full refresh -- "Remove successes in place and
+    // keep blocked or failed files selected" is an explicit requirement,
+    // not just a nicety carried over from moveFile's own reasoning.
+    browser.files.value = browser.files.value.filter((file) => !deletedIds.has(file.id))
+
+    const nextSelected = new Set(multiSelectedIds.value)
+    for (const id of deletedIds) nextSelected.delete(id)
+    multiSelectedIds.value = nextSelected
+
+    if (selectedFile.value && deletedIds.has(selectedFile.value.id)) {
+      selectedFile.value = null
+      lightboxOpen.value = false
+    }
+
+    deleteSuccess.value = `Deleted ${deletedFiles.length} image${deletedFiles.length === 1 ? '' : 's'}.`
+  }
+})
+
+function openDeleteSelectedDialog() {
+  if (bulkSelectionExceedsCap.value || !selectedCount.value) return
+  const ids = new Set(multiSelectedIds.value)
+  const targets = browser.files.value.filter((file) => ids.has(file.id))
+  bulkDeleteDialog.openFor(targets)
 }
 
 function onActivate() {
@@ -377,6 +421,81 @@ async function submitRenameFolder() {
 }
 
 // ---------------------------------------------------------------------
+// Manage folder: Move + Delete (Gallery Final Pass). Rename already
+// existed above; these two round out the "Rename, Move, and Delete" menu
+// for whichever real folder is currently selected (All Media/Unfiled
+// stay browsing-only -- `currentFolder` is already null for both, so
+// every one of these guards against it being null already excludes
+// them).
+// ---------------------------------------------------------------------
+const moveFolderOpen = ref(false)
+const moveFolderTarget = ref<string>('top')
+const movingFolder = ref(false)
+const moveFolderError = ref('')
+
+// Destinations offered in the UI deliberately exclude the folder itself
+// and anything inside its own subtree -- the server (moveFolder in
+// media-folders.ts) rejects both independently either way, this is only
+// so the picker doesn't even offer a choice guaranteed to come back as
+// an error.
+const moveFolderDestinationOptions = computed<FolderTreeRow[]>(() => {
+  if (!currentFolder.value) return folderTree.value
+
+  const excluded = new Set<string>([currentFolder.value.id])
+  let growing = true
+  while (growing) {
+    growing = false
+    for (const folder of browser.folders.value) {
+      if (folder.parentFolderId && excluded.has(folder.parentFolderId) && !excluded.has(folder.id)) {
+        excluded.add(folder.id)
+        growing = true
+      }
+    }
+  }
+
+  return folderTree.value.filter((row) => !excluded.has(row.id))
+})
+
+function openMoveFolderDialog() {
+  if (!currentFolder.value) return
+  moveFolderTarget.value = currentFolder.value.parentFolderId || 'top'
+  moveFolderError.value = ''
+  moveFolderOpen.value = true
+}
+
+async function submitMoveFolder() {
+  if (!currentFolder.value || movingFolder.value) return
+
+  movingFolder.value = true
+  moveFolderError.value = ''
+
+  try {
+    const destination = moveFolderTarget.value === 'top' ? null : moveFolderTarget.value
+    await browser.moveFolder(currentFolder.value.id, destination)
+    moveFolderOpen.value = false
+    deleteSuccess.value = 'Folder moved.'
+  } catch (error: any) {
+    moveFolderError.value =
+      error?.data?.statusMessage || error?.data?.message || error?.message || 'Could not move folder.'
+  } finally {
+    movingFolder.value = false
+  }
+}
+
+const manageFolderMenuItems = computed(() => [[
+  {
+    label: 'Rename',
+    icon: 'i-lucide-pencil',
+    onSelect: openRenameFolderDialog
+  },
+  {
+    label: 'Move',
+    icon: 'i-lucide-folder-symlink',
+    onSelect: openMoveFolderDialog
+  }
+]])
+
+// ---------------------------------------------------------------------
 // Styled single-delete confirmation (Section E) -- replaces
 // window.confirm. A FRESH usage check is fetched when the dialog opens
 // (never trusting selectedFileUsage, which could be stale, or simply
@@ -439,11 +558,20 @@ const deleteDialog = useMediaDeleteDialog<MediaFile>(worldId, {
             <button
               type="button"
               class="eldra-button rounded-none px-3 py-1.5 text-xs disabled:opacity-50"
-              :disabled="moveSelectedExceedsCap"
-              :title="moveSelectedExceedsCap ? `Select ${MAX_MOVE_SELECTED} or fewer files to move at once.` : ''"
+              :disabled="bulkSelectionExceedsCap"
+              :title="bulkSelectionExceedsCap ? `Select ${MAX_BULK_SELECTED} or fewer files to move at once.` : ''"
               @click="openMoveSelectedDialog"
             >
               Move selected
+            </button>
+            <button
+              type="button"
+              class="rounded-none border border-red-500/25 bg-red-500/10 px-3 py-1.5 text-xs text-red-200 transition hover:bg-red-500/20 disabled:opacity-50"
+              :disabled="bulkSelectionExceedsCap"
+              :title="bulkSelectionExceedsCap ? `Select ${MAX_BULK_SELECTED} or fewer files to delete at once.` : ''"
+              @click="openDeleteSelectedDialog"
+            >
+              Delete selected
             </button>
           </div>
 
@@ -513,14 +641,19 @@ const deleteDialog = useMediaDeleteDialog<MediaFile>(worldId, {
             New Folder
           </button>
 
-          <button
+          <UDropdownMenu
             v-if="currentFolder"
-            type="button"
-            class="rounded-none border border-[rgba(201,164,90,0.24)] px-4 py-2 text-sm text-[#d8ceb8] transition hover:bg-[rgba(201,164,90,0.10)] hover:text-white"
-            @click="openRenameFolderDialog"
+            :items="manageFolderMenuItems"
+            :content="{ align: 'start', side: 'bottom' }"
           >
-            Rename Folder
-          </button>
+            <button
+              type="button"
+              class="flex items-center gap-1.5 rounded-none border border-[rgba(201,164,90,0.24)] px-4 py-2 text-sm text-[#d8ceb8] transition hover:bg-[rgba(201,164,90,0.10)] hover:text-white"
+            >
+              Manage folder
+              <UIcon name="i-lucide-chevron-down" class="h-3.5 w-3.5" />
+            </button>
+          </UDropdownMenu>
         </template>
 
         <template #details-actions="{ file }">
@@ -727,6 +860,49 @@ const deleteDialog = useMediaDeleteDialog<MediaFile>(worldId, {
       </template>
     </UModal>
 
+    <!-- Move Folder -->
+    <UModal
+      v-model:open="moveFolderOpen"
+      title="Move folder"
+      :description="currentFolder ? `Move “${currentFolder.name}” to a new location. Its files and subfolders move with it.` : ''"
+    >
+      <template #body>
+        <div class="grid gap-3">
+          <label class="block">
+            <span class="mb-2 block text-xs uppercase tracking-[0.22em] text-[#9f9278]">Destination</span>
+            <select v-model="moveFolderTarget" class="eldra-input w-full rounded-none px-3 py-2 text-sm">
+              <option value="top">Top level</option>
+              <option v-for="row in moveFolderDestinationOptions" :key="row.id" :value="row.id">
+                {{ '—'.repeat(row.depth) }} {{ row.name }}
+              </option>
+            </select>
+          </label>
+
+          <div v-if="moveFolderError" class="rounded-none border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+            {{ moveFolderError }}
+          </div>
+
+          <div class="flex gap-2">
+            <button
+              type="button"
+              class="flex-1 rounded-none border border-[rgba(201,164,90,0.24)] px-3 py-2 text-sm text-[#d8ceb8] hover:bg-[rgba(201,164,90,0.10)]"
+              @click="moveFolderOpen = false"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="eldra-button flex-1 rounded-none px-3 py-2 text-sm font-semibold disabled:opacity-50"
+              :disabled="movingFolder"
+              @click="submitMoveFolder"
+            >
+              {{ movingFolder ? 'Moving...' : 'Move' }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </UModal>
+
     <!-- Move Selected (multi-select) -->
     <UModal
       v-model:open="moveSelectedOpen"
@@ -853,6 +1029,96 @@ const deleteDialog = useMediaDeleteDialog<MediaFile>(worldId, {
               @click="deleteDialog.confirm"
             >
               {{ deleteDialog.deleting.value ? 'Deleting...' : 'Delete' }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </UModal>
+
+    <!-- Delete Selected (Gallery Final Pass) -- styled bulk confirmation,
+         same shape as the single-delete dialog above but for a whole
+         selection; see useMediaBulkDeleteDialog.ts for the staleness
+         guards and the server-authoritative fresh scan this is driven
+         by. -->
+    <UModal
+      :open="bulkDeleteDialog.open.value"
+      title="Delete selected images?"
+      :description="`This permanently removes ${bulkDeleteDialog.targets.value.length} file${bulkDeleteDialog.targets.value.length === 1 ? '' : 's'} from Directus. It cannot be undone.`"
+      @update:open="bulkDeleteDialog.onOpenChange"
+    >
+      <template #body>
+        <div class="grid gap-4">
+          <div v-if="bulkDeleteDialog.usageChecking.value" class="rounded-none border border-[rgba(201,164,90,0.18)] bg-black/20 px-3 py-2 text-xs text-[#9f9278]">
+            Checking current usage for {{ bulkDeleteDialog.targets.value.length }} file{{ bulkDeleteDialog.targets.value.length === 1 ? '' : 's' }}...
+          </div>
+
+          <div v-else-if="bulkDeleteDialog.usageError.value" class="rounded-none border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+            <p>{{ bulkDeleteDialog.usageError.value }}</p>
+            <button type="button" class="mt-2 underline" @click="bulkDeleteDialog.retryCheck">Retry check</button>
+          </div>
+
+          <template v-else>
+            <div v-if="bulkDeleteDialog.inUseFiles.value.length" class="rounded-none border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              <p class="font-semibold">In use -- blocked ({{ bulkDeleteDialog.inUseFiles.value.length }}):</p>
+              <ul class="mt-1 space-y-0.5">
+                <li v-for="file in bulkDeleteDialog.inUseFiles.value" :key="file.id" class="truncate">
+                  {{ file.title || file.filename || file.id }}
+                </li>
+              </ul>
+            </div>
+
+            <div v-if="bulkDeleteDialog.unknownFiles.value.length" class="rounded-none border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+              <p class="font-semibold">Usage could not be verified -- blocked ({{ bulkDeleteDialog.unknownFiles.value.length }}):</p>
+              <ul class="mt-1 space-y-0.5">
+                <li v-for="file in bulkDeleteDialog.unknownFiles.value" :key="file.id" class="truncate">
+                  {{ file.title || file.filename || file.id }}
+                </li>
+              </ul>
+            </div>
+
+            <div v-if="bulkDeleteDialog.historyOnlyFiles.value.length" class="rounded-none border border-sky-500/20 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
+              <p class="font-semibold">History only ({{ bulkDeleteDialog.historyOnlyFiles.value.length }}):</p>
+              <ul class="mt-1 space-y-0.5">
+                <li v-for="file in bulkDeleteDialog.historyOnlyFiles.value" :key="file.id" class="truncate">
+                  {{ file.title || file.filename || file.id }}
+                </li>
+              </ul>
+              <p class="mt-2">
+                These only appear in saved revision history, not current content. Revision history is never
+                rewritten -- restoring an old revision afterward may show missing artwork for these.
+              </p>
+            </div>
+
+            <label v-if="bulkDeleteDialog.requiresAcknowledgement.value" class="flex items-start gap-2 text-xs text-[#d8ceb8]">
+              <input v-model="bulkDeleteDialog.acknowledgeHistoryOnly.value" type="checkbox" class="mt-0.5">
+              <span>I understand the history-only images above may still be referenced by saved revision history, and that deleting them is not reversible.</span>
+            </label>
+
+            <p class="text-xs text-[#9f9278]">
+              {{ bulkDeleteDialog.deletableFiles.value.length }} of {{ bulkDeleteDialog.targets.value.length }} selected
+              file{{ bulkDeleteDialog.targets.value.length === 1 ? '' : 's' }} will be deleted.
+            </p>
+          </template>
+
+          <div v-if="bulkDeleteDialog.error.value" class="rounded-none border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+            {{ bulkDeleteDialog.error.value }}
+          </div>
+
+          <div class="flex gap-2">
+            <button
+              type="button"
+              class="flex-1 rounded-none border border-[rgba(201,164,90,0.24)] px-3 py-2 text-sm text-[#d8ceb8] hover:bg-[rgba(201,164,90,0.10)]"
+              @click="bulkDeleteDialog.close"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="flex-1 rounded-none border border-red-500/25 bg-red-500/10 px-3 py-2 text-sm font-semibold text-red-200 transition hover:bg-red-500/20 disabled:opacity-50"
+              :disabled="bulkDeleteDialog.disabled.value"
+              @click="bulkDeleteDialog.confirm"
+            >
+              {{ bulkDeleteDialog.deleting.value ? 'Deleting...' : 'Delete' }}
             </button>
           </div>
         </div>

@@ -288,6 +288,30 @@ export function useMediaBrowser(worldId: Ref<string> | ComputedRef<string>, opti
     return folder?.folder || null
   }
 
+  // Gallery Final Pass -- reparents a FOLDER (not a file; see moveFile
+  // below for that). The server (media-folders.ts's own moveFolder)
+  // changes only this one folder's own parent_folder_id -- every file
+  // inside it and every descendant folder keep their existing
+  // folder_ref/parent_folder_id untouched, so a single loadFolders()
+  // refetch is enough to pick up the new tree shape; there is no
+  // per-file state here that would need an in-place patch the way
+  // moveFile has. Deliberately does NOT touch folderScope -- the moved
+  // folder's own id never changes, so simply not reassigning folderScope
+  // IS "keep the moved folder selected," with the breadcrumbs/childFolders
+  // computeds re-deriving themselves from the refreshed `folders.value`
+  // the instant it lands.
+  async function moveFolder(folderId: string, newParentFolderId: string | null) {
+    const world = cleanText(worldId.value)
+    if (!world) return null
+
+    const result: any = await fetcher(`/api/worlds/${world}/media/folders/${folderId}`, {
+      method: 'PATCH',
+      body: { parentFolderId: newParentFolderId }
+    })
+    await loadFolders()
+    return result?.folder || null
+  }
+
   // Production acceptance follow-up -- a successful move used to always
   // `refresh()` afterward: a full re-fetch that replaces `files.value`
   // wholesale and sets `loading.value` true, which every host renders as
@@ -397,6 +421,7 @@ export function useMediaBrowser(worldId: Ref<string> | ComputedRef<string>, opti
     upload,
     createFolder,
     renameFolder,
+    moveFolder,
     moveFile,
     formatBytes,
     formatDate

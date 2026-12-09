@@ -7,9 +7,32 @@
 // traced through -- is exercised by a real, named test rather than only
 // by eyeballing two inline `<script setup>` computeds.
 //
+import { matchRank } from '~/lib/eldra/world-search'
+
 // Pure: no Vue, no I/O. Both panels still own their own `<select>`
 // markup, their own add-form state, and their own loading/empty-state
 // messaging -- only the SEARCH DECISION moved here.
+//
+// ADD ITEM SEARCH -- LIVE ACCEPTANCE FAILED follow-up. The plain substring
+// match below used to be the WHOLE decision -- no word-order-independent
+// tier, unlike World Search's own `matchRank` (app/lib/eldra/world-search.ts).
+// "Healing Potion" is not a contiguous substring of "Potion of Healing", so
+// it matched nothing, while "heal" matched anything containing that run of
+// letters (e.g. "Amulet of Health") -- exactly the live bug report's
+// symptom. `matchRank`'s ranks 0-2 (exact / startsWith / contains, as one
+// contiguous phrase) are a strict superset of the old substring test (rank
+// 2 IS that same test), so swapping the predicate for `matchRank(...) !==
+// null` cannot make anything that matched before stop matching -- it only
+// ADDS rank 3 (every distinct query word present somewhere in the title,
+// any order). This is the SAME shared function `sheet.vue`'s
+// `inventoryOptionMatchScore` now reuses (see that function's own header),
+// applied here to the actual live picker the bug was found in -- not a
+// third independent reimplementation.
+//
+// This function has no ranking/sort concept, before or after this change
+// (never did) -- array order is preserved exactly as `options` provided
+// it, same as the old filter+slice. Fixing that is a separate, larger
+// change than this bug warrants.
 
 // Structural, not imported from world-content-catalogue.ts: both panels
 // already declare their own local version of this shape (narrower than
@@ -35,8 +58,9 @@ export function catalogueOptionKey(option: Pick<CatalogueOptionRef, 'packageId' 
 
 // A blank search returns the first `limit` options unfiltered (so opening
 // the picker with nothing typed yet still shows something to browse);
-// a real term matches a case-insensitive SUBSTRING of the title, capped
-// at the same `limit`.
+// a real term matches via `matchRank` against the title (exact /
+// startsWith / contains / word-order-independent -- see the header
+// above), capped at the same `limit`.
 //
 // DEFENSIVE: a single catalogue entry with a non-string/missing `title`
 // (malformed content, a bad import, a future content source this app
@@ -62,6 +86,6 @@ export function searchCatalogueOptions<T extends CatalogueOptionRef>(
   if (!trimmed) return options.slice(0, limit)
 
   return options
-    .filter((option) => typeof option.title === 'string' && option.title.toLowerCase().includes(trimmed))
+    .filter((option) => typeof option.title === 'string' && matchRank(trimmed, option.title) !== null)
     .slice(0, limit)
 }

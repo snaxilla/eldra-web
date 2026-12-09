@@ -73,6 +73,55 @@ describe('searchCatalogueOptions', () => {
     expect(searchCatalogueOptions(many, '', 10)).toHaveLength(10)
   })
 
+  // ADD ITEM SEARCH -- LIVE ACCEPTANCE FAILED. The real, reported bug:
+  // CharacterInventoryPanel.vue's "Search published items" modal
+  // (confirmed via the real app, not merely mocked -- see this round's
+  // own Final Report) returned "No published items match" for
+  // "Healing Potion" even when "Potion of Healing" was a real, eligible
+  // candidate, because the OLD predicate here required one contiguous
+  // substring match. Reusing World Search's `matchRank` fixes this
+  // without touching anything else in the function's contract.
+  it('word-order-independent: "Healing Potion" finds "Potion of Healing" despite the word order', () => {
+    const healingItems = [
+      option({ slug: 'potion-of-healing', title: 'Potion of Healing' }),
+      option({ slug: 'potion-of-greater-healing', title: 'Potion of Greater Healing' }),
+      option({ slug: 'amulet-of-health', title: 'Amulet of Health' })
+    ]
+
+    // Both potions carry "healing" AND "potion" among their title words
+    // (word-order-independent AND-of-tokens), so both are real matches --
+    // "Amulet of Health" has neither "healing" nor "potion" as a whole
+    // word, so it is correctly excluded here despite matching "heal" below.
+    expect(searchCatalogueOptions(healingItems, 'Healing Potion').map((o) => o.title)).toEqual([
+      'Potion of Healing',
+      'Potion of Greater Healing'
+    ])
+  })
+
+  it('"heal" still matches by plain substring, same as before (both potions and Amulet of Health)', () => {
+    const healingItems = [
+      option({ slug: 'potion-of-healing', title: 'Potion of Healing' }),
+      option({ slug: 'potion-of-greater-healing', title: 'Potion of Greater Healing' }),
+      option({ slug: 'amulet-of-health', title: 'Amulet of Health' })
+    ]
+
+    expect(searchCatalogueOptions(healingItems, 'heal').map((o) => o.title)).toEqual([
+      'Potion of Healing',
+      'Potion of Greater Healing',
+      'Amulet of Health'
+    ])
+  })
+
+  it('a malformed (non-string) title is excluded even when matchRank would otherwise be reachable, and never throws', () => {
+    const withBadEntry = [
+      option({ slug: 'potion-of-healing', title: 'Potion of Healing' }),
+      option({ slug: 'malformed', title: 123 as any })
+    ]
+
+    expect(() => searchCatalogueOptions(withBadEntry, 'Healing Potion')).not.toThrow()
+    expect(searchCatalogueOptions(withBadEntry, 'Healing Potion').map((o) => o.title)).toEqual(['Potion of Healing'])
+  })
+
   // THE ACTUAL REGRESSION. Before this module existed, each panel's own
   // inline `.filter((option) => option.title.toLowerCase().includes(term))`
   // called `.toLowerCase()` on `option.title` UNCHECKED -- a single

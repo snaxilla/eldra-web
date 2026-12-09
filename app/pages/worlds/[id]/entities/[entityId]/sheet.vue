@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { renderMarkdown } from '~/utils/renderMarkdown'
+import { matchRank, tokenizeSearchText } from '~/lib/eldra/world-search'
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -1940,21 +1941,35 @@ function inventoryOptionSearchText(option: any) {
     .toLowerCase()
 }
 
-function inventoryOptionMatchScore(option: any, query: string) {
+// ELDRA -- SHARED SEARCH, FIRST PASS: ADD ITEM. Primary tier reuses World
+// Search's own pure title ranking (matchRank, app/lib/eldra/world-search.ts)
+// rather than a second, independently hand-rolled title comparison --
+// same 0/1/2/3 tiers (exact / startsWith / phrase-includes /
+// word-order-independent token match) World Search itself uses, so
+// "Healing Potion" finding "Potion of Healing" is the SAME logic in both
+// places, not a coincidentally similar reimplementation.
+//
+// A title miss (matchRank returns null) falls back to this picker's own
+// pre-existing broader-haystack token-AND test (type, rarity, weapon/
+// damage properties -- inventoryOptionSearchText) so an item only
+// findable by a non-title field (e.g. "wondrous", a damage type) is not
+// lost. That fallback tier (4) is always ranked worse than any title
+// match, never instead of it -- tokenizeSearchText reused for the split
+// instead of a second hand-rolled `q.split(/\s+/)`.
+function inventoryOptionMatchScore(option: any, query: string): number {
   const q = query.trim().toLowerCase()
   if (!q) return 0
 
   const title = String(option?.title || '').trim().toLowerCase()
+
+  const titleRank = matchRank(q, title)
+  if (titleRank !== null) return titleRank
+
   const haystack = inventoryOptionSearchText(option)
-  const tokens = q.split(/\s+/).filter(Boolean)
+  const tokens = tokenizeSearchText(q)
+  if (tokens.length > 0 && tokens.every((token) => haystack.includes(token))) return 4
 
-  if (!tokens.every((token) => haystack.includes(token))) return 9999
-
-  if (title === q) return 0
-  if (title.startsWith(q)) return 1
-  if (title.includes(q)) return 2
-
-  return 3
+  return 9999
 }
 
 const filteredInventoryItemOptions = computed(() => {

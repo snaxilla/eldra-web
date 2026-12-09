@@ -312,6 +312,20 @@ export function useMediaBrowser(worldId: Ref<string> | ComputedRef<string>, opti
     return result?.folder || null
   }
 
+  // GALLERY -- safe folder Delete (Part B). Empty-folder only; the server
+  // (media-folders.ts's own deleteFolder) rejects a nonempty folder with a
+  // clear 409 rather than this composable attempting any client-side
+  // emptiness check of its own.
+  async function deleteFolder(folderId: string) {
+    const world = cleanText(worldId.value)
+    if (!world) return
+
+    await fetcher(`/api/worlds/${world}/media/folders/${folderId}`, {
+      method: 'DELETE'
+    })
+    await loadFolders()
+  }
+
   // Production acceptance follow-up -- a successful move used to always
   // `refresh()` afterward: a full re-fetch that replaces `files.value`
   // wholesale and sets `loading.value` true, which every host renders as
@@ -422,6 +436,7 @@ export function useMediaBrowser(worldId: Ref<string> | ComputedRef<string>, opti
     createFolder,
     renameFolder,
     moveFolder,
+    deleteFolder,
     moveFile,
     formatBytes,
     formatDate

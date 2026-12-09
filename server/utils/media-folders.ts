@@ -17,25 +17,35 @@
 // header: ownership/depth/cycle validation lives here in application
 // code, not the database).
 //
-// Folder DELETION was deliberately NOT shipped in this pass: deleting a
-// folder requires re-verifying zero files and zero child folders
-// immediately before the delete, and Directus's REST API as used here
-// (plain sequential requests, no transaction, no DB-level FK/constraint
-// on this collection) cannot make that check-then-delete atomic -- a
-// file move or folder create landing in the gap between the check and
-// the delete would be silently orphaned. Shipping this safely needs one
-// of: (1) a DB-level foreign key from `directus_files.folder_ref` and
-// child `media_folders.parent_folder_id` onto the parent folder with
-// `ON DELETE RESTRICT`, so the database itself refuses the delete if
-// anything still references it, closing the race at the engine level
-// instead of the application's check-then-act level -- the option that
-// fits this app's existing Directus-REST-only architecture, since there
-// is no raw Postgres connection available to this collection today
-// (unlike `ELDRA_WORKSPACE_DB_URL` elsewhere) for a transactional RPC
-// alternative; or (2) provisioning exactly that kind of direct DB access
-// for this one operation, which is a larger architectural decision than
-// this pass's scope. Either is a real schema/infra change, not an
-// application-code fix -- not attempted here.
+// GALLERY -- safe folder Delete (Part B). Folder DELETION was previously
+// not shipped because deleting a folder requires re-verifying zero files
+// and zero child folders immediately before the delete, and Directus's
+// REST API as used here (plain sequential requests, no transaction) can
+// never make that check-then-delete atomic on its own -- a file move or
+// folder create landing in the gap between the check and the delete would
+// be silently orphaned.
+//
+// `deleteFolder` below keeps that application-level pre-check (it is
+// still the thing that gives a NAMED, friendly error in the ordinary
+// case), but the actual safety guarantee now comes from a real DB-level
+// restrictive foreign key added by
+// scripts/directus/add-media-folders-restrict-fk.mjs:
+//   media_folders.parent_folder_id -> media_folders.id   ON DELETE RESTRICT
+//   directus_files.folder_ref      -> media_folders.id   ON DELETE RESTRICT
+// Postgres itself refuses the DELETE at the instant it runs if anything
+// still references the folder, regardless of what the pre-check saw a
+// moment earlier -- closing the race at the engine level, not the
+// application's check-then-act level. `deleteFolder` therefore also
+// treats ANY failure of the DELETE call itself as "not deleted, something
+// still references this folder," never assuming success just because the
+// pre-check passed.
+//
+// Deploy-order dependency: this function's safety depends on that
+// migration having actually been run (see CLAUDE.md's Deployment
+// Checklist -- schema/constraint migrations are a manual step, separate
+// from deploying this code). Until it has, the pre-check below is only a
+// best-effort guard, not a guarantee -- see this round's own Final Report
+// for the exact order this needs to run in.
 import { createError } from 'h3'
 import { directusServiceRequest } from './directus'
 
@@ -347,10 +357,90 @@ export async function moveFolder(worldId: string, folderId: string, newParentFol
 
   await assertNoSiblingNameCollision(worldId, newParentFolderId, folder.name, folderId)
 
-  const res: any = await directusServiceRequest(`/items/media_folders/${encodeURIComponent(folderId)}`, {
-    method: 'PATCH',
-    body: { parent_folder_id: newParentFolderId ? Number(newParentFolderId) : null }
-  })
+  // Top-level-move 502 fix. Every validation above already passed by the
+  // time this PATCH runs, so a failure here is Directus/Postgres itself
+  // rejecting the write, not an application-logic bug this function can
+  // detect ahead of time. The production 502 this round investigated
+  // turned out NOT to be a `parent_folder_id` nullability problem --
+  // Directus confirmed that column is nullable, and the move has since
+  // succeeded on retry in production. The original cause is unknown; this
+  // catch exists so any future upstream rejection (whatever its cause)
+  // reaches the client as a clean, named error instead of a raw, opaque
+  // 502. Catching it here can't silently hide data loss: the write either
+  // fully succeeded (200, handled below) or it didn't happen at all
+  // (Directus never partially applies one field's update), so there is
+  // nothing to roll back.
+  try {
+    const res: any = await directusServiceRequest(`/items/media_folders/${encodeURIComponent(folderId)}`, {
+      method: 'PATCH',
+      body: { parent_folder_id: newParentFolderId ? Number(newParentFolderId) : null }
+    })
 
-  return normalizeFolder(res?.data)
+    return normalizeFolder(res?.data)
+  } catch (error: any) {
+    console.error('[media-folders] moveFolder: Directus rejected the parent_folder_id update', {
+      worldId,
+      folderId,
+      newParentFolderId,
+      upstreamStatus: error?.response?.status ?? error?.status ?? null,
+      upstreamData: error?.data ?? error?.response?._data ?? null
+    })
+    throw createError({
+      statusCode: 502,
+      statusMessage: 'Could not move this folder. Please try again, and contact an admin if it keeps happening.'
+    })
+  }
+}
+
+// Deletes an EMPTY folder only -- recursive delete and automatic
+// unfiling of its contents are explicitly out of scope (see this
+// module's own header). The pre-check below is a friendly, named error
+// for the ordinary case; the actual data-loss guarantee is the DB-level
+// restrictive FK (same header) -- the `catch` after the DELETE call
+// treats any upstream failure there as "blocked," never as success.
+export async function deleteFolder(worldId: string, folderId: string): Promise<void> {
+  const folder = await getFolder(worldId, folderId)
+  if (!folder) {
+    throw createError({ statusCode: 404, statusMessage: 'Folder not found in this world.' })
+  }
+
+  const [allFolders, filesRes]: [MediaFolderRow[], any] = await Promise.all([
+    listFolders(worldId),
+    directusServiceRequest('/files', {
+      method: 'GET',
+      query: { filter: { folder_ref: { _eq: Number(folderId) } }, limit: 1, fields: 'id' }
+    })
+  ])
+
+  const hasChildFolder = allFolders.some((row) => row.parentFolderId === folderId)
+  const fileCount = Array.isArray(filesRes?.data) ? filesRes.data.length : 0
+
+  if (hasChildFolder || fileCount > 0) {
+    throw createError({
+      statusCode: 409,
+      statusMessage: `"${folder.name}" still contains ${hasChildFolder ? 'subfolders' : 'files'} -- move or remove its contents before deleting it.`
+    })
+  }
+
+  try {
+    await directusServiceRequest(`/items/media_folders/${encodeURIComponent(folderId)}`, {
+      method: 'DELETE'
+    })
+  } catch (error: any) {
+    // Whatever the exact upstream shape, including the restrictive FK
+    // this round adds (see header), any failure here means the delete did
+    // NOT happen -- never reported as success. A reference that landed in
+    // the race window between the pre-check above and this call is
+    // exactly what this is meant to catch.
+    console.error('[media-folders] deleteFolder: Directus rejected the delete', {
+      worldId,
+      folderId,
+      upstreamStatus: error?.response?.status ?? error?.status ?? null,
+      upstreamData: error?.data ?? error?.response?._data ?? null
+    })
+    throw createError({
+      statusCode: 409,
+      statusMessage: `"${folder.name}" could not be deleted -- it may still contain files or subfolders.`
+    })
+  }
 }

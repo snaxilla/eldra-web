@@ -482,6 +482,43 @@ async function submitMoveFolder() {
   }
 }
 
+// GALLERY -- safe folder Delete (Part B). Empty-folder only; the server
+// (media-folders.ts's own deleteFolder, backed by a DB-level restrictive
+// FK once scripts/directus/add-media-folders-restrict-fk.mjs has been
+// run) blocks a nonempty folder with a clear 409 regardless of what this
+// dialog's own state believes -- this is a styled confirmation, not a
+// second source of truth about emptiness.
+const deleteFolderOpen = ref(false)
+const deletingFolder = ref(false)
+const deleteFolderError = ref('')
+
+function openDeleteFolderDialog() {
+  if (!currentFolder.value) return
+  deleteFolderError.value = ''
+  deleteFolderOpen.value = true
+}
+
+async function submitDeleteFolder() {
+  if (!currentFolder.value || deletingFolder.value) return
+
+  const folder = currentFolder.value
+  deletingFolder.value = true
+  deleteFolderError.value = ''
+
+  try {
+    await browser.deleteFolder(folder.id)
+    deleteFolderOpen.value = false
+    deleteSuccess.value = `Folder "${folder.name}" deleted.`
+    // Return to the former parent, or All Media if it was top-level.
+    browser.folderScope.value = folder.parentFolderId || 'all'
+  } catch (error: any) {
+    deleteFolderError.value =
+      error?.data?.statusMessage || error?.data?.message || error?.message || 'Could not delete folder.'
+  } finally {
+    deletingFolder.value = false
+  }
+}
+
 const manageFolderMenuItems = computed(() => [[
   {
     label: 'Rename',
@@ -492,6 +529,12 @@ const manageFolderMenuItems = computed(() => [[
     label: 'Move',
     icon: 'i-lucide-folder-symlink',
     onSelect: openMoveFolderDialog
+  }
+], [
+  {
+    label: 'Delete',
+    icon: 'i-lucide-trash-2',
+    onSelect: openDeleteFolderDialog
   }
 ]])
 
@@ -897,6 +940,39 @@ const deleteDialog = useMediaDeleteDialog<MediaFile>(worldId, {
               @click="submitMoveFolder"
             >
               {{ movingFolder ? 'Moving...' : 'Move' }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </UModal>
+
+    <!-- Delete Folder -->
+    <UModal
+      v-model:open="deleteFolderOpen"
+      title="Delete folder"
+      :description="currentFolder ? `Permanently delete “${currentFolder.name}”? This only works if it is empty -- it will be blocked if it still contains files or subfolders.` : ''"
+    >
+      <template #body>
+        <div class="grid gap-3">
+          <div v-if="deleteFolderError" class="rounded-none border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+            {{ deleteFolderError }}
+          </div>
+
+          <div class="flex gap-2">
+            <button
+              type="button"
+              class="flex-1 rounded-none border border-[rgba(201,164,90,0.24)] px-3 py-2 text-sm text-[#d8ceb8] hover:bg-[rgba(201,164,90,0.10)]"
+              @click="deleteFolderOpen = false"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="flex-1 rounded-none border border-red-500/25 bg-red-500/10 px-3 py-2 text-sm text-red-200 transition hover:bg-red-500/20 disabled:opacity-50"
+              :disabled="deletingFolder"
+              @click="submitDeleteFolder"
+            >
+              {{ deletingFolder ? 'Deleting...' : 'Delete folder' }}
             </button>
           </div>
         </div>

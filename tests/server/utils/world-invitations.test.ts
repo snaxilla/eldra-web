@@ -37,7 +37,12 @@ vi.mock('../../../server/utils/world-invitation-atomic', () => ({
   flagStaleProvisioningAtomic: vi.fn(),
   recordAcceptingAccountAtomic: vi.fn(),
   markInvitationNeedsReviewAtomic: vi.fn(),
-  finalizeInvitationAcceptedAtomic: vi.fn()
+  // Player Onboarding Pass 3: redeemInvitation now calls this in place of
+  // the old separate finalizeInvitationAcceptedAtomic + addMember/
+  // membershipExists sequence -- see world-invitation-atomic.ts's own
+  // header. Still unused by the functions under test in this file (same
+  // reasoning as the other entries above).
+  grantMembershipAndFinalizeInvitationAtomic: vi.fn()
 }))
 
 vi.mock('../../../server/utils/worlds', () => ({
@@ -50,11 +55,6 @@ vi.mock('../../../server/utils/mailer', () => ({
 
 vi.mock('../../../server/utils/eldra-accounts', () => ({
   resolveAccountForIdentity: vi.fn()
-}))
-
-vi.mock('../../../server/utils/world-memberships', () => ({
-  addMember: vi.fn(),
-  membershipExists: vi.fn()
 }))
 
 // Bare Nitro auto-import global -- see world-invitations.ts's own

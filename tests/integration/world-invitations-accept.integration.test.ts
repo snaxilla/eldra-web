@@ -255,6 +255,28 @@ describe('World Invitations -- full acceptance flow (real Directus + Postgres + 
     // Sign in for real with the password the recipient just set.
     const token = await directusLogin(email, 'correct-horse-1')
     expect(token).toBeTruthy()
+
+    // Player Onboarding Pass 3's own explicit proof requirement: a
+    // COMPLETED acceptance grants Player access to the invited world,
+    // through a normal, fresh Eldra sign-in and the real world route --
+    // not re-derived from the membership row alone. Mirrors test (h2)'s
+    // own login + world-route check below, for the opposite (working)
+    // case.
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: 'correct-horse-1' })
+    })
+    expect(loginRes.status).toBe(200)
+    const sessionCookie = loginRes.headers.getSetCookie().find((c) => c.startsWith('eldra_session='))
+    expect(sessionCookie).toBeTruthy()
+
+    const worldRes = await fetch(`${baseUrl}/api/worlds/${worldId}`, {
+      headers: { Cookie: sessionCookie!.split(';')[0] }
+    })
+    expect(worldRes.status).toBe(200)
+    const worldBody = await worldRes.json()
+    expect(worldBody.capabilities).toContain('world.read')
   })
 
   it('(b) a signed-in visitor is rejected immediately -- no claim is attempted, nothing in the invitation row changes', async () => {
@@ -540,9 +562,8 @@ describe('World Invitations -- full acceptance flow (real Directus + Postgres + 
     expect(loginAttempt).toBeDefined()
   })
 
-  it('(h2) an uncertain MEMBERSHIP-CREATION write lands late, after a concurrent observer already flagged needs_review: the membership now really exists, but the invitation stays needs_review (never accepted) and no session is ever issued', async () => {
+  it('(h2) PASS 3 FIX: a concurrent observer flags needs_review before the combined membership-grant+finalize transaction runs -- no membership is left behind, the invitation stays needs_review, and no session is ever issued through this flow. This is the exact delayed-write interleaving that originally reproduced the bug (Pass 2\'s own close-out); it now proves the opposite outcome.', async () => {
     const { createInvitation } = await import('../../server/utils/world-invitations')
-    const { addMember } = await import('../../server/utils/world-memberships')
     const { resolveAccountForIdentity } = await import('../../server/utils/eldra-accounts')
     const atomic = await import('../../server/utils/world-invitation-atomic')
     const worldId = await createWorld('Acceptance World H2')
@@ -562,31 +583,37 @@ describe('World Invitations -- full acceptance flow (real Directus + Postgres + 
     const recordResult = await atomic.recordAcceptingAccountAtomic(tokenHash, attemptId, account.id)
     expect(recordResult.ok).toBe(true)
 
-    // A concurrent observer flags needs_review BEFORE the (delayed) addMember call resolves.
+    // A concurrent observer flags needs_review BEFORE the (delayed)
+    // combined grant+finalize transaction runs -- the exact race Pass 2
+    // found: this used to be the gap between a separate addMember call and
+    // a separate finalize call. Under Pass 3's fix there is no such gap --
+    // both now live in ONE transaction.
     await atomic.flagStaleProvisioningAtomic(tokenHash, 'simulated concurrent flag for test (h2)')
     const rowAfterFlag = await admin.query('SELECT status FROM world_invitations WHERE id = $1', [invitation.id])
     expect(rowAfterFlag.rows[0].status).toBe('needs_review')
 
-    // The delayed addMember call now resolves successfully -- the write lands for real.
-    await addMember(worldId, account.id, 'player')
+    // The delayed grant+finalize attempt now runs, using the SAME attemptId
+    // as the (now-superseded) original holder. Its own finalize UPDATE
+    // cannot match (status is no longer 'claimed'), so the whole
+    // transaction -- including the membership INSERT that was part of it --
+    // rolls back. THE FIX: no membership is left behind this time.
+    const grantResult = await atomic.grantMembershipAndFinalizeInvitationAtomic(tokenHash, attemptId, account.id, worldId)
+    expect(grantResult.ok).toBe(false)
+    if (!grantResult.ok) expect(grantResult.reason).toBe('status-changed')
 
     const memberships = await admin.query('SELECT id FROM world_memberships WHERE world_id = $1 AND account_id = $2', [Number(worldId), account.id])
-    expect(memberships.rowCount).toBe(1) // the write really landed
-
-    const finalizeResult = await atomic.finalizeInvitationAcceptedAtomic(tokenHash, attemptId, account.id)
-    expect(finalizeResult.ok).toBe(false) // finalize cannot confirm -- status is no longer claimed
+    expect(memberships.rowCount).toBe(0) // THE FIX -- previously this was 1 (the landed, orphaned write)
 
     const finalRow = await admin.query('SELECT status FROM world_invitations WHERE id = $1', [invitation.id])
-    expect(finalRow.rows[0].status).toBe('needs_review') // never accepted, despite the landed membership
+    expect(finalRow.rows[0].status).toBe('needs_review') // never accepted
 
-    // Does the invited world actually open now, through a completely
-    // ordinary, FRESH sign-in -- never through this accept flow (which
-    // never finalized and never issued a session)? world_memberships rows
-    // carry no reference to any invitation, so authorization has no way
-    // to know this membership came from a still-needs_review invite; this
-    // checks what that actually means in practice, through the REAL
+    // Does the invited world open now, through a completely ordinary,
+    // FRESH sign-in -- never through this accept flow (which never
+    // finalized and never issued a session)? The account itself CAN still
+    // sign in (the Directus user is real) -- that is not what changed.
+    // What changed is that no membership row exists for it, so the real
     // deny-by-default middleware (server/middleware/authorize.ts) and the
-    // REAL login route -- not a re-derived assumption.
+    // real world route must not grant world.read.
     const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -602,15 +629,10 @@ describe('World Invitations -- full acceptance flow (real Directus + Postgres + 
     })
     expect(worldRes.status).toBe(200)
     const worldBody = await worldRes.json()
-    // 'player' role grants an unconditional world.read (WORLD_ROLE_CAPABILITIES,
-    // server/utils/authorization.ts) -- its presence here is the actual
-    // observed finding: the invited world DOES fully open for this
-    // account, despite its invitation sitting in needs_review. This is
-    // the plan's own "resolved in substance" case made concrete, not a
-    // guess -- see this suite's own header / the Final Report for the
-    // product-facing implication (the GM-facing needs_review badge must
-    // not be read as "nothing happened yet").
-    expect(worldBody.capabilities).toContain('world.read')
+    // THE FIX, made concrete: no membership exists, so world.read is NOT
+    // among this account's capabilities for this world -- the opposite of
+    // what Pass 2's own version of this test proved.
+    expect(worldBody.capabilities).not.toContain('world.read')
   })
 
   it('(i) a simulated SMTP failure leaves the invitation issued and usable; a subsequent resend completes the flow', async () => {

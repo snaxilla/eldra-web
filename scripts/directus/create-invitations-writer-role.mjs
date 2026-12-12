@@ -19,15 +19,30 @@
 //   GRANT CONNECT ON DATABASE <db> TO eldra_invitations_writer;
 //   GRANT USAGE ON SCHEMA public TO eldra_invitations_writer;
 //   GRANT SELECT, UPDATE ON world_invitations TO eldra_invitations_writer;
+//   GRANT SELECT, INSERT ON world_memberships TO eldra_invitations_writer;
 //
-// No DELETE, no INSERT (every world_invitations row is created through
-// Directus's own REST API by server/utils/world-invitations.ts's
+// No DELETE, no INSERT on world_invitations (every row there is created
+// through Directus's own REST API by server/utils/world-invitations.ts's
 // createInvitation/resendInvitation, using the service token -- this role
-// exists ONLY for the atomic claim/lease/finalize/revoke UPDATEs), and no
-// privilege on any other table (directus_users, world_memberships, every
-// other Eldra/Directus collection) -- those are read/written exclusively
-// through Directus's own REST API with the ordinary service token, never
-// through this role.
+// exists ONLY for the atomic claim/lease/finalize/revoke UPDATEs).
+//
+// world_memberships (Player Onboarding Pass 3): SELECT + INSERT ONLY --
+// deliberately NOT UPDATE/DELETE. server/utils/world-invitation-atomic.ts's
+// grantMembershipAndFinalizeInvitationAtomic is the ONLY caller that
+// touches world_memberships through this role, and only to check for then
+// insert a BRAND-NEW row inside the same transaction as its own
+// invitation-finalize UPDATE (closing the split-brain window where a
+// membership write could land while the invitation stayed needs_review --
+// see that function's own header). Without UPDATE/DELETE, this role can
+// never modify or remove an EXISTING membership row -- the ordinary GM
+// "Add Member" flow (server/utils/world-memberships.ts's addMember/
+// membershipExists/updateMemberRole/removeMember) is untouched and keeps
+// using the Directus service token for everything else on that table.
+//
+// No privilege on any other table (directus_users, every other Eldra/
+// Directus collection) -- those are read/written exclusively through
+// Directus's own REST API with the ordinary service token, never through
+// this role.
 //
 // SAFETY GUARDS, identical posture to create-workspace-entity-writer-role.mjs:
 // - Refuses to run without an explicit `--confirm` flag.
@@ -47,9 +62,11 @@
 //   role's password is never touched by a re-run either way.
 //
 // THIS SCRIPT HAS BEEN RUN AND VERIFIED ONLY AGAINST A DISPOSABLE,
-// THROWAWAY POSTGRES 16 CONTAINER, never production. Production rollout
-// (if/when INVITATIONS_ENABLED is ever flipped on) is a separate, manual
-// step -- see this pass's own Final Report for the exact Dokploy env vars.
+// THROWAWAY POSTGRES 16 CONTAINER, never production -- including the
+// widened world_memberships grant added in Player Onboarding Pass 3.
+// Production rollout (if/when INVITATIONS_ENABLED is ever flipped on) is a
+// separate, manual step -- see this pass's own Final Report for the exact
+// Dokploy env vars.
 
 import pg from 'pg'
 
@@ -67,7 +84,8 @@ const DRY_RUN_STATEMENTS = [
   `CREATE ROLE ${ROLE_NAME} LOGIN PASSWORD '<taken from ${DEFAULT_PASSWORD_ENV}, only if the role does not already exist>';`,
   `GRANT CONNECT ON DATABASE <database> TO ${ROLE_NAME};`,
   `GRANT USAGE ON SCHEMA public TO ${ROLE_NAME};`,
-  `GRANT SELECT, UPDATE ON world_invitations TO ${ROLE_NAME};`
+  `GRANT SELECT, UPDATE ON world_invitations TO ${ROLE_NAME};`,
+  `GRANT SELECT, INSERT ON world_memberships TO ${ROLE_NAME};`
 ]
 
 console.log(`Provisioning: least-privilege role '${ROLE_NAME}' for world-invitation-atomic.ts`)
@@ -122,6 +140,7 @@ try {
   await client.query(`GRANT CONNECT ON DATABASE ${quoteIdent(databaseName)} TO ${ROLE_NAME}`)
   await client.query(`GRANT USAGE ON SCHEMA public TO ${ROLE_NAME}`)
   await client.query(`GRANT SELECT, UPDATE ON world_invitations TO ${ROLE_NAME}`)
+  await client.query(`GRANT SELECT, INSERT ON world_memberships TO ${ROLE_NAME}`)
 
   console.log('Grants applied (idempotent -- safe to re-run).')
   console.log('')

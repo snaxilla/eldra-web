@@ -18,10 +18,21 @@
 // scripts/directus/create-world-invitations-schema.mjs for the real
 // shape; this suite's own setup documents the minimal DDL it expects).
 //
+// Player Onboarding Pass 3 added ONE exception to "no membership creation
+// here": the `grantMembershipAndFinalizeInvitationAtomic` locking-proof
+// test below, which needs a real `world_memberships` row to exist for its
+// assertions -- it does NOT need Directus at all for this, since
+// world_memberships.account_id carries no foreign-key constraint (see
+// scripts/directus/create-world-memberships-schema.mjs), so a plain
+// randomUUID() stands in for an account id with no Directus user/account
+// behind it. A `world_memberships` table must therefore also already
+// exist against this suite's disposable Postgres instance (see
+// scripts/directus/create-world-memberships-schema.mjs).
+//
 // Run via `pnpm run test:integration`, never as part of the ordinary
 // `pnpm run test` (see vitest.integration.config.ts's own separate
 // `include`).
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { Client, Pool } from 'pg'
 import {
@@ -29,6 +40,7 @@ import {
   claimInvitationAtomic,
   finalizeInvitationAcceptedAtomic,
   flagStaleProvisioningAtomic,
+  grantMembershipAndFinalizeInvitationAtomic,
   recordAcceptingAccountAtomic,
   resendInvitationAtomic,
   revokeInvitationAtomic,
@@ -62,10 +74,12 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await admin.query('TRUNCATE world_invitations')
+  await admin.query('TRUNCATE world_memberships')
 })
 
 afterEach(async () => {
   await admin.query('TRUNCATE world_invitations')
+  await admin.query('TRUNCATE world_memberships')
 })
 
 const WORLD_ID = 777
@@ -209,6 +223,103 @@ describe('acquireProvisioningLeaseAtomic -- no-reclaim rule', () => {
     if (!result.ok) expect(result.reason).toBe('lease-held-fresh')
 
     expect((await readRow(id)).processing_attempt_id).toBe('holder-attempt')
+  })
+})
+
+describe('grantMembershipAndFinalizeInvitationAtomic -- LOCKING PROOF (Player Onboarding Pass 3)', () => {
+  it('pausing the combined transaction between its membership INSERT and its own finalize UPDATE: a concurrent needs_review flag, from a separate connection, is never blocked by that INSERT (a different table) and wins the invitation row -- the transaction\'s own finalize then misses and rolls back the membership INSERT too', async () => {
+    const accountId = randomUUID()
+    const attemptId = `attempt-${randomUUID()}`
+    const now = new Date().toISOString()
+    const { id, tokenHash } = await seedInvitation({
+      status: 'claimed',
+      claimed_at: now,
+      processing_attempt_id: attemptId,
+      processing_started_at: now,
+      accepting_account_id: accountId
+    })
+
+    // Intercept pg.Client.prototype.query (the SAME method pool-connected
+    // clients use under the hood) rather than the module under test --
+    // this proves the real SQL statement ORDER and lock behavior, not an
+    // application-level assumption about it. Only the combined
+    // transaction's own finalize UPDATE is gated; its membership INSERT
+    // (a different table, issued earlier in the same transaction) and
+    // every other query -- including the concurrent flag's own UPDATE and
+    // this test's own admin reads -- pass straight through unmodified.
+    let releaseFinalize!: () => void
+    const finalizeGate = new Promise<void>((resolve) => { releaseFinalize = resolve })
+    let sawMembershipInsertBeforePause = false
+
+    const originalQuery = Client.prototype.query
+    const spy = vi.spyOn(Client.prototype, 'query').mockImplementation(function (this: unknown, ...args: unknown[]) {
+      const sql = String(args[0] ?? '')
+      if (sql.includes('INSERT INTO world_memberships')) {
+        sawMembershipInsertBeforePause = true
+      }
+      if (sql.includes("SET status = 'accepted'")) {
+        return finalizeGate.then(() => (originalQuery as (...a: unknown[]) => unknown).apply(this, args))
+      }
+      return (originalQuery as (...a: unknown[]) => unknown).apply(this, args)
+    })
+
+    try {
+      const grantPromise = grantMembershipAndFinalizeInvitationAtomic(tokenHash, attemptId, accountId, WORLD_ID)
+
+      // Give the paused transaction's INSERT time to actually execute
+      // (inside its still-open transaction) before anything else fires.
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(sawMembershipInsertBeforePause).toBe(true)
+
+      // From a SEPARATE connection, attempt to flag needs_review while the
+      // combined transaction is paused mid-transaction. At this point it
+      // holds no lock on world_invitations at all -- its only statement
+      // against that row (the finalize UPDATE) is the one still gated.
+      const flagPromise = flagStaleProvisioningAtomic(tokenHash, 'simulated concurrent flag for test (h3) -- locking proof')
+
+      // Release the pause after a bounded wait regardless of whether the
+      // flag has already resolved by then -- this must never deadlock
+      // waiting on the other branch. If the flag were somehow blocked by
+      // a lock this transaction holds, releasing the gate is exactly what
+      // would let it proceed either way.
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      releaseFinalize()
+
+      const [flagResult, grantResult] = await Promise.all([flagPromise, grantPromise])
+
+      if (!grantResult.ok) {
+        // OBSERVED OUTCOME: the review flag won the invitation row first.
+        // Confirms this fix does NOT rely on the membership INSERT taking
+        // any lock on world_invitations (it touches a different table) --
+        // a concurrent observer can flag the row at any point before the
+        // transaction's own finalize UPDATE actually runs. The
+        // transaction's finalize then finds zero matching rows and the
+        // ENTIRE transaction rolls back, discarding the membership INSERT
+        // that was part of it. Zero committed membership rows; the
+        // invitation stays needs_review.
+        expect(grantResult.reason).toBe('status-changed')
+        expect(flagResult.ok).toBe(true)
+
+        const memberships = await admin.query('SELECT id FROM world_memberships WHERE world_id = $1 AND account_id = $2', [WORLD_ID, accountId])
+        expect(memberships.rowCount).toBe(0)
+
+        expect((await readRow(id)).status).toBe('needs_review')
+      } else {
+        // OBSERVED OUTCOME (the other possibility this test was built to
+        // detect, not assumed): the transaction's own locking prevented
+        // the flag from winning at this point -- the transaction
+        // committed, and the membership + accepted status landed
+        // together.
+        expect(flagResult.ok).toBe(false)
+
+        const memberships = await admin.query('SELECT id FROM world_memberships WHERE world_id = $1 AND account_id = $2', [WORLD_ID, accountId])
+        expect(memberships.rowCount).toBe(1)
+
+        expect((await readRow(id)).status).toBe('accepted')
+      }
+    } finally {
+      spy.mockRestore()
+    }
   })
 })
 

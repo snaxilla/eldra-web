@@ -55,6 +55,7 @@
 // call `flagStaleProvisioningAtomic` instead, which moves the row straight
 // to `needs_review` rather than letting anyone provision from it again.
 
+import { randomUUID } from 'node:crypto'
 import { Pool, type PoolConfig } from 'pg'
 
 let pool: Pool | null = null
@@ -455,6 +456,171 @@ export async function finalizeInvitationAcceptedAtomic(tokenHash: string, attemp
       // Anything else -- including the row now being needs_review,
       // flagged by a concurrent observer while this write was in flight --
       // is a genuine stop. The caller never logs in on this outcome.
+      return { ok: false as const, reason: 'status-changed' as const, message: 'This invitation could not be finalized.', currentStatus: snapshot.status }
+    } finally {
+      client.release()
+    }
+  })
+
+  return result
+}
+
+// ---------------------------------------------------------------------------
+// grantMembershipAndFinalizeInvitationAtomic -- Player Onboarding Pass 3.
+//
+// THE BUG THIS CLOSES: finalizeInvitationAcceptedAtomic above and
+// world-memberships.ts's addMember are two SEPARATE writes, against two
+// different tables, through two different clients (this module's raw pg
+// connection vs. addMember's Directus-REST service-token call). If a
+// concurrent observer flags the lease stale (flagStaleProvisioningAtomic)
+// in the gap between them, addMember's write can still land for real
+// while the finalize UPDATE then (correctly) fails -- leaving a REAL
+// world_memberships row attached to an invitation that never finished.
+// Nothing in world_memberships references the invitation it came from, so
+// an ordinary subsequent Eldra sign-in grants world.read with no trace of
+// the unresolved invite. Verified empirically in Pass 2's own close-out
+// (tests/integration/world-invitations-accept.integration.test.ts, test
+// h2) before this fix existed.
+//
+// THE FIX: perform the membership check/insert and the invitation-finalize
+// UPDATE inside ONE Postgres transaction, on one connection. Either both
+// commit or neither does:
+//   - If this transaction's own finalize UPDATE wins the race against a
+//     concurrent flagStaleProvisioningAtomic UPDATE (same row, same
+//     token_hash -- Postgres's normal row lock + read-committed semantics
+//     make the two mutually exclusive), it commits, and the membership
+//     INSERT that was part of the SAME transaction commits with it.
+//   - If the flagger wins instead, this transaction's own finalize UPDATE
+//     matches zero rows (status is no longer 'claimed') and the whole
+//     transaction is rolled back -- discarding the membership INSERT too.
+//     No membership row is left behind for an invitation that didn't
+//     finalize.
+//
+// SCHEMA: no DDL change was needed (confirmed by reading
+// scripts/directus/create-world-memberships-schema.mjs) -- world_memberships
+// has no database-level unique constraint on (world_id, account_id); it is
+// documented there as an APPLICATION-level invariant. This function
+// replicates the exact same check-then-insert idempotency
+// addMember/membershipExists already rely on (an existing row is treated
+// as already-satisfied and is never touched/overwritten), just inside one
+// transaction instead of two separate Directus REST calls. The uuid
+// primary key is generated here in JS (randomUUID), matching how every
+// other uuid-pk row in this codebase is written by its own creator rather
+// than relying on a Postgres-level DEFAULT.
+//
+// WHAT THIS FUNCTION DOES NOT GUARANTEE: it does NOT give this invite path
+// and the ordinary GM "Add Member" path a shared uniqueness guarantee for
+// (world_id, account_id). Both still only ever check-then-insert on their
+// own, and nothing in the database stops a genuinely concurrent GM Add
+// Member call and this transaction from both deciding "no existing row"
+// at the same moment and each inserting one. That TOCTOU window is
+// unchanged from addMember/membershipExists's own, pre-existing behavior
+// (see above) -- closing it would mean adding a real database constraint
+// across both paths, which is a separate, not-yet-approved piece of work,
+// deliberately left out of this pass.
+//
+// PRIVILEGE: this is the ONE reason eldra_invitations_writer's grants
+// (scripts/directus/create-invitations-writer-role.mjs) were widened
+// beyond world_invitations to include SELECT, INSERT on world_memberships
+// -- deliberately NOT UPDATE/DELETE on that table, so this role can only
+// ever create a brand-new membership tied to its own invitation-acceptance
+// transaction, never modify or remove an existing one.
+//
+// DOES NOT TOUCH: addMember/membershipExists (world-memberships.ts) and the
+// ordinary GM "Add Member" route that uses them are completely unchanged
+// and still go through Directus REST with the service token -- this
+// function is used ONLY by world-invitations.ts's redeemInvitation, in
+// place of its own former separate membershipExists+addMember+
+// finalizeInvitationAcceptedAtomic sequence.
+// ---------------------------------------------------------------------------
+const INVITATION_ACCEPTANCE_MEMBERSHIP_ROLE = 'player'
+
+export type GrantMembershipAndFinalizeFailureReason =
+  | 'not-found'
+  | 'status-changed'
+  | 'persistence-unconfigured'
+  | 'persistence-failure'
+
+export type GrantMembershipAndFinalizeResult =
+  | { ok: true; alreadyFinalized: boolean; worldId: string; role: string }
+  | { ok: false; reason: GrantMembershipAndFinalizeFailureReason; message: string; currentStatus?: string }
+
+export async function grantMembershipAndFinalizeInvitationAtomic(
+  tokenHash: string,
+  attemptId: string,
+  accountId: string,
+  worldId: string | number,
+  now: Date = new Date()
+): Promise<GrantMembershipAndFinalizeResult> {
+  const result = await withPersistenceFailureHandling(async () => {
+    const client = await getPool().connect()
+    try {
+      const nowIso = now.toISOString()
+
+      await client.query('BEGIN')
+      try {
+        // Check-then-insert, same idempotency as addMember/membershipExists:
+        // an existing row is treated as already-satisfied and is never
+        // touched. No unique constraint exists to lean on (see this
+        // function's own header), but only the lease holder for THIS
+        // invitation ever reaches this code for THIS (worldId, accountId)
+        // pair, so the narrow TOCTOU window this leaves is the same
+        // pre-existing tolerance addMember's own check-then-insert already
+        // has -- not a new regression.
+        const existing = await client.query(
+          'SELECT 1 FROM world_memberships WHERE world_id = $1 AND account_id = $2',
+          [Number(worldId), accountId]
+        )
+
+        if ((existing.rowCount ?? 0) === 0) {
+          await client.query(
+            `INSERT INTO world_memberships (id, world_id, account_id, role, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $5)`,
+            [randomUUID(), Number(worldId), accountId, INVITATION_ACCEPTANCE_MEMBERSHIP_ROLE, nowIso]
+          )
+        }
+
+        const finalizeSql = `
+          UPDATE world_invitations
+          SET status = 'accepted', accepted_at = $4, updated_at = $4
+          WHERE token_hash = $1 AND status = 'claimed' AND processing_attempt_id = $2 AND accepting_account_id = $3
+          RETURNING id, world_id, role
+        `
+        const rows = await client.query(finalizeSql, [tokenHash, attemptId, accountId, nowIso])
+
+        if ((rows.rowCount ?? 0) > 0) {
+          await client.query('COMMIT')
+          return { ok: true as const, alreadyFinalized: false, worldId: String(rows.rows[0].world_id), role: String(rows.rows[0].role) }
+        }
+
+        // Finalize didn't match -- roll back, discarding the membership
+        // INSERT from this same transaction too. Either both land or
+        // neither does; this is the whole point of the fix.
+        await client.query('ROLLBACK')
+      } catch (txError) {
+        await client.query('ROLLBACK').catch(() => {})
+        throw txError
+      }
+
+      // The transaction above rolled back -- this connection is back to a
+      // normal (non-transactional) state, so a plain read is safe here.
+      // Read-only disambiguation, purely for an honest outcome, never to
+      // decide whether to retry.
+      const snapshot = await readSnapshotByTokenHash(client, tokenHash)
+      if (!snapshot) {
+        return { ok: false as const, reason: 'not-found' as const, message: 'This invitation link is not valid.' }
+      }
+
+      if (snapshot.status === 'accepted' && snapshot.acceptingAccountId === accountId) {
+        // Idempotent: this exact attempt's own earlier call already landed
+        // (a lost response), not a new outcome.
+        return { ok: true as const, alreadyFinalized: true, worldId: snapshot.worldId, role: snapshot.role }
+      }
+
+      // Anything else -- including the row now being needs_review, flagged
+      // by a concurrent observer while this transaction was in flight -- is
+      // a genuine stop. The caller never logs in on this outcome, and (per
+      // the rollback above) no membership row was left behind either.
       return { ok: false as const, reason: 'status-changed' as const, message: 'This invitation could not be finalized.', currentStatus: snapshot.status }
     } finally {
       client.release()

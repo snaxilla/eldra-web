@@ -25,13 +25,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { directusServiceRequest } from './directus'
 import { resolveAccountForIdentity } from './eldra-accounts'
 import { sendInvitationEmail } from './mailer'
-import { addMember, membershipExists } from './world-memberships'
 import { getWorldById } from './worlds'
 import {
   acquireProvisioningLeaseAtomic,
   claimInvitationAtomic,
-  finalizeInvitationAcceptedAtomic,
   flagStaleProvisioningAtomic,
+  grantMembershipAndFinalizeInvitationAtomic,
   markInvitationNeedsReviewAtomic,
   recordAcceptingAccountAtomic,
   resendInvitationAtomic,
@@ -572,40 +571,25 @@ export async function redeemInvitation(rawToken: string, input: RedeemInvitation
     accountId = eldraAccountId
   }
 
-  // Step 5: grant membership.
-  let alreadyMember = false
-  try {
-    alreadyMember = await membershipExists(worldId, accountId)
-  } catch (error) {
-    // A read failure -- safe to report as an ordinary, retryable error
-    // since nothing was mutated. Does NOT flag needs_review.
-    console.error('[world-invitations] membershipExists read failed:', error)
-    return fail('persistence-unavailable', 'Could not confirm world membership. Please try again.')
-  }
-
-  if (!alreadyMember) {
-    try {
-      await addMember(worldId, accountId, 'player')
-    } catch (error: any) {
-      if (error?.statusCode === 409) {
-        // A clean, well-understood "membership already exists" result --
-        // certain, not ambiguous. Treated as success.
-      } else {
-        await tryMarkNeedsReview(tokenHash, attemptId, `Membership creation failed with an uncertain outcome (${error?.statusMessage ?? error?.message ?? 'unknown error'}) -- the write may or may not have landed.`)
-        return fail('needs-review', 'This invitation needs administrator review before it can be used.')
-      }
-    }
-  }
-
-  // Step 6: finalize.
-  const finalized = await finalizeInvitationAcceptedAtomic(tokenHash, attemptId, accountId)
+  // Steps 5+6: grant membership and finalize, together, in ONE Postgres
+  // transaction (Player Onboarding Pass 3). See
+  // grantMembershipAndFinalizeInvitationAtomic's own header in
+  // world-invitation-atomic.ts for the full rationale -- this closes the
+  // split-brain window where a membership write could land for real while
+  // the invitation itself stayed needs_review. The ordinary GM "Add
+  // Member" flow (addMember/membershipExists) is untouched and still used
+  // for every other membership grant in the app; this call path is used
+  // only here.
+  const finalized = await grantMembershipAndFinalizeInvitationAtomic(tokenHash, attemptId, accountId, worldId)
   if (!finalized.ok) {
     if (finalized.reason === 'persistence-unconfigured' || finalized.reason === 'persistence-failure') {
       invitationStoreError('redeemInvitation.finalize', new Error(finalized.message))
     }
     // Including the row now being needs_review, flagged by a concurrent
-    // observer while this write was in flight -- stop, no login, per the
-    // invariant below. Best-effort flag in case it is something else.
+    // observer while this transaction was in flight -- stop, no login, per
+    // the invariant below. No membership row is left behind either (the
+    // whole transaction rolled back). Best-effort flag in case it is
+    // something else.
     await tryMarkNeedsReview(tokenHash, attemptId, `Finalization could not confirm acceptance (${finalized.message}) -- an uncertain outcome.`)
     return fail('needs-review', 'This invitation needs administrator review before it can be used.')
   }

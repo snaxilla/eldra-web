@@ -25,6 +25,7 @@ import AdminPlayerCharacterDrawer from '~/components/admin/AdminPlayerCharacterD
 import AdminHomebrewForgePanel from '~/components/admin/homebrew/AdminHomebrewForgePanel.vue'
 import AdminRulesPanel from '~/components/admin/rules/AdminRulesPanel.vue'
 import AdminMembersPanel from '~/components/admin/members/AdminMembersPanel.vue'
+import AdminInvitationsPanel from '~/components/admin/members/AdminInvitationsPanel.vue'
 import AdminContentPacksPanel from '~/components/admin/content-packs/AdminContentPacksPanel.vue'
 import AdminProjectHealthPanel from '~/components/admin/health/AdminProjectHealthPanel.vue'
 import { GAME_ADMIN_SECTIONS, type GameAdminPanelKey } from '~/components/admin/gameAdminSections'
@@ -872,10 +873,10 @@ async function refreshAdmin() {
         :world-id="worldId"
       />
 
-      <AdminMembersPanel
-        v-else-if="activePanel === 'accounts'"
-        :world-id="worldId"
-      />
+      <template v-else-if="activePanel === 'accounts'">
+        <AdminMembersPanel :world-id="worldId" />
+        <AdminInvitationsPanel :world-id="worldId" />
+      </template>
 
       <section
         v-else-if="activePanel === 'player'"

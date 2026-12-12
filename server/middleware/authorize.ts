@@ -68,12 +68,28 @@ export const PUBLIC_API_ROUTES = new Set([
 // hardcoded list of module paths that would need updating per module.
 const INTERNAL_API_PREFIXES = ['/api/_']
 
+// Player Onboarding Pass 2 (Email Invite Flow): the invitation preview
+// (`server/api/invitations/[token].get.ts`) and accept
+// (`server/api/invitations/[token]/accept.post.ts`) routes are PUBLIC by
+// design -- a recipient who has never signed in must be able to open the
+// emailed link and, on accept, set a password. Both carry the raw token
+// as a path SEGMENT, so an exact-match Set (PUBLIC_API_ROUTES above)
+// cannot express "every token value" -- a prefix check is required. Kept
+// as its own list, deliberately NOT folded into isPublicApiRoute's exact
+// match for /api/auth/**, whose own test coverage asserts "no prefix
+// match" there -- these are two different public-route shapes (a fixed
+// set of auth endpoints vs. a token-parameterized public resource), not
+// one generalized rule. The GM-facing invitation routes
+// (`/api/worlds/[id]/invitations/**`) are a DIFFERENT path prefix
+// entirely and stay behind deny-by-default like any other route.
+const PUBLIC_API_ROUTE_PREFIXES = ['/api/invitations/']
+
 export function isApiRoute(pathname: string): boolean {
   return pathname.startsWith('/api/')
 }
 
 export function isPublicApiRoute(pathname: string): boolean {
-  return PUBLIC_API_ROUTES.has(pathname)
+  return PUBLIC_API_ROUTES.has(pathname) || PUBLIC_API_ROUTE_PREFIXES.some((prefix) => pathname.startsWith(prefix))
 }
 
 export function isInternalApiRoute(pathname: string): boolean {

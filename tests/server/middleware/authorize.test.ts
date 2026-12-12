@@ -78,6 +78,29 @@ describe('isApiRoute / isPublicApiRoute / requiresAuthentication -- pure routing
     expect(isPublicApiRoute('/api/auth/oidc/')).toBe(false)
   })
 
+  // Player Onboarding Pass 2 (Email Invite Flow): UNLIKE /api/auth/**
+  // above, these two ARE prefix-matched -- the raw invitation token is a
+  // path segment, so no fixed Set of exact strings could ever cover every
+  // token. Any string under /api/invitations/ is public.
+  it('the public invitation preview and accept routes are public for any token value', () => {
+    expect(isPublicApiRoute('/api/invitations/abc123')).toBe(true)
+    expect(isPublicApiRoute('/api/invitations/abc123/accept')).toBe(true)
+    expect(isPublicApiRoute('/api/invitations/some-other-token-value')).toBe(true)
+    expect(requiresAuthentication('/api/invitations/abc123')).toBe(false)
+    expect(requiresAuthentication('/api/invitations/abc123/accept')).toBe(false)
+  })
+
+  // The GM-facing invitation routes are a DIFFERENT path prefix
+  // (/api/worlds/:id/invitations/**, not /api/invitations/**) and must
+  // stay behind deny-by-default like any other route -- creating,
+  // resending, revoking, or listing invitations requires an authenticated
+  // GM/Owner, never an anonymous caller.
+  it('the GM-facing /api/worlds/:id/invitations/** routes are NOT public -- a different path prefix entirely', () => {
+    expect(isPublicApiRoute('/api/worlds/1/invitations')).toBe(false)
+    expect(isPublicApiRoute('/api/worlds/1/invitations/abc123/resend')).toBe(false)
+    expect(requiresAuthentication('/api/worlds/1/invitations')).toBe(true)
+  })
+
   it('non-API paths never require authentication, regardless of the allow-list', () => {
     expect(requiresAuthentication('/worlds/1')).toBe(false)
     expect(requiresAuthentication('/login')).toBe(false)

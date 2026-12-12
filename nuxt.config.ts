@@ -43,10 +43,27 @@ export default defineNuxtConfig({
     // PRIVATE (server only)
     directusToken: process.env.DIRECTUS_TOKEN || '',
 
+    // Player Onboarding Pass 2 (Email Invite Flow) -- provider-neutral
+    // SMTP, read by server/utils/mailer.ts. Unset by default; see that
+    // module's own isMailerConfigured() for the "all five must be set"
+    // gate, and CLAUDE.md-adjacent Final Report for the exact Dokploy
+    // values (placeholders only, never a real key).
+    smtpHost: process.env.SMTP_HOST || '',
+    smtpPort: process.env.SMTP_PORT || '',
+    smtpUser: process.env.SMTP_USER || '',
+    smtpPass: process.env.SMTP_PASS || '',
+    smtpFromAddress: process.env.SMTP_FROM_ADDRESS || '',
+    smtpFromName: process.env.SMTP_FROM_NAME || '',
+
     public: {
       directusUrl:
         process.env.NUXT_PUBLIC_DIRECTUS_URL ||
-        'https://directus.theledouxs.com'
+        'https://directus.theledouxs.com',
+
+      // Used to build the emailed acceptance link
+      // (`${appBaseUrl}/invitations/${rawToken}`) -- see
+      // server/utils/world-invitations.ts's createInvitation.
+      appBaseUrl: process.env.APP_BASE_URL || ''
     }
   },
 

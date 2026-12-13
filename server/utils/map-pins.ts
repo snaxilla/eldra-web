@@ -1,6 +1,7 @@
 import type { Principal } from './authorization'
-import { mayReadRecord } from './record-visibility'
+import { isWorldOwnerOrGM, mayReadRecord } from './record-visibility'
 import { isPinReadable, type MapVisibilityInfo } from './map-visibility'
+import type { StoredPinVisibility } from '../../app/lib/eldra/map-pin-audience'
 
 type ResolvedPinRecord = {
   id: string
@@ -22,7 +23,16 @@ type ResolvedPinRecord = {
   // Populated for every returned pin, GM or Player: a Player only ever
   // receives pins `listPinsForMap` already decided they may read, so this
   // field can never itself disclose a hidden pin's existence to them.
+  //
+  // Selective pin reveals pass -- 'specific' is the one new value;
+  // `visibilityAccountIds` is only meaningful alongside it. Same
+  // never-discloses-a-hidden-pin property holds: a Player viewing a
+  // "Specific Players" pin they ARE included in still sees every other
+  // included account id here too, but never a pin they are NOT included
+  // in at all (that pin is filtered out of the result entirely, by
+  // listPinsForMap, before resolvePin ever runs).
   visibility: string | null
+  visibilityAccountIds: string[] | null
   entity: null | {
     id: number
     title: string
@@ -291,6 +301,9 @@ async function resolvePin(item: any, principal: Principal | null): Promise<Resol
     imageUrl: pinImageUrl,
     inheritFromEntity,
     visibility: item?.visibility ?? null,
+    visibilityAccountIds: Array.isArray(item?.visibility_account_ids)
+      ? item.visibility_account_ids.map((id: unknown) => String(id))
+      : null,
     entity,
     linkedMap,
     resolvedTitle,
@@ -334,22 +347,42 @@ export async function listPinsForMap(
   params.append('fields[]', 'image')
   params.append('fields[]', 'inherit_from_entity')
   params.append('fields[]', 'visibility')
+  params.append('fields[]', 'visibility_account_ids')
   params.set('sort', 'sort')
   params.set('limit', '500')
 
   const json = await dxFetch(`/items/map_pins?${params.toString()}`)
   const items = Array.isArray(json?.data) ? json.data : []
-  const readableItems = items.filter((item: any) => isPinReadable(principal, mapInfo, item?.visibility))
+  const readableItems = items.filter((item: any) =>
+    isPinReadable(principal, mapInfo, item?.visibility, item?.visibility_account_ids)
+  )
 
-  return await Promise.all(readableItems.map((item: any) => resolvePin(item, principal)))
+  const resolvedPins = await Promise.all(readableItems.map((item: any) => resolvePin(item, principal)))
+
+  // Selective pin reveals pass -- a "Specific Players" pin's OWN roster
+  // of included accounts is a GM-authoring detail, not something an
+  // included Player needs echoed back to them just because they can read
+  // the pin itself. Only Owner/GM (who already sees every pin's roster
+  // in the editor) gets this field populated; every other reader gets
+  // `null` here regardless of their own membership in it.
+  if (isWorldOwnerOrGM(principal, mapInfo.worldId)) return resolvedPins
+  return resolvedPins.map((pin) => ({ ...pin, visibilityAccountIds: null }))
 }
 
-export async function setPinVisibility(pinId: string, visibility: 'world' | 'private' | null) {
+export async function setPinAudience(
+  pinId: string,
+  stored: { visibility: StoredPinVisibility; accountIds: string[] | null }
+): Promise<{ visibility: StoredPinVisibility; accountIds: string[] | null }> {
   const json = await dxFetch(`/items/map_pins/${pinId}`, {
     method: 'PATCH',
-    body: JSON.stringify({ visibility })
+    body: JSON.stringify({ visibility: stored.visibility, visibility_account_ids: stored.accountIds })
   })
-  return { visibility: (json?.data?.visibility ?? visibility) as 'world' | 'private' | null }
+  return {
+    visibility: (json?.data?.visibility ?? stored.visibility) as StoredPinVisibility,
+    accountIds: Array.isArray(json?.data?.visibility_account_ids)
+      ? json.data.visibility_account_ids.map((id: unknown) => String(id))
+      : stored.accountIds
+  }
 }
 
 export async function createPin(data: {

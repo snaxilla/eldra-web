@@ -135,6 +135,49 @@ describe('isPinReadable', () => {
     expect(isPinReadable(player, mapInfo({ visibility: null }), 'nonsense-value')).toBe(false)
     expect(isPinReadable(gm, mapInfo({ visibility: null }), 'nonsense-value')).toBe(true)
   })
+
+  // Selective pin reveals pass -- "Specific Players" audience.
+  describe('specific-players audience', () => {
+    const otherPlayer = principal('acct-other-player', { [WORLD_ID]: ['world.read'] })
+
+    it('a pin set to specific-players is readable by a listed account', () => {
+      const info = mapInfo({ visibility: null })
+      expect(isPinReadable(player, info, 'specific', ['acct-player'])).toBe(true)
+    })
+
+    it('the SAME pin is NOT readable by a World member not on the list', () => {
+      const info = mapInfo({ visibility: null })
+      expect(isPinReadable(otherPlayer, info, 'specific', ['acct-player'])).toBe(false)
+    })
+
+    it('Owner/GM reads a specific-players pin regardless of the list', () => {
+      const info = mapInfo({ visibility: null })
+      expect(isPinReadable(gm, info, 'specific', ['acct-player'])).toBe(true)
+    })
+
+    it('map-editing capability (Worldbuilder) is still not a bypass for specific-players', () => {
+      const info = mapInfo({ visibility: null })
+      expect(isPinReadable(worldbuilder, info, 'specific', ['acct-player'])).toBe(false)
+    })
+
+    // This task's own explicit requirement, generalized: a targeted pin
+    // reveal must never grant access to a HIDDEN map, even to a listed
+    // account.
+    it('a specific-players pin does NOT widen access past a HIDDEN map', () => {
+      const info = mapInfo({ visibility: 'private' })
+      expect(isPinReadable(player, info, 'specific', ['acct-player'])).toBe(false)
+    })
+
+    it('an empty specific-players list hides the pin from every ordinary reader', () => {
+      const info = mapInfo({ visibility: null })
+      expect(isPinReadable(player, info, 'specific', [])).toBe(false)
+    })
+
+    it('a pin with no audience of its own inherits a map-level \'private\' default, same as before -- specific-players is purely additive', () => {
+      const info = mapInfo({ visibility: null, pinDefaultVisibility: 'private' })
+      expect(isPinReadable(player, info, null, null)).toBe(false)
+    })
+  })
 })
 
 describe('requireMapReadAccess', () => {
@@ -501,6 +544,60 @@ describe('classifyMapOwnedAsset', () => {
     await expect(classifyMapOwnedAsset(player, 'truly-pin-only-artwork')).resolves.toEqual({
       mapOwned: true,
       hidden: false
+    })
+  })
+
+  // Selective pin reveals pass -- "Specific Players" pin-only artwork,
+  // via BOTH generic asset routes (/api/assets/:id and
+  // /api/asset-proxy/:id both call classifyMapOwnedAsset, so this is the
+  // one shared enforcement point for each).
+  describe('specific-players pin-only artwork', () => {
+    const otherPlayer = principal('acct-other-player', { [WORLD_ID]: ['world.read'] })
+
+    it('a file used ONLY by a specific-players pin is served to the listed account', async () => {
+      mockDirectus({
+        pins: [{ map_id: 'visible-map', visibility: 'specific', visibility_account_ids: ['acct-player'] }],
+        mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+      })
+      await expect(classifyMapOwnedAsset(player, 'specific-pin-artwork')).resolves.toEqual({
+        mapOwned: true,
+        hidden: false
+      })
+    })
+
+    it('the SAME file is withheld from a World member not on the list', async () => {
+      mockDirectus({
+        pins: [{ map_id: 'visible-map', visibility: 'specific', visibility_account_ids: ['acct-player'] }],
+        mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+      })
+      checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
+      await expect(classifyMapOwnedAsset(otherPlayer, 'specific-pin-artwork')).resolves.toEqual({
+        mapOwned: true,
+        hidden: true
+      })
+    })
+
+    it('Owner/GM is served the file regardless of the roster', async () => {
+      mockDirectus({
+        pins: [{ map_id: 'visible-map', visibility: 'specific', visibility_account_ids: ['acct-player'] }],
+        mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+      })
+      await expect(classifyMapOwnedAsset(gm, 'specific-pin-artwork')).resolves.toEqual({
+        mapOwned: true,
+        hidden: false
+      })
+    })
+
+    it('a specific-players pin does NOT unblock the file when its own map is HIDDEN, even for a listed account', async () => {
+      mockDirectus({
+        pins: [{ map_id: 'gm-map', visibility: 'specific', visibility_account_ids: ['acct-player'] }],
+        mapsById: { 'gm-map': { id: 'gm-map', world: WORLD_ID, visibility: 'private' } }
+      })
+      checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
+      await expect(classifyMapOwnedAsset(player, 'specific-pin-artwork')).resolves.toEqual({
+        mapOwned: true,
+        hidden: true
+      })
     })
   })
 

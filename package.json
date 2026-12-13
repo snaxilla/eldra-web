@@ -30,6 +30,7 @@
     "directus:alter-maps-visibility": "node scripts/directus/alter-maps-visibility.mjs",
     "directus:alter-map-pins-visibility": "node scripts/directus/alter-map-pins-visibility.mjs",
     "directus:alter-maps-pin-default-visibility": "node scripts/directus/alter-maps-pin-default-visibility.mjs",
+    "directus:alter-map-pins-audience": "node scripts/directus/alter-map-pins-audience.mjs",
     "directus:verify-content-workspaces": "node scripts/directus/verify-content-workspaces-schema.mjs",
     "directus:bootstrap-platform-admin": "node scripts/directus/bootstrap-eldra-platform-admin.mjs",
     "directus:bootstrap": "node scripts/directus/bootstrap.mjs",

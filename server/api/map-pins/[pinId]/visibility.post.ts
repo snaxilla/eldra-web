@@ -1,24 +1,36 @@
-// POST /api/map-pins/:pinId/visibility -- Player World Map pass. GM pin
-// visibility control -- "Visible to Players" vs. "GM Only" for an
-// individual pin, the pin-editor twin of
-// server/api/worlds/[id]/maps/[mapId]/layer-visibility.post.ts.
+// POST /api/map-pins/:pinId/visibility -- GM pin audience control.
+//
+// Selective pin reveals pass: generalizes the previous binary 'world' /
+// 'private' toggle into the shared Audience rule
+// (app/lib/eldra/audience.ts) -- "Inherit Map Default" | "GM Only" |
+// "Visible to Players" | "Specific Players" -- the FIRST real use of
+// that rule, deliberately speaking the clean {mode, accountIds} wire
+// shape (not the legacy 'world'/'private' strings map_pins happens to be
+// stored as) so a future article-editor Restricted Block can reuse the
+// identical request/response contract rather than inventing its own.
+// See app/lib/eldra/map-pin-audience.ts for the storage-shape
+// translation at each end.
 //
 // Gated at Owner/GM (`requireMapVisibilityWriteAccess`), NOT
-// `world.map.edit` -- the ordinary PATCH route for a pin's other fields
-// (index.patch.ts) uses `world.map.edit`, which Worldbuilder also holds,
-// but visibility writes follow the SAME write-authority rule every other
-// visibility control in this pass uses: letting Worldbuilder reveal a
-// GM-only pin (or a pin on a GM-only map) would reopen the read policy's
-// own "Worldbuilder is not a visibility bypass" rule through the back
-// door. See server/utils/map-visibility.ts's header for the fuller
-// rationale, shared verbatim by every visibility write route in this
-// system.
+// `world.map.edit` -- same write-authority rule every other visibility
+// control in this system uses (see server/utils/map-visibility.ts's
+// header for the fuller rationale).
+//
+// 'specific-players' requires every given accountId to already be a
+// member of THIS World (checked against `listMembersForWorld`, the same
+// list the editor's own picker is built from). A non-member's accountId
+// could never be produced by the actual picker UI, so rejecting it here
+// catches a forged/stale request, not a real workflow -- and it would be
+// meaningless to grant anyway, since a non-member holds no `world.read`
+// at all and the base-map requirement in `isPinReadable` would still
+// deny them regardless.
+import { isAudienceMode, type Audience } from '../../../../app/lib/eldra/audience'
+import { audienceFromPinRow, audienceToPinRow } from '../../../../app/lib/eldra/map-pin-audience'
 import { directusServiceRequest } from '../../../utils/directus'
 import { requireMapVisibilityWriteAccess } from '../../../utils/map-visibility'
-import { setPinVisibility } from '../../../utils/map-pins'
+import { setPinAudience } from '../../../utils/map-pins'
 import { broadcastMapVisibilityChanged } from '../../../utils/map-realtime-bridge'
-
-const WRITABLE_VISIBILITY_VALUES = ['world', 'private'] as const
+import { listMembersForWorld } from '../../../utils/world-memberships'
 
 export default defineEventHandler(async (event) => {
   const pinId = String(getRouterParam(event, 'pinId') || '')
@@ -48,16 +60,52 @@ export default defineEventHandler(async (event) => {
 
   await requireMapVisibilityWriteAccess(principal, worldId, mapId)
 
-  const body = await readBody(event).catch(() => ({}))
-  const visibility = String(body?.visibility || '')
+  const body = await readBody(event).catch(() => ({})) as any
+  const mode = String(body?.audience?.mode || '')
 
-  if (!WRITABLE_VISIBILITY_VALUES.includes(visibility as 'world' | 'private')) {
-    throw createError({ statusCode: 400, statusMessage: "visibility must be 'world' or 'private'" })
+  if (!isAudienceMode(mode)) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: "audience.mode must be one of: inherit, gm-only, world, specific-players"
+    })
   }
 
-  const result = await setPinVisibility(pinId, visibility as 'world' | 'private')
+  let audience: Audience
+
+  if (mode === 'specific-players') {
+    const rawIds: unknown[] = Array.isArray(body?.audience?.accountIds) ? body.audience.accountIds : []
+    const accountIds = Array.from(
+      new Set(rawIds.map((id) => String(id)).filter((id) => id.length > 0))
+    )
+
+    const members = await listMembersForWorld(worldId)
+    const memberAccountIds = new Set(members.map((member) => member.accountId))
+    const invalidAccountIds = accountIds.filter((id) => !memberAccountIds.has(id))
+
+    if (invalidAccountIds.length > 0) {
+      throw createError({
+        statusCode: 400,
+        statusMessage: 'One or more selected accounts are not members of this world'
+      })
+    }
+
+    audience = { mode: 'specific-players', accountIds }
+  } else if (mode === 'inherit') {
+    audience = { mode: 'inherit' }
+  } else if (mode === 'gm-only') {
+    audience = { mode: 'gm-only' }
+  } else {
+    audience = { mode: 'world' }
+  }
+
+  const stored = audienceToPinRow(audience)
+  const result = await setPinAudience(pinId, stored)
 
   broadcastMapVisibilityChanged(worldId, 'pins')
 
-  return { success: true, pinId, visibility: result.visibility }
+  return {
+    success: true,
+    pinId,
+    audience: audienceFromPinRow(result.visibility, result.accountIds)
+  }
 })

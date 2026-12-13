@@ -27,6 +27,8 @@ import MapEmptyState from '~/components/world/map/MapEmptyState.vue'
 import { canEditWorldMaps, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
 import { useWorldMapVisibilityStream, type MapVisibilityStreamEvent } from '~/composables/useWorldMapVisibilityStream'
 import { resolveMapVisibilityRefetchPlan } from '~/lib/eldra/map-visibility-refetch'
+import type { Audience } from '~/lib/eldra/audience'
+import { audienceFromPinRow, audienceToPinRow } from '~/lib/eldra/map-pin-audience'
 import type { LayerObject, SceneModel } from '~/lib/eldra/scene'
 
 const route = useRoute()
@@ -177,6 +179,29 @@ async function loadMaps() {
 }
 
 await loadMaps()
+
+// Selective pin reveals pass -- the "Specific Players" audience picker
+// needs this World's member list (the exact roster GET
+// /api/worlds/:id/members already returns for AdminMembersPanel.vue) so
+// the GM picks WHO, never types a raw account id. Gated behind
+// canManageVisibility -- the same Owner/GM-only check this pass's own
+// pin-visibility write route enforces -- so a Player/Worldbuilder
+// session never even attempts a call that route would 403 on anyway.
+const worldMembersForAudience = ref<Array<{ accountId: string; displayName: string; role: string }>>([])
+
+async function loadWorldMembersForAudience() {
+  if (!canManageVisibility.value) return
+  try {
+    const response = await $fetch<{ members: Array<{ accountId: string; displayName: string; role: string }> }>(
+      `/api/worlds/${worldId.value}/members`
+    )
+    worldMembersForAudience.value = response.members || []
+  } catch {
+    worldMembersForAudience.value = []
+  }
+}
+
+await loadWorldMembersForAudience()
 
 const activeMap = computed(() => {
   const list = maps.value || []
@@ -1240,6 +1265,7 @@ function openNewPinEditor(coords: { x: number; y: number }) {
     imageUrl: null,
     inheritFromEntity: true,
     visibility: null,
+    visibilityAccountIds: null,
   }
 
   showPinEditor.value = true
@@ -1300,6 +1326,7 @@ function editPin(pin: any) {
     imageUrl: pin.imageUrl || null,
     inheritFromEntity: pin.inheritFromEntity !== false,
     visibility: pin.visibility ?? null,
+    visibilityAccountIds: pin.visibilityAccountIds ?? null,
   }
 
   showPinEditor.value = true
@@ -1322,25 +1349,35 @@ function closePinEditor() {
 // the open editor draft and the live `pins` list, so the map re-renders
 // (or, for a Player elsewhere, the next broadcast-triggered refetch
 // re-renders) without waiting for the editor's own "Update Pin" save.
-function effectivePinVisibility(pin: any): 'world' | 'private' {
-  return pin?.visibility === 'private' ? 'private' : 'world'
+//
+// Selective pin reveals pass -- `effectivePinVisibility` is now
+// `effectivePinAudience`, returning the pin's own full Audience (never
+// the resolved "who can see it right now" policy -- that resolution,
+// including the map-level default, happens server-side in
+// isPinReadable). `setPinVisibility` is now `setPinAudience`, speaking
+// the same {mode, accountIds} shape the route itself uses.
+function effectivePinAudience(pin: any): Audience {
+  return audienceFromPinRow(pin?.visibility ?? null, pin?.visibilityAccountIds ?? null)
 }
 
-async function setPinVisibility(pinId: string, visibility: 'world' | 'private') {
+async function setPinAudience(pinId: string, audience: Audience) {
   if (!pinId) return
 
-  const result = await $fetch<{ success: boolean; pinId: string; visibility: 'world' | 'private' | null }>(
+  const result = await $fetch<{ success: boolean; pinId: string; audience: Audience }>(
     `/api/map-pins/${pinId}/visibility`,
-    { method: 'POST', body: { visibility } }
+    { method: 'POST', body: { audience } }
   )
 
+  const stored = audienceToPinRow(result.audience)
+
   if (editingPin.value && String(editingPin.value.id) === String(pinId)) {
-    editingPin.value.visibility = result.visibility
+    editingPin.value.visibility = stored.visibility
+    editingPin.value.visibilityAccountIds = stored.accountIds
   }
 
   const idx = pins.value.findIndex((p: any) => String(p.id) === String(pinId))
   if (idx !== -1) {
-    pins.value[idx] = { ...pins.value[idx], visibility: result.visibility }
+    pins.value[idx] = { ...pins.value[idx], visibility: stored.visibility, visibilityAccountIds: stored.accountIds }
   }
 }
 
@@ -1876,7 +1913,8 @@ watch(pendingSearchSelection, async (selection) => {
       :map-options="mapOptions"
       :move-active="movePinActive"
       :can-manage-visibility="canManageVisibility"
-      :visibility="editingPin ? effectivePinVisibility(editingPin) : 'world'"
+      :audience="editingPin ? effectivePinAudience(editingPin) : { mode: 'inherit' }"
+      :world-members="worldMembersForAudience"
       @close="closePinEditor"
       @save="savePin"
       @create-article="createArticleFromPin"
@@ -1884,7 +1922,7 @@ watch(pendingSearchSelection, async (selection) => {
       @start-move="startMovePin"
       @confirm-move="confirmMovePin"
       @cancel-move="cancelMovePin"
-      @set-visibility="(value) => editingPin?.id && setPinVisibility(editingPin.id, value)"
+      @set-audience="(value) => editingPin?.id && setPinAudience(editingPin.id, value)"
     />
 
     <MapImageOverlayEditor

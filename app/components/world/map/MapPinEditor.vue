@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import MapPinEditorHeader from '~/components/world/map/MapPinEditorHeader.vue'
+import type { Audience } from '~/lib/eldra/audience'
 
-defineProps<{
+type AudienceMember = { accountId: string; displayName: string; role: string }
+
+const props = defineProps<{
   open: boolean
   editingPin: any | null
   worldId: string | number
@@ -23,7 +26,17 @@ defineProps<{
   // who could otherwise edit this pin's other fields, since showing it to
   // them would only invite a 403 on click.
   canManageVisibility?: boolean
-  visibility?: 'world' | 'private'
+  // Selective pin reveals pass -- replaces the old binary `visibility`
+  // prop with the pin's own full Audience (see app/lib/eldra/audience.ts).
+  // This is the pin's OWN setting, never the resolved "who can actually
+  // see it right now" policy -- 'inherit' is a real, distinct, selectable
+  // state here, shown as its own button, not silently folded into
+  // 'world' the way the old two-button toggle did.
+  audience?: Audience
+  // Eligible members of this world for the "Specific Players" picker --
+  // the same roster GET /api/worlds/:id/members already returns (see
+  // AdminMembersPanel.vue). Owner/GM only, fetched by the parent page.
+  worldMembers?: AudienceMember[]
 }>()
 
 const emit = defineEmits<{
@@ -34,8 +47,30 @@ const emit = defineEmits<{
   (e: 'start-move'): void
   (e: 'confirm-move'): void
   (e: 'cancel-move'): void
-  (e: 'set-visibility', value: 'world' | 'private'): void
+  (e: 'set-audience', value: Audience): void
 }>()
+
+// No separate Save step, mirroring the old visibility toggle's own
+// immediate-on-click pattern exactly. Clicking "Specific Players" while
+// not already in that mode starts from an EMPTY roster (functionally
+// identical to GM Only until a member is checked below) rather than
+// guessing who the GM meant -- the checklist is how they're actually
+// added.
+// Read by the template -- kept as a plain `string[]` computed rather
+// than narrowing `props.audience.mode === 'specific-players'` inline in
+// the template, which Vue's template type-checker does not reliably
+// narrow across a v-if/v-for boundary the way script-side code does.
+const specificPlayerAccountIds = computed<string[]>(() =>
+  props.audience?.mode === 'specific-players' ? [...props.audience.accountIds] : []
+)
+
+function toggleSpecificPlayer(accountId: string, checked: boolean) {
+  const current = specificPlayerAccountIds.value
+  const next = checked
+    ? Array.from(new Set([...current, accountId]))
+    : current.filter((id) => id !== accountId)
+  emit('set-audience', { mode: 'specific-players', accountIds: next })
+}
 
 const PIN_TYPE_OPTIONS = [
   { label: 'Location', value: 'location' },
@@ -333,10 +368,21 @@ const ICON_OPTIONS = [
               <button
                 type="button"
                 class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
-                :class="visibility === 'world'
+                :class="audience?.mode === 'inherit'
                   ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
                   : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
-                @click="emit('set-visibility', 'world')"
+                @click="emit('set-audience', { mode: 'inherit' })"
+              >
+                Inherit Map Default
+              </button>
+
+              <button
+                type="button"
+                class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+                :class="audience?.mode === 'world'
+                  ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                  : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                @click="emit('set-audience', { mode: 'world' })"
               >
                 Visible to Players
               </button>
@@ -344,17 +390,55 @@ const ICON_OPTIONS = [
               <button
                 type="button"
                 class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
-                :class="visibility === 'private'
+                :class="audience?.mode === 'gm-only'
                   ? 'border-amber-400/45 bg-amber-400/16 text-amber-100'
                   : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
-                @click="emit('set-visibility', 'private')"
+                @click="emit('set-audience', { mode: 'gm-only' })"
               >
                 GM Only
               </button>
+
+              <button
+                type="button"
+                class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+                :class="audience?.mode === 'specific-players'
+                  ? 'border-sky-400/45 bg-sky-400/16 text-sky-100'
+                  : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                @click="emit('set-audience', { mode: 'specific-players', accountIds: specificPlayerAccountIds })"
+              >
+                Specific Players
+              </button>
+            </div>
+
+            <div
+              v-if="audience?.mode === 'specific-players'"
+              class="mt-3 space-y-1.5 border border-eldra-accent/18 bg-eldra-panel/40 px-3 py-2.5"
+            >
+              <p class="text-xs text-eldra-text-faint">
+                Visible only to the members checked below (and the GM). Check or uncheck to add or remove someone at any time.
+              </p>
+
+              <label
+                v-for="member in worldMembers"
+                :key="member.accountId"
+                class="flex items-center gap-2 py-0.5 text-xs text-eldra-text-soft"
+              >
+                <input
+                  type="checkbox"
+                  class="h-3.5 w-3.5 rounded border-white/10 bg-eldra-panel/72"
+                  :checked="specificPlayerAccountIds.includes(member.accountId)"
+                  @change="toggleSpecificPlayer(member.accountId, ($event.target as HTMLInputElement).checked)"
+                >
+                <span>{{ member.displayName }} <span class="text-eldra-text-faint">({{ member.role }})</span></span>
+              </label>
+
+              <p v-if="!worldMembers?.length" class="text-xs text-eldra-text-faint">
+                No other members in this world yet.
+              </p>
             </div>
 
             <p class="mt-2 text-xs leading-5 text-eldra-text-faint">
-              Hides this pin alone from Players. The base map and every other pin stay as visible as they already are.
+              The base map and every other pin stay as visible as they already are. A hidden map stays hidden no matter what this pin is set to.
             </p>
           </div>
         </div>

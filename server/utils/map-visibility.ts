@@ -54,6 +54,8 @@ import { requireCapability } from './authorization'
 import { directusServiceRequest } from './directus'
 import { checkFileUsage, withUsageScanAdmission } from './media-usage'
 import { isWorldOwnerOrGM, mayReadRecord } from './record-visibility'
+import { isAudienceMember, resolveAudience, type Audience } from '../../app/lib/eldra/audience'
+import { audienceFromMapPinDefault, audienceFromPinRow } from '../../app/lib/eldra/map-pin-audience'
 
 export type MapVisibilityInfo = {
   id: string
@@ -213,14 +215,39 @@ export function isLayerReadable(
 // still overrides this default and stays revealed -- "reveal a single pin
 // without exposing the rest" falls directly out of this one-line change,
 // with no new per-pin mechanism needed beyond the one that already existed.
+//
+// Selective pin reveals pass -- generalizes the `pinVisibility ??
+// mapInfo.pinDefaultVisibility` fallback above into the shared Audience
+// rule (app/lib/eldra/audience.ts): a pin's own audience (now possibly
+// "Specific Players", not just world/private) resolves against the
+// map's own default, and an still-unresolved 'inherit' after THAT falls
+// to the same legacy-empty-means-'world' rule as before. The Owner/GM
+// bypass is now explicit here (`isWorldOwnerOrGM`) rather than inherited
+// from a second `mayReadRecord` call, because "Specific Players" has no
+// equivalent in record-visibility.ts's own vocabulary -- but it is the
+// SAME bypass, checked at the SAME point (after the map's own
+// readability, before the pin's own value is ever consulted), so an
+// existing 'world'/'private' pin's access is completely unchanged by
+// this rewrite. `pinAudienceAccountIds` is optional so every pre-existing
+// call site that only ever passed a raw visibility string keeps
+// compiling and behaving identically (an absent list is read as "no
+// one," which only matters when `pinVisibility === 'specific'' -- a
+// value no pre-existing caller could have stored).
 export function isPinReadable(
   principal: Principal | null,
   mapInfo: MapVisibilityInfo,
-  pinVisibility: unknown
+  pinVisibility: unknown,
+  pinAudienceAccountIds?: unknown
 ): boolean {
   if (!mayReadRecord(principal, { worldId: mapInfo.worldId, visibility: mapInfo.visibility })) return false
-  const effectivePinVisibility = pinVisibility ?? mapInfo.pinDefaultVisibility
-  return mayReadRecord(principal, { worldId: mapInfo.worldId, visibility: effectivePinVisibility })
+  if (isWorldOwnerOrGM(principal, mapInfo.worldId)) return true
+
+  const pinAudience = audienceFromPinRow(pinVisibility, pinAudienceAccountIds)
+  const mapDefaultAudience = audienceFromMapPinDefault(mapInfo.pinDefaultVisibility)
+  const resolved = resolveAudience(pinAudience, mapDefaultAudience)
+  const finalAudience: Audience = resolved.mode === 'inherit' ? { mode: 'world' } : resolved
+
+  return isAudienceMember(finalAudience, principal ? principal.accountId : null)
 }
 
 // A Directus-filter twin of `mayReadRecord`'s per-row decision, for
@@ -280,15 +307,18 @@ async function findMapsByImageFile(fileId: string): Promise<Array<{ world: unkno
 // `isPinReadable`, not just the pin's map. Before this pass every pin
 // inherited its map's visibility outright (no column of its own existed),
 // so only `map_id` was ever needed.
-async function findPinOwnersByImageFile(fileId: string): Promise<Array<{ mapId: string; visibility: unknown }>> {
+// Selective pin reveals pass: also returns each matching pin's own
+// `visibility_account_ids` -- `isPinReadable` now needs both fields to
+// decide a "Specific Players" pin's access, not just `visibility`.
+async function findPinOwnersByImageFile(fileId: string): Promise<Array<{ mapId: string; visibility: unknown; accountIds: unknown }>> {
   const res: any = await directusServiceRequest('/items/map_pins', {
     method: 'GET',
-    query: { filter: { image: { _eq: fileId } }, fields: 'map_id,visibility', limit: 200 }
+    query: { filter: { image: { _eq: fileId } }, fields: 'map_id,visibility,visibility_account_ids', limit: 200 }
   })
   const rows = Array.isArray(res?.data) ? res.data : []
   return rows
     .filter((row: any) => row?.map_id != null && row.map_id !== '')
-    .map((row: any) => ({ mapId: String(row.map_id), visibility: row.visibility }))
+    .map((row: any) => ({ mapId: String(row.map_id), visibility: row.visibility, accountIds: row.visibility_account_ids }))
 }
 
 // Returns each matching overlay's own `objectId` -- the `layer_visibility`
@@ -383,7 +413,7 @@ export async function classifyMapOwnedAsset(
     const mapInfo = await loadMapVisibilityInfo(owner.mapId)
     if (!mapInfo) continue
     worldIds.add(mapInfo.worldId)
-    if (isPinReadable(principal, mapInfo, owner.visibility)) return visible
+    if (isPinReadable(principal, mapInfo, owner.visibility, owner.accountIds)) return visible
   }
 
   // Every OTHER surface a file id can legitimately be referenced from

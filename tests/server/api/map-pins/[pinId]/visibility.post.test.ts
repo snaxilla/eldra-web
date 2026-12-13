@@ -1,14 +1,19 @@
-// POST /api/map-pins/:pinId/visibility -- Player World Map pass. The GM
-// pin visibility control. Mirrors
-// tests/server/api/map-pins/[pinId]/index.patch.test.ts's own routing
-// shape (pin -> map -> World, via sequential directusServiceRequest
-// calls), but exercises the REAL `requireMapVisibilityWriteAccess` (not
-// mocked) so the Owner/GM-only write-authority boundary -- deliberately
-// narrower than index.patch.ts's own `world.map.edit` gate, see this
-// route's own header -- is genuinely proven, not just assumed.
-// `setPinVisibility`/`broadcastMapVisibilityChanged` are mocked so this
-// file stays about routing/authorization, matching index.patch.test.ts's
-// own convention of mocking `updatePin`.
+// POST /api/map-pins/:pinId/visibility -- GM pin audience control.
+// Mirrors tests/server/api/map-pins/[pinId]/index.patch.test.ts's own
+// routing shape (pin -> map -> World, via sequential
+// directusServiceRequest calls), but exercises the REAL
+// `requireMapVisibilityWriteAccess` (not mocked) so the Owner/GM-only
+// write-authority boundary -- deliberately narrower than
+// index.patch.test.ts's own `world.map.edit` gate, see this route's own
+// header -- is genuinely proven, not just assumed.
+// `setPinAudience`/`broadcastMapVisibilityChanged`/`listMembersForWorld`
+// are mocked so this file stays about routing/authorization/validation,
+// matching index.patch.test.ts's own convention of mocking `updatePin`.
+//
+// Selective pin reveals pass -- generalizes the old `{visibility:
+// 'world'|'private'}` body into `{audience: {mode, accountIds?}}`; adds
+// coverage for every new mode plus the specific-players membership
+// validation this route now performs via `listMembersForWorld`.
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { H3Event } from 'h3'
 import type { Principal, WorldCapability } from '../../../../../server/utils/authorization'
@@ -21,12 +26,12 @@ vi.mock('../../../../../server/utils/directus', () => ({
   directusServiceRequest: directusServiceRequestMock
 }))
 
-const { setPinVisibilityMock } = vi.hoisted(() => ({
-  setPinVisibilityMock: vi.fn()
+const { setPinAudienceMock } = vi.hoisted(() => ({
+  setPinAudienceMock: vi.fn()
 }))
 
 vi.mock('../../../../../server/utils/map-pins', () => ({
-  setPinVisibility: setPinVisibilityMock
+  setPinAudience: setPinAudienceMock
 }))
 
 const { broadcastMapVisibilityChangedMock } = vi.hoisted(() => ({
@@ -35,6 +40,14 @@ const { broadcastMapVisibilityChangedMock } = vi.hoisted(() => ({
 
 vi.mock('../../../../../server/utils/map-realtime-bridge', () => ({
   broadcastMapVisibilityChanged: broadcastMapVisibilityChangedMock
+}))
+
+const { listMembersForWorldMock } = vi.hoisted(() => ({
+  listMembersForWorldMock: vi.fn()
+}))
+
+vi.mock('../../../../../server/utils/world-memberships', () => ({
+  listMembersForWorld: listMembersForWorldMock
 }))
 
 vi.hoisted(() => Object.assign(globalThis as any, {
@@ -78,55 +91,146 @@ function mockHappyPathLookups(mapOverrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   directusServiceRequestMock.mockReset()
-  setPinVisibilityMock.mockReset().mockResolvedValue({ visibility: 'private' })
+  setPinAudienceMock.mockReset().mockResolvedValue({ visibility: 'private', accountIds: null })
   broadcastMapVisibilityChangedMock.mockReset()
+  listMembersForWorldMock.mockReset().mockResolvedValue([])
 })
 
 describe('POST /api/map-pins/:pinId/visibility', () => {
   it('missing pinId: 400', async () => {
     await expect(handler({ context: { params: {}, body: {}, principal: principal({}) } } as unknown as H3Event))
       .rejects.toMatchObject({ statusCode: 400 })
-    expect(setPinVisibilityMock).not.toHaveBeenCalled()
+    expect(setPinAudienceMock).not.toHaveBeenCalled()
   })
 
   it('pin does not exist: 404, nothing written', async () => {
     directusServiceRequestMock.mockResolvedValueOnce({ data: null })
     const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
-    await expect(handler(event(p, { visibility: 'private' }))).rejects.toMatchObject({ statusCode: 404 })
-    expect(setPinVisibilityMock).not.toHaveBeenCalled()
+    await expect(handler(event(p, { audience: { mode: 'gm-only' } }))).rejects.toMatchObject({ statusCode: 404 })
+    expect(setPinAudienceMock).not.toHaveBeenCalled()
   })
 
   it('a Player (world.read only): 403 before any write, delegated entirely to requireMapVisibilityWriteAccess', async () => {
     mockHappyPathLookups()
     const p = principal({ [WORLD_ID]: ['world.read'] })
-    await expect(handler(event(p, { visibility: 'private' }))).rejects.toMatchObject({ statusCode: 403 })
-    expect(setPinVisibilityMock).not.toHaveBeenCalled()
+    await expect(handler(event(p, { audience: { mode: 'gm-only' } }))).rejects.toMatchObject({ statusCode: 403 })
+    expect(setPinAudienceMock).not.toHaveBeenCalled()
     expect(broadcastMapVisibilityChangedMock).not.toHaveBeenCalled()
   })
 
   it('a Worldbuilder (world.map.edit, NOT world.character.edit_any): 403 -- narrower gate than the ordinary pin PATCH route uses', async () => {
     mockHappyPathLookups()
     const p = principal({ [WORLD_ID]: ['world.map.edit', 'world.scene.edit', 'world.read'] })
-    await expect(handler(event(p, { visibility: 'private' }))).rejects.toMatchObject({ statusCode: 403 })
-    expect(setPinVisibilityMock).not.toHaveBeenCalled()
+    await expect(handler(event(p, { audience: { mode: 'gm-only' } }))).rejects.toMatchObject({ statusCode: 403 })
+    expect(setPinAudienceMock).not.toHaveBeenCalled()
   })
 
-  it('rejects an invalid visibility value', async () => {
+  it('rejects an invalid audience.mode', async () => {
     mockHappyPathLookups()
     const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
-    await expect(handler(event(p, { visibility: 'nonsense' }))).rejects.toMatchObject({ statusCode: 400 })
-    expect(setPinVisibilityMock).not.toHaveBeenCalled()
+    await expect(handler(event(p, { audience: { mode: 'nonsense' } }))).rejects.toMatchObject({ statusCode: 400 })
+    expect(setPinAudienceMock).not.toHaveBeenCalled()
   })
 
-  it('Owner/GM sets the pin to GM-only, broadcasts a pins-scope signal, and reports the result', async () => {
+  it('rejects a missing audience.mode (no audience given at all)', async () => {
     mockHappyPathLookups()
     const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
+    await expect(handler(event(p, {}))).rejects.toMatchObject({ statusCode: 400 })
+    expect(setPinAudienceMock).not.toHaveBeenCalled()
+  })
 
-    const result = await handler(event(p, { visibility: 'private' }))
+  it('Owner/GM sets the pin to GM-only, broadcasts a pins-scope signal, and reports the resolved audience', async () => {
+    mockHappyPathLookups()
+    const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
+    setPinAudienceMock.mockResolvedValue({ visibility: 'private', accountIds: null })
 
-    expect(setPinVisibilityMock).toHaveBeenCalledWith(PIN_ID, 'private')
+    const result = await handler(event(p, { audience: { mode: 'gm-only' } }))
+
+    expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'private', accountIds: null })
     expect(broadcastMapVisibilityChangedMock).toHaveBeenCalledWith(WORLD_ID, 'pins')
-    expect(result).toEqual({ success: true, pinId: PIN_ID, visibility: 'private' })
+    expect(result).toEqual({ success: true, pinId: PIN_ID, audience: { mode: 'gm-only' } })
+  })
+
+  it('writes \'world\' and reports it back', async () => {
+    mockHappyPathLookups()
+    const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
+    setPinAudienceMock.mockResolvedValue({ visibility: 'world', accountIds: null })
+
+    const result = await handler(event(p, { audience: { mode: 'world' } }))
+
+    expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'world', accountIds: null })
+    expect(result).toEqual({ success: true, pinId: PIN_ID, audience: { mode: 'world' } })
+  })
+
+  it('writes \'inherit\' (clears back to map inheritance) and reports it back', async () => {
+    mockHappyPathLookups()
+    const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
+    setPinAudienceMock.mockResolvedValue({ visibility: null, accountIds: null })
+
+    const result = await handler(event(p, { audience: { mode: 'inherit' } }))
+
+    expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: null, accountIds: null })
+    expect(result).toEqual({ success: true, pinId: PIN_ID, audience: { mode: 'inherit' } })
+  })
+
+  describe('specific-players', () => {
+    it('writes the given accountIds once every one of them is a member of this World', async () => {
+      mockHappyPathLookups()
+      const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
+      listMembersForWorldMock.mockResolvedValue([
+        { id: 'm1', worldId: WORLD_ID, accountId: 'acct-player-a', role: 'player', displayName: 'Player A', createdAt: null }
+      ])
+      setPinAudienceMock.mockResolvedValue({ visibility: 'specific', accountIds: ['acct-player-a'] })
+
+      const result = await handler(event(p, { audience: { mode: 'specific-players', accountIds: ['acct-player-a'] } }))
+
+      expect(listMembersForWorldMock).toHaveBeenCalledWith(WORLD_ID)
+      expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'specific', accountIds: ['acct-player-a'] })
+      expect(result).toEqual({
+        success: true,
+        pinId: PIN_ID,
+        audience: { mode: 'specific-players', accountIds: ['acct-player-a'] }
+      })
+    })
+
+    it('deduplicates the given accountIds before validating/writing', async () => {
+      mockHappyPathLookups()
+      const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
+      listMembersForWorldMock.mockResolvedValue([
+        { id: 'm1', worldId: WORLD_ID, accountId: 'acct-player-a', role: 'player', displayName: 'Player A', createdAt: null }
+      ])
+      setPinAudienceMock.mockResolvedValue({ visibility: 'specific', accountIds: ['acct-player-a'] })
+
+      await handler(event(p, { audience: { mode: 'specific-players', accountIds: ['acct-player-a', 'acct-player-a'] } }))
+
+      expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'specific', accountIds: ['acct-player-a'] })
+    })
+
+    it('an empty roster is accepted (valid transient state while the GM is still picking)', async () => {
+      mockHappyPathLookups()
+      const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
+      listMembersForWorldMock.mockResolvedValue([])
+      setPinAudienceMock.mockResolvedValue({ visibility: 'specific', accountIds: [] })
+
+      const result = await handler(event(p, { audience: { mode: 'specific-players', accountIds: [] } }))
+
+      expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'specific', accountIds: [] })
+      expect(result).toEqual({ success: true, pinId: PIN_ID, audience: { mode: 'specific-players', accountIds: [] } })
+    })
+
+    it('rejects an accountId that is not a member of this World, and writes nothing', async () => {
+      mockHappyPathLookups()
+      const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
+      listMembersForWorldMock.mockResolvedValue([
+        { id: 'm1', worldId: WORLD_ID, accountId: 'acct-player-a', role: 'player', displayName: 'Player A', createdAt: null }
+      ])
+
+      await expect(
+        handler(event(p, { audience: { mode: 'specific-players', accountIds: ['acct-player-a', 'acct-stranger'] } }))
+      ).rejects.toMatchObject({ statusCode: 400 })
+      expect(setPinAudienceMock).not.toHaveBeenCalled()
+      expect(broadcastMapVisibilityChangedMock).not.toHaveBeenCalled()
+    })
   })
 
   it('a World A session cannot write visibility on a pin belonging to a World B map', async () => {
@@ -134,7 +238,7 @@ describe('POST /api/map-pins/:pinId/visibility', () => {
       .mockResolvedValueOnce({ data: { id: PIN_ID, map_id: MAP_ID } })
       .mockResolvedValueOnce({ data: { id: MAP_ID, world: 999 } })
     const p = principal({ [WORLD_ID]: ['world.character.edit_any'] })
-    await expect(handler(event(p, { visibility: 'private' }))).rejects.toMatchObject({ statusCode: 403 })
-    expect(setPinVisibilityMock).not.toHaveBeenCalled()
+    await expect(handler(event(p, { audience: { mode: 'gm-only' } }))).rejects.toMatchObject({ statusCode: 403 })
+    expect(setPinAudienceMock).not.toHaveBeenCalled()
   })
 })

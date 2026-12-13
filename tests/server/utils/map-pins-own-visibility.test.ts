@@ -2,9 +2,15 @@
 // | 'private' | null), separate from map-pins-visibility.test.ts's own
 // concern (a pin's LINKED ENTITY visibility). These tests cover
 // `listPinsForMap`'s new filtering (via `isPinReadable`, unit-tested on
-// its own in map-visibility.test.ts) and `setPinVisibility`'s PATCH shape.
+// its own in map-visibility.test.ts) and `setPinAudience`'s PATCH shape.
 // Mocks global `fetch` directly, matching this repo's established
 // convention for files using a local `dxFetch` helper.
+//
+// Selective pin reveals pass -- extends this file with "Specific
+// Players" coverage (listPinsForMap's filtering AND its own
+// accountIds-redaction-for-non-GM rule) and renames setPinVisibility to
+// setPinAudience, now covering both the `visibility` and
+// `visibility_account_ids` columns in one PATCH.
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Principal, WorldCapability } from '../../../server/utils/authorization'
 import type { MapVisibilityInfo } from '../../../server/utils/map-visibility'
@@ -43,7 +49,7 @@ beforeEach(() => {
   process.env.DIRECTUS_TOKEN = 'test-service-token'
 })
 
-const { listPinsForMap, setPinVisibility } = await import('../../../server/utils/map-pins')
+const { listPinsForMap, setPinAudience } = await import('../../../server/utils/map-pins')
 
 describe('listPinsForMap -- a pin\'s own visibility', () => {
   function mockPins(pins: Array<Record<string, unknown>>) {
@@ -150,33 +156,86 @@ describe('listPinsForMap -- a pin\'s own visibility', () => {
 
     expect(result.map((p) => p.id)).toEqual(['1'])
   })
+
+  // Selective pin reveals pass -- "Specific Players" audience.
+  describe('specific-players audience', () => {
+    const playerA = principal('acct-player-a', { [WORLD_ID]: ['world.read'] })
+    const playerB = principal('acct-player-b', { [WORLD_ID]: ['world.read'] })
+    const gm = principal('acct-gm', { [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
+
+    it('a pin revealed to Player A alone is returned to A and withheld entirely from Player B', async () => {
+      mockPins([
+        { id: '1', map_id: 'map-1', title: 'Hidden Crossing', visibility: 'specific', visibility_account_ids: ['acct-player-a'] }
+      ])
+
+      const resultForA = await listPinsForMap('map-1', playerA, MAP_INFO)
+      expect(resultForA.map((p) => p.id)).toEqual(['1'])
+
+      const resultForB = await listPinsForMap('map-1', playerB, MAP_INFO)
+      expect(resultForB).toHaveLength(0)
+    })
+
+    it('Owner/GM receives the pin AND its roster, but an included Player never receives the roster itself', async () => {
+      mockPins([
+        { id: '1', map_id: 'map-1', title: 'Hidden Crossing', visibility: 'specific', visibility_account_ids: ['acct-player-a'] }
+      ])
+
+      const gmResult = await listPinsForMap('map-1', gm, MAP_INFO)
+      expect(gmResult[0].visibilityAccountIds).toEqual(['acct-player-a'])
+
+      const playerResult = await listPinsForMap('map-1', playerA, MAP_INFO)
+      expect(playerResult[0].visibilityAccountIds).toBeNull()
+    })
+
+    it('removing Player A from the roster hides the pin from them again, with no other pin or the map itself affected', async () => {
+      mockPins([
+        { id: '1', map_id: 'map-1', title: 'Hidden Crossing', visibility: 'specific', visibility_account_ids: [] },
+        { id: '2', map_id: 'map-1', title: 'Village', visibility: null }
+      ])
+
+      const result = await listPinsForMap('map-1', playerA, MAP_INFO)
+      expect(result.map((p) => p.id)).toEqual(['2'])
+    })
+  })
 })
 
-describe('setPinVisibility', () => {
-  it('PATCHes only the visibility field', async () => {
-    fetchMock.mockResolvedValueOnce(fakeResponse({ data: { visibility: 'private' } }))
+describe('setPinAudience', () => {
+  it('PATCHes both the visibility and visibility_account_ids fields together', async () => {
+    fetchMock.mockResolvedValueOnce(fakeResponse({ data: { visibility: 'private', visibility_account_ids: null } }))
 
-    const result = await setPinVisibility('pin-1', 'private')
+    const result = await setPinAudience('pin-1', { visibility: 'private', accountIds: null })
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [url, init] = fetchMock.mock.calls[0]
     expect(String(url)).toBe('https://directus.example.internal/items/map_pins/pin-1')
     expect(init.method).toBe('PATCH')
-    expect(JSON.parse(init.body)).toEqual({ visibility: 'private' })
-    expect(result).toEqual({ visibility: 'private' })
+    expect(JSON.parse(init.body)).toEqual({ visibility: 'private', visibility_account_ids: null })
+    expect(result).toEqual({ visibility: 'private', accountIds: null })
   })
 
-  it('falls back to the requested value if Directus echoes nothing usable', async () => {
+  it('falls back to the requested values if Directus echoes nothing usable', async () => {
     fetchMock.mockResolvedValueOnce(fakeResponse({ data: {} }))
-    const result = await setPinVisibility('pin-1', 'world')
-    expect(result).toEqual({ visibility: 'world' })
+    const result = await setPinAudience('pin-1', { visibility: 'world', accountIds: null })
+    expect(result).toEqual({ visibility: 'world', accountIds: null })
   })
 
-  it('a null visibility clears the pin\'s own override back to map inheritance', async () => {
-    fetchMock.mockResolvedValueOnce(fakeResponse({ data: { visibility: null } }))
-    const result = await setPinVisibility('pin-1', null)
+  it('a null visibility clears the pin\'s own override back to map inheritance, and clears any stale roster too', async () => {
+    fetchMock.mockResolvedValueOnce(fakeResponse({ data: { visibility: null, visibility_account_ids: null } }))
+    const result = await setPinAudience('pin-1', { visibility: null, accountIds: null })
     const [, init] = fetchMock.mock.calls[0]
-    expect(JSON.parse(init.body)).toEqual({ visibility: null })
-    expect(result).toEqual({ visibility: null })
+    expect(JSON.parse(init.body)).toEqual({ visibility: null, visibility_account_ids: null })
+    expect(result).toEqual({ visibility: null, accountIds: null })
+  })
+
+  it('writes a \'specific\' visibility together with its account id roster, and echoes it back', async () => {
+    fetchMock.mockResolvedValueOnce(fakeResponse({
+      data: { visibility: 'specific', visibility_account_ids: ['acct-player-a'] }
+    }))
+
+    const result = await setPinAudience('pin-1', { visibility: 'specific', accountIds: ['acct-player-a'] })
+
+    const [, init] = fetchMock.mock.calls[0]
+    expect(JSON.parse(init.body)).toEqual({ visibility: 'specific', visibility_account_ids: ['acct-player-a'] })
+    expect(result).toEqual({ visibility: 'specific', accountIds: ['acct-player-a'] })
   })
 })

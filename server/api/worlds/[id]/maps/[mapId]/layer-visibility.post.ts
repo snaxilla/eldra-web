@@ -7,8 +7,13 @@
 // matters (keying on the bucket id could only ever hide or reveal every
 // overlay, or every road, together). Gated at Owner/GM, same as
 // visibility.post.ts and for the identical reason.
+//
+// Player World Map live updates pass: broadcasts a bare
+// map-visibility-changed signal (scope 'layer-objects') after a successful
+// write -- see visibility.post.ts's own identical comment.
 import { requireMapVisibilityWriteAccess } from '../../../../../utils/map-visibility'
 import { setMapLayerVisibility, type WritableMapVisibility } from '../../../../../utils/map-data'
+import { broadcastMapVisibilityChanged } from '../../../../../utils/map-realtime-bridge'
 
 const WRITABLE_VISIBILITY_VALUES: readonly WritableMapVisibility[] = ['world', 'private']
 
@@ -46,6 +51,8 @@ export default defineEventHandler(async (event) => {
     visibility as WritableMapVisibility | null,
     info.layerVisibility
   )
+
+  broadcastMapVisibilityChanged(worldId, 'layer-objects')
 
   return { success: true, mapId, objectId, layerVisibility: result.layerVisibility }
 })

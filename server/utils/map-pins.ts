@@ -1,5 +1,6 @@
 import type { Principal } from './authorization'
 import { mayReadRecord } from './record-visibility'
+import { isPinReadable, type MapVisibilityInfo } from './map-visibility'
 
 type ResolvedPinRecord = {
   id: string
@@ -16,6 +17,12 @@ type ResolvedPinRecord = {
   imageFileId: string | null
   imageUrl: string | null
   inheritFromEntity: boolean
+  // Player World Map pass -- 'world' | 'private' | null (legacy-empty,
+  // read as 'world', same convention as maps.visibility/layer_visibility).
+  // Populated for every returned pin, GM or Player: a Player only ever
+  // receives pins `listPinsForMap` already decided they may read, so this
+  // field can never itself disclose a hidden pin's existence to them.
+  visibility: string | null
   entity: null | {
     id: number
     title: string
@@ -283,6 +290,7 @@ async function resolvePin(item: any, principal: Principal | null): Promise<Resol
     imageFileId: pinImageFileId,
     imageUrl: pinImageUrl,
     inheritFromEntity,
+    visibility: item?.visibility ?? null,
     entity,
     linkedMap,
     resolvedTitle,
@@ -293,7 +301,23 @@ async function resolvePin(item: any, principal: Principal | null): Promise<Resol
   }
 }
 
-export async function listPinsForMap(mapId: string, principal: Principal): Promise<ResolvedPinRecord[]> {
+// GM VISIBILITY CONTROLS pass -- pins now carry their own
+// `visibility` ('world' | 'private' | null, legacy-empty read as
+// 'world', same model as maps.visibility). `mapInfo` is REQUIRED (not
+// re-looked-up here) because the route already calls
+// `requireMapReadAccess` for this exact map before calling this function
+// -- reusing that result avoids a second lookup and, more importantly,
+// keeps "which map is this pin on" and "is that map readable" answered in
+// exactly one place. A hidden pin is filtered out of the result entirely
+// (never returned with some "redacted" placeholder) for anyone who is not
+// Owner/GM -- `isPinReadable` already lets Owner/GM through regardless of
+// either the map's or the pin's own value, so a GM still sees and can
+// toggle every pin, hidden or not.
+export async function listPinsForMap(
+  mapId: string,
+  principal: Principal,
+  mapInfo: MapVisibilityInfo
+): Promise<ResolvedPinRecord[]> {
   const params = new URLSearchParams()
   params.set('filter[map_id][_eq]', mapId)
   params.append('fields[]', 'id')
@@ -309,13 +333,23 @@ export async function listPinsForMap(mapId: string, principal: Principal): Promi
   params.append('fields[]', 'summary')
   params.append('fields[]', 'image')
   params.append('fields[]', 'inherit_from_entity')
+  params.append('fields[]', 'visibility')
   params.set('sort', 'sort')
   params.set('limit', '500')
 
   const json = await dxFetch(`/items/map_pins?${params.toString()}`)
   const items = Array.isArray(json?.data) ? json.data : []
+  const readableItems = items.filter((item: any) => isPinReadable(principal, mapInfo, item?.visibility))
 
-  return await Promise.all(items.map((item: any) => resolvePin(item, principal)))
+  return await Promise.all(readableItems.map((item: any) => resolvePin(item, principal)))
+}
+
+export async function setPinVisibility(pinId: string, visibility: 'world' | 'private' | null) {
+  const json = await dxFetch(`/items/map_pins/${pinId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ visibility })
+  })
+  return { visibility: (json?.data?.visibility ?? visibility) as 'world' | 'private' | null }
 }
 
 export async function createPin(data: {

@@ -3,8 +3,16 @@
 // control (app/pages/worlds/[id]/maps.vue). Gated at Owner/GM
 // (server/utils/map-visibility.ts's requireMapVisibilityWriteAccess),
 // not world.map.edit -- see that function's own header for why.
+//
+// Player World Map live updates pass: broadcasts a bare
+// map-visibility-changed signal (scope 'map') after a successful write, so
+// any Player currently on this World's map page refetches through the
+// existing authorized routes rather than waiting for a manual refresh. See
+// server/utils/map-realtime-bridge.ts's own header for why the broadcast
+// itself never names which map changed.
 import { requireMapVisibilityWriteAccess } from '../../../../../utils/map-visibility'
 import { setMapVisibility, type WritableMapVisibility } from '../../../../../utils/map-data'
+import { broadcastMapVisibilityChanged } from '../../../../../utils/map-realtime-bridge'
 
 const WRITABLE_VISIBILITY_VALUES: readonly WritableMapVisibility[] = ['world', 'private']
 
@@ -27,6 +35,8 @@ export default defineEventHandler(async (event) => {
   }
 
   const result = await setMapVisibility(mapId, visibility as WritableMapVisibility)
+
+  broadcastMapVisibilityChanged(worldId, 'map')
 
   return { success: true, mapId, visibility: result.visibility }
 })

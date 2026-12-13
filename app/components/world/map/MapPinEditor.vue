@@ -17,6 +17,13 @@ defineProps<{
   // Purely a display flag here -- this component never touches
   // editingPin.x/y itself, same as it never touches persistence.
   moveActive: boolean
+  // Player World Map pass -- mirrors MapImageOverlayEditor.vue/
+  // MapRoadEditor.vue's own identically-named prop exactly: Owner/GM only
+  // (see canManageMapVisibility's own header), hidden from a Worldbuilder
+  // who could otherwise edit this pin's other fields, since showing it to
+  // them would only invite a 403 on click.
+  canManageVisibility?: boolean
+  visibility?: 'world' | 'private'
 }>()
 
 const emit = defineEmits<{
@@ -27,6 +34,7 @@ const emit = defineEmits<{
   (e: 'start-move'): void
   (e: 'confirm-move'): void
   (e: 'cancel-move'): void
+  (e: 'set-visibility', value: 'world' | 'private'): void
 }>()
 
 const PIN_TYPE_OPTIONS = [
@@ -313,6 +321,41 @@ const ICON_OPTIONS = [
             >
               x: {{ editingPin.x.toFixed(1) }} &nbsp; y: {{ editingPin.y.toFixed(1) }}
             </div>
+          </div>
+
+          <div
+            v-if="canManageVisibility && editingPin.id"
+            class="border-t border-eldra-accent/22 pt-4"
+          >
+            <label class="mb-1.5 block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Visibility</label>
+
+            <div class="flex flex-wrap gap-2">
+              <button
+                type="button"
+                class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+                :class="visibility === 'world'
+                  ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                  : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                @click="emit('set-visibility', 'world')"
+              >
+                Visible to Players
+              </button>
+
+              <button
+                type="button"
+                class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+                :class="visibility === 'private'
+                  ? 'border-amber-400/45 bg-amber-400/16 text-amber-100'
+                  : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                @click="emit('set-visibility', 'private')"
+              >
+                GM Only
+              </button>
+            </div>
+
+            <p class="mt-2 text-xs leading-5 text-eldra-text-faint">
+              Hides this pin alone from Players. The base map and every other pin stay as visible as they already are.
+            </p>
           </div>
         </div>
 

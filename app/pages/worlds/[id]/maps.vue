@@ -56,6 +56,10 @@ function normalizeMap(row: any) {
     // the server's own mayReadRecord already uses for ACCESS, so this
     // page's display never disagrees with what access actually is.
     visibility: row?.visibility ?? null,
+    // Player World Map closeout pass -- the map-level default a pin with
+    // no visibility of its OWN falls back to (see isPinReadable). Same
+    // raw-value/legacy-null convention as `visibility` above.
+    pinDefaultVisibility: row?.pinDefaultVisibility ?? row?.pin_default_visibility ?? null,
   }
 }
 
@@ -65,6 +69,11 @@ function normalizeMap(row: any) {
 // nothing has actually hidden it.
 function effectiveVisibility(map: any): 'world' | 'private' {
   return map?.visibility === 'private' ? 'private' : 'world'
+}
+
+// Same legacy-empty handling, for the map-level pin default.
+function effectivePinDefaultVisibility(map: any): 'world' | 'private' {
+  return map?.pinDefaultVisibility === 'private' ? 'private' : 'world'
 }
 
 async function loadMaps() {
@@ -270,6 +279,35 @@ async function setMapVisibility(mapId: string, visibility: 'world' | 'private') 
       'Failed to save visibility.'
   } finally {
     visibilitySaveBusy.value[mapId] = false
+  }
+}
+
+// Player World Map closeout pass. One action: hides every pin on this
+// map that has never had its own visibility explicitly set (a pin the
+// GM already revealed/hid individually keeps that value regardless).
+// Same optimistic-nothing / re-fetch-on-success pattern as
+// setMapVisibility above, for the same reason.
+const pinDefaultSaveBusy = ref<Record<string, boolean>>({})
+const pinDefaultSaveError = ref<Record<string, string>>({})
+
+async function setPinDefaultVisibility(mapId: string, visibility: 'world' | 'private') {
+  pinDefaultSaveError.value[mapId] = ''
+  pinDefaultSaveBusy.value[mapId] = true
+
+  try {
+    await $fetch(`/api/worlds/${worldId.value}/maps/${mapId}/pin-default-visibility`, {
+      method: 'POST',
+      body: { visibility }
+    })
+    await loadMaps()
+  } catch (error: any) {
+    pinDefaultSaveError.value[mapId] =
+      error?.data?.statusMessage ||
+      error?.data?.message ||
+      error?.message ||
+      'Failed to save the pin default.'
+  } finally {
+    pinDefaultSaveBusy.value[mapId] = false
   }
 }
 
@@ -608,6 +646,47 @@ function parentOptionsFor(mapId: string) {
 
                 <div v-else class="mt-2 text-xs leading-5 text-[#766c56]">
                   A hidden map stays hidden to Players regardless of any individual overlay or road's own visibility.
+                </div>
+              </div>
+
+              <div v-if="canManageVisibility">
+                <label class="mb-2 block text-xs uppercase tracking-[0.25em] text-[#9f9278]">Default Pin Visibility</label>
+
+                <div class="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    class="rounded-none border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+                    :class="effectivePinDefaultVisibility(map) === 'world'
+                      ? 'border-[rgba(201,164,90,0.45)] bg-[rgba(201,164,90,0.16)] text-[#fff7df]'
+                      : 'border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.5)] text-[#9f9278] hover:bg-[rgba(201,164,90,0.08)]'"
+                    :disabled="pinDefaultSaveBusy[map.id]"
+                    @click="setPinDefaultVisibility(map.id, 'world')"
+                  >
+                    Visible to Players
+                  </button>
+
+                  <button
+                    type="button"
+                    class="rounded-none border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+                    :class="effectivePinDefaultVisibility(map) === 'private'
+                      ? 'border-amber-400/45 bg-amber-400/16 text-amber-100'
+                      : 'border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.5)] text-[#9f9278] hover:bg-[rgba(201,164,90,0.08)]'"
+                    :disabled="pinDefaultSaveBusy[map.id]"
+                    @click="setPinDefaultVisibility(map.id, 'private')"
+                  >
+                    GM Only
+                  </button>
+
+                  <span v-if="pinDefaultSaveBusy[map.id]" class="self-center text-xs text-[#9f9278]">Saving…</span>
+                </div>
+
+                <div v-if="pinDefaultSaveError[map.id]" class="mt-2 text-xs text-red-300">
+                  {{ pinDefaultSaveError[map.id] }}
+                </div>
+
+                <div v-else class="mt-2 text-xs leading-5 text-[#766c56]">
+                  Sets GM Only as the starting state for every pin that has never had its own visibility set. Reveal an
+                  individual pin from its own editor on the World Map to show just that one.
                 </div>
               </div>
 

@@ -23,6 +23,14 @@ vi.mock('../../../../server/utils/map-data', () => ({
   setMapLayerVisibility: setMapLayerVisibilityMock
 }))
 
+const { broadcastMapVisibilityChangedMock } = vi.hoisted(() => ({
+  broadcastMapVisibilityChangedMock: vi.fn()
+}))
+
+vi.mock('../../../../server/utils/map-realtime-bridge', () => ({
+  broadcastMapVisibilityChanged: broadcastMapVisibilityChangedMock
+}))
+
 vi.hoisted(() => Object.assign(globalThis as any, {
   defineEventHandler: (handler: any) => handler,
   getRouterParam: (event: any, name: string) => event?.context?.params?.[name],
@@ -55,6 +63,7 @@ beforeEach(() => {
       return { layerVisibility: next }
     }
   )
+  broadcastMapVisibilityChangedMock.mockReset()
 })
 
 describe('POST /api/worlds/:id/maps/:mapId/layer-visibility', () => {
@@ -85,15 +94,24 @@ describe('POST /api/worlds/:id/maps/:mapId/layer-visibility', () => {
     expect(setMapLayerVisibilityMock).not.toHaveBeenCalled()
   })
 
-  it('sets an override keyed by the object\'s own id, merged against the map\'s current overrides', async () => {
+  it('sets an override keyed by the object\'s own id, merged against the map\'s current overrides, and broadcasts a layer-objects-scope signal', async () => {
     const result = await handler(event(WORLD_ID, MAP_ID, { objectId: OBJECT_ID, visibility: 'private' }))
     expect(setMapLayerVisibilityMock).toHaveBeenCalledWith(MAP_ID, OBJECT_ID, 'private', EXISTING_MAP_INFO.layerVisibility)
+    expect(broadcastMapVisibilityChangedMock).toHaveBeenCalledWith(WORLD_ID, 'layer-objects')
     expect(result).toEqual({
       success: true,
       mapId: MAP_ID,
       objectId: OBJECT_ID,
       layerVisibility: { 'other-obj': 'private', [OBJECT_ID]: 'private' }
     })
+  })
+
+  it('a rejected authorization check never broadcasts', async () => {
+    requireMapVisibilityWriteAccessMock.mockRejectedValueOnce(Object.assign(new Error('Missing capability'), { statusCode: 403 }))
+    await expect(
+      handler(event(WORLD_ID, MAP_ID, { objectId: OBJECT_ID, visibility: 'private' }))
+    ).rejects.toMatchObject({ statusCode: 403 })
+    expect(broadcastMapVisibilityChangedMock).not.toHaveBeenCalled()
   })
 
   it('a missing visibility (undefined) clears the override -- inherits the map again', async () => {

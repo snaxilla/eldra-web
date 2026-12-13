@@ -86,6 +86,7 @@ export default defineEventHandler(async (event) => {
   params.append('fields[]', 'tile_original_height')
   params.append('fields[]', 'tile_error')
   params.append('fields[]', 'visibility')
+  params.append('fields[]', 'pin_default_visibility')
   params.set('sort', 'title')
 
   const res = await dxFetch(`/items/maps?${params.toString()}`)
@@ -133,7 +134,13 @@ export default defineEventHandler(async (event) => {
       // null/undefined for every map that predates this feature) so the
       // client can apply the same legacy-empty-means-'world' display
       // rule `mayReadRecord` already uses for access.
-      visibility: row?.visibility ?? null
+      visibility: row?.visibility ?? null,
+      // Player World Map closeout pass -- the map-level pin default
+      // (raw value, including null for every map that predates this
+      // field), so the client's "default pins to GM Only" control can
+      // reflect the current setting the same way `visibility` above
+      // does for the whole map.
+      pinDefaultVisibility: row?.pin_default_visibility ?? null
     }
   })
 })

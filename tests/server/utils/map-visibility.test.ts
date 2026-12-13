@@ -25,6 +25,7 @@ import {
   buildMapReadableVisibilityFilter,
   classifyMapOwnedAsset,
   isLayerReadable,
+  isPinReadable,
   requireMapReadAccess,
   requireMapVisibilityWriteAccess,
   type MapVisibilityInfo
@@ -65,6 +66,7 @@ function mapInfo(overrides: Partial<MapVisibilityInfo> = {}): MapVisibilityInfo 
     worldId: WORLD_ID,
     visibility: null,
     layerVisibility: null,
+    pinDefaultVisibility: null,
     ...overrides
   }
 }
@@ -102,6 +104,39 @@ describe('isLayerReadable', () => {
   })
 })
 
+describe('isPinReadable', () => {
+  it('a pin with no visibility of its own inherits the map -- every existing pin stays exactly as visible as today', () => {
+    expect(isPinReadable(player, mapInfo({ visibility: null }), null)).toBe(true)
+  })
+
+  it('a GM-only pin is hidden on an otherwise player-readable map', () => {
+    expect(isPinReadable(player, mapInfo({ visibility: null }), 'private')).toBe(false)
+  })
+
+  it('Owner/GM reads every pin regardless of either value', () => {
+    expect(isPinReadable(gm, mapInfo({ visibility: 'private' }), 'private')).toBe(true)
+  })
+
+  it('map-editing capability is not a visibility bypass for a pin either', () => {
+    expect(isPinReadable(worldbuilder, mapInfo({ visibility: null }), 'private')).toBe(false)
+  })
+
+  // This task's own explicit requirement: "An unreadable map stays
+  // unreadable regardless of its pin settings." Unlike isLayerReadable's
+  // `override ?? mapInfo.visibility` shape (where an override REPLACES
+  // the map's own value for that decision), a pin explicitly marked
+  // 'world' must NOT become readable just because the map itself is
+  // 'private' -- both facts are checked independently and ANDed.
+  it('a pin explicitly marked \'world\' does NOT widen access past a HIDDEN map', () => {
+    expect(isPinReadable(player, mapInfo({ visibility: 'private' }), 'world')).toBe(false)
+  })
+
+  it('an unrecognized pin visibility value fails closed for an ordinary reader, never for a GM', () => {
+    expect(isPinReadable(player, mapInfo({ visibility: null }), 'nonsense-value')).toBe(false)
+    expect(isPinReadable(gm, mapInfo({ visibility: null }), 'nonsense-value')).toBe(true)
+  })
+})
+
 describe('requireMapReadAccess', () => {
   function mockMapRow(row: Record<string, unknown> | null) {
     directusServiceRequestMock.mockResolvedValue({ data: row ? [row] : [] })
@@ -126,7 +161,8 @@ describe('requireMapReadAccess', () => {
       id: 'map-1',
       worldId: WORLD_ID,
       visibility: 'private',
-      layerVisibility: { 'gm-notes': 'private' }
+      layerVisibility: { 'gm-notes': 'private' },
+      pinDefaultVisibility: null
     })
   })
 
@@ -205,7 +241,8 @@ describe('requireMapVisibilityWriteAccess', () => {
       id: 'map-1',
       worldId: WORLD_ID,
       visibility: 'private',
-      layerVisibility: { 'overlay-obj-1': 'world' }
+      layerVisibility: { 'overlay-obj-1': 'world' },
+      pinDefaultVisibility: null
     })
   })
 
@@ -385,6 +422,92 @@ describe('classifyMapOwnedAsset', () => {
     mockDirectus({
       mapsByImageFile: [{ world: WORLD_ID, visibility: 'private' }],
       pins: [{ map_id: 'gm-map' }],
+      mapsById: { 'gm-map': { id: 'gm-map', world: WORLD_ID, visibility: 'private' } }
+    })
+    checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
+    await expect(classifyMapOwnedAsset(player, 'shared-file')).resolves.toEqual({
+      mapOwned: true,
+      hidden: true
+    })
+  })
+
+  // Player World Map pass -- pins now carry their own `visibility`
+  // ('world' | 'private' | null), checked via `isPinReadable` alongside
+  // the pin's map. These three cover the new dimension this added: a
+  // GM-only PIN (not map) hiding "pin-only artwork" on an otherwise fully
+  // readable map, and the invariant that a pin's own visibility can only
+  // ever narrow, never widen, past its map's.
+  it('a GM-only pin on an otherwise-readable map does not unblock the file for a Player', async () => {
+    mockDirectus({
+      mapsByImageFile: [{ world: WORLD_ID, visibility: 'private' }],
+      pins: [{ map_id: 'visible-map', visibility: 'private' }],
+      mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+    })
+    checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
+    await expect(classifyMapOwnedAsset(player, 'pin-only-artwork')).resolves.toEqual({
+      mapOwned: true,
+      hidden: true
+    })
+  })
+
+  it('the SAME GM-only pin still unblocks the file for Owner/GM', async () => {
+    mockDirectus({
+      mapsByImageFile: [{ world: WORLD_ID, visibility: 'private' }],
+      pins: [{ map_id: 'visible-map', visibility: 'private' }],
+      mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+    })
+    await expect(classifyMapOwnedAsset(gm, 'pin-only-artwork')).resolves.toEqual({
+      mapOwned: true,
+      hidden: false
+    })
+  })
+
+  // A file that is a pin's OWN standalone image -- never also a map
+  // background or overlay image -- used to skip this whole function: the
+  // early-return guard above only checked `mapOwners`/`overlayOwners`,
+  // fetched BEFORE `pinOwners` existed, so a truly pin-only file always
+  // took the "not map-owned" exit and was served unconditionally
+  // regardless of the pin's own visibility. This is the actual
+  // "pin-only artwork" case (the test above still has a map-image owner
+  // too, so it never reached that early return).
+  it('a file used ONLY by a GM-only pin (no map/overlay reference at all) is hidden from a Player', async () => {
+    mockDirectus({
+      pins: [{ map_id: 'visible-map', visibility: 'private' }],
+      mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+    })
+    checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
+    await expect(classifyMapOwnedAsset(player, 'truly-pin-only-artwork')).resolves.toEqual({
+      mapOwned: true,
+      hidden: true
+    })
+  })
+
+  it('the same truly-pin-only file is served to Owner/GM', async () => {
+    mockDirectus({
+      pins: [{ map_id: 'visible-map', visibility: 'private' }],
+      mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+    })
+    await expect(classifyMapOwnedAsset(gm, 'truly-pin-only-artwork')).resolves.toEqual({
+      mapOwned: true,
+      hidden: false
+    })
+  })
+
+  it('a truly-pin-only file is visible to a Player once the pin is revealed', async () => {
+    mockDirectus({
+      pins: [{ map_id: 'visible-map', visibility: 'world' }],
+      mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+    })
+    await expect(classifyMapOwnedAsset(player, 'truly-pin-only-artwork')).resolves.toEqual({
+      mapOwned: true,
+      hidden: false
+    })
+  })
+
+  it('a pin explicitly marked \'world\' does NOT unblock the file when its own map is HIDDEN -- a pin\'s visibility narrows, never widens, past its map\'s', async () => {
+    mockDirectus({
+      mapsByImageFile: [{ world: WORLD_ID, visibility: 'private' }],
+      pins: [{ map_id: 'gm-map', visibility: 'world' }],
       mapsById: { 'gm-map': { id: 'gm-map', world: WORLD_ID, visibility: 'private' } }
     })
     checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })

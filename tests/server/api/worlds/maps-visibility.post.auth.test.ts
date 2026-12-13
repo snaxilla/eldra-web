@@ -23,6 +23,14 @@ vi.mock('../../../../server/utils/map-data', () => ({
   setMapVisibility: setMapVisibilityMock
 }))
 
+const { broadcastMapVisibilityChangedMock } = vi.hoisted(() => ({
+  broadcastMapVisibilityChangedMock: vi.fn()
+}))
+
+vi.mock('../../../../server/utils/map-realtime-bridge', () => ({
+  broadcastMapVisibilityChanged: broadcastMapVisibilityChangedMock
+}))
+
 vi.hoisted(() => Object.assign(globalThis as any, {
   defineEventHandler: (handler: any) => handler,
   getRouterParam: (event: any, name: string) => event?.context?.params?.[name],
@@ -48,6 +56,7 @@ beforeEach(() => {
     layerVisibility: null
   })
   setMapVisibilityMock.mockReset().mockImplementation(async (_mapId: string, visibility: string) => ({ visibility }))
+  broadcastMapVisibilityChangedMock.mockReset()
 })
 
 describe('POST /api/worlds/:id/maps/:mapId/visibility', () => {
@@ -72,10 +81,17 @@ describe('POST /api/worlds/:id/maps/:mapId/visibility', () => {
     expect(setMapVisibilityMock).not.toHaveBeenCalled()
   })
 
-  it("writes 'private' (GM only) and reports it back", async () => {
+  it("writes 'private' (GM only), broadcasts a map-scope live-update signal, and reports it back", async () => {
     const result = await handler(event(WORLD_ID, MAP_ID, { visibility: 'private' }))
     expect(setMapVisibilityMock).toHaveBeenCalledWith(MAP_ID, 'private')
+    expect(broadcastMapVisibilityChangedMock).toHaveBeenCalledWith(WORLD_ID, 'map')
     expect(result).toEqual({ success: true, mapId: MAP_ID, visibility: 'private' })
+  })
+
+  it('a rejected authorization check never broadcasts', async () => {
+    requireMapVisibilityWriteAccessMock.mockRejectedValueOnce(Object.assign(new Error('Missing capability'), { statusCode: 403 }))
+    await expect(handler(event(WORLD_ID, MAP_ID, { visibility: 'private' }))).rejects.toMatchObject({ statusCode: 403 })
+    expect(broadcastMapVisibilityChangedMock).not.toHaveBeenCalled()
   })
 
   it("writes 'world' (visible to players) and reports it back", async () => {

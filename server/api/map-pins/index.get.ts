@@ -22,13 +22,17 @@
 // and applies the shared policy per linked entity -- see map-pins.ts's
 // own `loadEntityPreview` comment.
 //
-// GM-only MAP visibility pass (server/utils/map-visibility.ts): pins
-// themselves still carry no visibility concept of their own (unchanged --
-// "preserve existing player-visible pins" on any map players can already
-// see), but if the MAP itself is GM-only, its pins must not leak through
-// this separate route just because its mapId is known.
-// `requireMapReadAccess` is the same shared check maps.get.ts/
-// layer-objects/index.get.ts now use.
+// GM-only MAP visibility pass (server/utils/map-visibility.ts): if the MAP
+// itself is GM-only, its pins must not leak through this separate route
+// just because its mapId is known. `requireMapReadAccess` is the same
+// shared check maps.get.ts/layer-objects/index.get.ts now use.
+//
+// Player World Map pass: pins now carry their own `visibility` too (the
+// "GM Only"/"Visible to Players" per-pin control) -- `listPinsForMap` is
+// given the `MapVisibilityInfo` this call already produced (no second
+// lookup) so it can filter out any pin this principal may not read,
+// exactly mirroring how `layer-objects/index.get.ts` filters overlays/
+// roads.
 import { requireMapReadAccess } from '../../utils/map-visibility'
 import { listPinsForMap } from '../../utils/map-pins'
 
@@ -44,7 +48,7 @@ export default defineEventHandler(async (event) => {
   if (!principal) {
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
-  await requireMapReadAccess(principal, mapId)
+  const mapInfo = await requireMapReadAccess(principal, mapId)
 
-  return await listPinsForMap(mapId, principal)
+  return await listPinsForMap(mapId, principal, mapInfo)
 })

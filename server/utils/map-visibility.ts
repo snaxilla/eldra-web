@@ -60,6 +60,13 @@ export type MapVisibilityInfo = {
   worldId: string
   visibility: unknown
   layerVisibility: Record<string, unknown> | null
+  // Player World Map closeout pass. A map-level fallback for pins that
+  // have no visibility of their OWN -- see `isPinReadable`'s own header
+  // for exactly how this interacts with a pin's explicit override. Null
+  // means "no map-level default," i.e. the pre-existing
+  // legacy-empty-means-'world' rule applies exactly as before this field
+  // existed.
+  pinDefaultVisibility: unknown
 }
 
 const MAP_NOT_FOUND = 'Map not found'
@@ -69,7 +76,7 @@ async function loadMapVisibilityInfo(mapId: string): Promise<MapVisibilityInfo |
     method: 'GET',
     query: {
       filter: { id: { _eq: mapId } },
-      fields: 'id,world,visibility,layer_visibility',
+      fields: 'id,world,visibility,layer_visibility,pin_default_visibility',
       limit: 1
     }
   })
@@ -84,7 +91,8 @@ async function loadMapVisibilityInfo(mapId: string): Promise<MapVisibilityInfo |
     id: String(row.id),
     worldId: String(row.world),
     visibility: row.visibility,
-    layerVisibility
+    layerVisibility,
+    pinDefaultVisibility: row.pin_default_visibility ?? null
   }
 }
 
@@ -178,6 +186,43 @@ export function isLayerReadable(
   return mayReadRecord(principal, { worldId: mapInfo.worldId, visibility })
 }
 
+// Player World Map pass: a pin's own visibility
+// (`map_pins.visibility` -- 'world' | 'private' | null, same model and
+// same legacy-empty-means-'world' default as every other visibility field
+// in this file). DELIBERATELY NOT the same `override ?? mapInfo.visibility`
+// shape `isLayerReadable` uses: that shape lets an override's value stand
+// in for the map's own (if the override itself says 'world', the map's own
+// 'private' is never even consulted), which is fine for a layer override
+// that only ever narrows what an already-map-readable viewer sees further.
+// A pin's own visibility must NEVER be able to widen past the map's --
+// "an unreadable map stays unreadable regardless of its pin settings" is
+// this task's own explicit requirement, so both facts are checked
+// independently and ANDed: the map must be readable on its own terms, AND
+// the pin's own field must not hide it. Owner/GM short-circuits both calls
+// to true (mayReadRecord's own ordering), so GM/Owner still reads every pin
+// regardless of either value.
+//
+// Player World Map CLOSEOUT pass: `pinVisibility ?? mapInfo.pinDefaultVisibility`
+// is the ONLY new step. A pin's own explicit value (when set) always wins,
+// exactly as before -- this only changes what a pin with NO visibility of
+// its own falls back to. Before this pass that fallback was unconditionally
+// the legacy-empty 'world' rule (via `mayReadRecord`'s own null handling);
+// now a GM can set a map-level default of 'private' and every pin that has
+// never had its own value set inherits THAT instead, in one action, without
+// writing to every pin row. A pin the GM then individually sets to 'world'
+// still overrides this default and stays revealed -- "reveal a single pin
+// without exposing the rest" falls directly out of this one-line change,
+// with no new per-pin mechanism needed beyond the one that already existed.
+export function isPinReadable(
+  principal: Principal | null,
+  mapInfo: MapVisibilityInfo,
+  pinVisibility: unknown
+): boolean {
+  if (!mayReadRecord(principal, { worldId: mapInfo.worldId, visibility: mapInfo.visibility })) return false
+  const effectivePinVisibility = pinVisibility ?? mapInfo.pinDefaultVisibility
+  return mayReadRecord(principal, { worldId: mapInfo.worldId, visibility: effectivePinVisibility })
+}
+
 // A Directus-filter twin of `mayReadRecord`'s per-row decision, for
 // bounding a `maps` query BEFORE a row-count cap (world-search.ts's
 // searchMaps) -- the same "DB filter is a bounding pre-filter, never the
@@ -229,16 +274,21 @@ async function findMapsByImageFile(fileId: string): Promise<Array<{ world: unkno
   return Array.isArray(res?.data) ? res.data : []
 }
 
-// A pin carries no visibility of its own -- `map-pins/index.get.ts`
-// gates the whole pin list on `requireMapReadAccess` for the pin's own
-// map -- so a pin's image is readable exactly when its map is.
-async function findPinOwnersByImageFile(fileId: string): Promise<string[]> {
+// Player World Map pass: pins now carry their own visibility
+// (`map_pins.visibility`), so this must also return each matching pin's
+// own value -- `classifyMapOwnedAsset`'s pin loop below now checks it via
+// `isPinReadable`, not just the pin's map. Before this pass every pin
+// inherited its map's visibility outright (no column of its own existed),
+// so only `map_id` was ever needed.
+async function findPinOwnersByImageFile(fileId: string): Promise<Array<{ mapId: string; visibility: unknown }>> {
   const res: any = await directusServiceRequest('/items/map_pins', {
     method: 'GET',
-    query: { filter: { image: { _eq: fileId } }, fields: 'map_id', limit: 200 }
+    query: { filter: { image: { _eq: fileId } }, fields: 'map_id,visibility', limit: 200 }
   })
   const rows = Array.isArray(res?.data) ? res.data : []
-  return rows.map((row: any) => String(row?.map_id || '')).filter(Boolean)
+  return rows
+    .filter((row: any) => row?.map_id != null && row.map_id !== '')
+    .map((row: any) => ({ mapId: String(row.map_id), visibility: row.visibility }))
 }
 
 // Returns each matching overlay's own `objectId` -- the `layer_visibility`
@@ -282,12 +332,20 @@ export async function classifyMapOwnedAsset(
   principal: Principal | null,
   fileId: string
 ): Promise<MapOwnedAssetClassification> {
-  const [mapOwners, overlayOwners] = await Promise.all([
+  // Player World Map pass: a file that is ONLY a pin's own standalone
+  // artwork (never also a map background or overlay image) used to skip
+  // this entire function -- `pinOwners` was fetched below, AFTER this
+  // guard, so a pin-only image always fell through the early return and
+  // was served unconditionally regardless of the pin's own visibility.
+  // That is exactly the "pin-only artwork" case this pass's own task
+  // names explicitly, so `pinOwners` is now part of the guard too.
+  const [mapOwners, overlayOwners, pinOwners] = await Promise.all([
     findMapsByImageFile(fileId),
-    findOverlayOwnersByFile(fileId)
+    findOverlayOwnersByFile(fileId),
+    findPinOwnersByImageFile(fileId)
   ])
 
-  if (mapOwners.length === 0 && overlayOwners.length === 0) {
+  if (mapOwners.length === 0 && overlayOwners.length === 0 && pinOwners.length === 0) {
     return { mapOwned: false, hidden: false }
   }
 
@@ -314,12 +372,18 @@ export async function classifyMapOwnedAsset(
   // that module hardcodes `protected: false` for its own `map-pin`
   // surface (written before maps had any visibility concept), which
   // would wrongly treat a pin on a HIDDEN map as a readable reference.
-  const pinMapIds = await findPinOwnersByImageFile(fileId)
-  for (const pinMapId of pinMapIds) {
-    const mapInfo = await loadMapVisibilityInfo(pinMapId)
+  //
+  // Player World Map pass: `isPinReadable` now also checks the pin's OWN
+  // visibility, not just its map's -- a GM-only pin on an otherwise
+  // player-visible map must not unblock this file for a Player either,
+  // the same "pin-only artwork" enforcement this pass's own task asked
+  // for on the generic asset routes. `pinOwners` was already fetched
+  // above (part of the early-return guard now too).
+  for (const owner of pinOwners) {
+    const mapInfo = await loadMapVisibilityInfo(owner.mapId)
     if (!mapInfo) continue
     worldIds.add(mapInfo.worldId)
-    if (mayReadRecord(principal, { worldId: mapInfo.worldId, visibility: mapInfo.visibility })) return visible
+    if (isPinReadable(principal, mapInfo, owner.visibility)) return visible
   }
 
   // Every OTHER surface a file id can legitimately be referenced from

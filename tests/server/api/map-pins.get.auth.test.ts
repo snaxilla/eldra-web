@@ -73,10 +73,16 @@ describe('GET /api/map-pins -- derived-World authorization boundary', () => {
     expect(listPinsForMapMock).not.toHaveBeenCalled()
   })
 
-  it('authorized member of the map\'s World: request proceeds, principal forwarded for the linked-entity visibility filter', async () => {
+  it('authorized member of the map\'s World: request proceeds, principal AND the map\'s own MapVisibilityInfo forwarded (for the linked-entity filter and, as of the Player World Map pass, the pin\'s-own-visibility filter)', async () => {
     const p = principal({ [WORLD_ID]: ['world.read'] })
     directusServiceRequestMock.mockResolvedValueOnce({ data: [{ id: MAP_ID, world: Number(WORLD_ID) }] })
     await expect(handler(event(p))).resolves.toEqual([])
-    expect(listPinsForMapMock).toHaveBeenCalledWith(MAP_ID, p)
+    expect(listPinsForMapMock).toHaveBeenCalledWith(MAP_ID, p, {
+      id: MAP_ID,
+      worldId: WORLD_ID,
+      visibility: undefined,
+      layerVisibility: null,
+      pinDefaultVisibility: null
+    })
   })
 })

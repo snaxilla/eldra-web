@@ -23,7 +23,10 @@ import MapSelectedPinCard from '~/components/world/map/MapSelectedPinCard.vue'
 import MapPinEditor from '~/components/world/map/MapPinEditor.vue'
 import MapBuildBanner from '~/components/world/map/MapBuildBanner.vue'
 import MapRoadEditor from '~/components/world/map/MapRoadEditor.vue'
-import { canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
+import MapEmptyState from '~/components/world/map/MapEmptyState.vue'
+import { canEditWorldMaps, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
+import { useWorldMapVisibilityStream, type MapVisibilityStreamEvent } from '~/composables/useWorldMapVisibilityStream'
+import { resolveMapVisibilityRefetchPlan } from '~/lib/eldra/map-visibility-refetch'
 import type { LayerObject, SceneModel } from '~/lib/eldra/scene'
 
 const route = useRoute()
@@ -87,6 +90,12 @@ const { data: worldEntities, refresh: refreshWorldEntities } = await useFetch(()
 
 const maps = ref<any[]>([])
 const mapsLoading = ref(false)
+// Player World Map pass -- distinct from the empty state below: a load
+// FAILURE (network/server error) must never be presented as "Uncharted
+// for now," which is reserved for the genuinely expected case of no map
+// existing or none being readable. Cleared at the start of every
+// `loadMaps()` call and only ever set from its own catch block.
+const mapsError = ref('')
 
 function normalizeMap(row: any) {
   return {
@@ -134,16 +143,34 @@ function effectiveMapVisibility(map: any): 'world' | 'private' {
 // can otherwise author overlays/roads here.
 const canManageVisibility = computed(() => canManageMapVisibility(world.value?.capabilities))
 
+// Player World Map pass -- gates the empty state's upload/default-map
+// guidance line. Deliberately the WIDER map.edit check (Worldbuilder
+// included), matching maps.vue's own existing upload affordance -- the
+// guidance is just informational text about where to go, not a
+// visibility-bypass control, so there is no reason to narrow it to
+// Owner/GM the way canManageVisibility above does.
+const canManageMaps = computed(() => canEditWorldMaps(world.value?.capabilities))
+
 async function loadMaps() {
   mapsLoading.value = true
+  mapsError.value = ''
   try {
     const result = await $fetch<any[]>(`/api/worlds/${worldId.value}/maps`, {
       query: { t: Date.now() }
     })
     maps.value = Array.isArray(result) ? result.map(normalizeMap) : []
-  } catch (e) {
+  } catch (e: any) {
     console.error('Failed to load maps', e)
-    maps.value = []
+    mapsError.value = e?.data?.statusMessage || e?.data?.message || e?.message || 'Failed to load maps.'
+    // Deliberately does NOT reset `maps.value` to `[]` here -- a transient
+    // refetch failure (this pass's own live-update catch-up/broadcast
+    // handling calls loadMaps() far more often than before) must never
+    // blank out an already-working map list. That would replace a map the
+    // viewer is actively looking at with the empty/error state, exactly
+    // the camera-jump/flash this pass exists to prevent. The very first
+    // load, before anything has ever succeeded, is already `[]` from this
+    // ref's own initial value, so no explicit reset is needed for that
+    // case either.
   } finally {
     mapsLoading.value = false
   }
@@ -897,6 +924,46 @@ watch(
   { immediate: true }
 )
 
+// Player World Map pass -- live updates. A broadcast (or reconnect/
+// tab-focus catch-up) from server/api/worlds/[id]/maps/stream.get.ts
+// never carries any map/layer/pin content of its own (see
+// server/utils/map-realtime-bridge.ts's header) -- it only means
+// "something visibility-relevant changed in this World, go re-fetch
+// through the routes you already call." `loadMaps()` is always re-run
+// first: `activeMap` (and therefore `currentMapId`/`mapImageUrl`) is a
+// computed over `maps.value`, so if the viewer's current map just became
+// unreadable, it naturally drops out and the empty state (or whichever
+// OTHER map `activeMap`'s own fallback picks) takes over -- and if a map
+// the viewer was missing just became readable while they sat on the empty
+// state, it naturally reappears -- entirely through this page's EXISTING
+// reactive fallback chain, with no extra "clear the current map" step
+// needed here. Only when the resolved map id is UNCHANGED do the
+// pins/layer-objects fetches below need to run explicitly: a map id
+// CHANGE already triggers the two `watch(() => activeMap.value?.id, ...)`
+// blocks above on its own, so re-running them here too would just be a
+// redundant second fetch. Nothing here ever touches Leaflet or any pan/
+// zoom state directly -- `WorldMapLeaflet`'s own `:key` is keyed on
+// `mapImageUrl`, which cannot change for a map whose id didn't change, so
+// the renderer is never remounted by this handler.
+async function handleMapVisibilityStreamEvent(streamEvent: MapVisibilityStreamEvent) {
+  const idBefore = activeMap.value?.id ? String(activeMap.value.id) : ''
+  await loadMaps()
+  const idAfter = activeMap.value?.id ? String(activeMap.value.id) : ''
+
+  const plan = resolveMapVisibilityRefetchPlan({
+    mapIdBefore: idBefore,
+    mapIdAfter: idAfter,
+    reason: streamEvent.reason,
+    scope: streamEvent.reason === 'broadcast' ? streamEvent.scope : undefined
+  })
+  if (!plan) return
+
+  if (plan.refreshLayerObjects) await loadSceneLayerObjectsForMap(idAfter)
+  if (plan.refreshPins) await fetchPins()
+}
+
+useWorldMapVisibilityStream(worldId, handleMapVisibilityStreamEvent)
+
 function selectPin(id: string) {
   selectedPinId.value = selectedPinId.value === id ? null : id
   if (selectedPinId.value) {
@@ -1172,6 +1239,7 @@ function openNewPinEditor(coords: { x: number; y: number }) {
     image: null,
     imageUrl: null,
     inheritFromEntity: true,
+    visibility: null,
   }
 
   showPinEditor.value = true
@@ -1231,6 +1299,7 @@ function editPin(pin: any) {
     image: pin.imageFileId || null,
     imageUrl: pin.imageUrl || null,
     inheritFromEntity: pin.inheritFromEntity !== false,
+    visibility: pin.visibility ?? null,
   }
 
   showPinEditor.value = true
@@ -1244,6 +1313,35 @@ function closePinEditor() {
   createEntitySuccess.value = ''
   movePinActive.value = false
   pinMoveOriginalPosition.value = null
+}
+
+// Player World Map pass -- GM pin visibility control. Mirrors
+// setObjectVisibility's own immediate-on-click pattern exactly (no
+// separate Save step, distinct from the rest of the pin editor's fields):
+// POSTs straight away and applies the server's own echoed value to both
+// the open editor draft and the live `pins` list, so the map re-renders
+// (or, for a Player elsewhere, the next broadcast-triggered refetch
+// re-renders) without waiting for the editor's own "Update Pin" save.
+function effectivePinVisibility(pin: any): 'world' | 'private' {
+  return pin?.visibility === 'private' ? 'private' : 'world'
+}
+
+async function setPinVisibility(pinId: string, visibility: 'world' | 'private') {
+  if (!pinId) return
+
+  const result = await $fetch<{ success: boolean; pinId: string; visibility: 'world' | 'private' | null }>(
+    `/api/map-pins/${pinId}/visibility`,
+    { method: 'POST', body: { visibility } }
+  )
+
+  if (editingPin.value && String(editingPin.value.id) === String(pinId)) {
+    editingPin.value.visibility = result.visibility
+  }
+
+  const idx = pins.value.findIndex((p: any) => String(p.id) === String(pinId))
+  if (idx !== -1) {
+    pins.value[idx] = { ...pins.value[idx], visibility: result.visibility }
+  }
 }
 
 async function syncLinkedArticleSummaryFromPin(payload: any) {
@@ -1632,12 +1730,29 @@ watch(pendingSearchSelection, async (selection) => {
       />
     </div>
 
-    <div v-else class="flex h-full items-center justify-center">
+    <div
+      v-else-if="mapsLoading"
+      class="flex h-full items-center justify-center"
+    >
       <div class="text-center">
-        <div class="text-xs uppercase tracking-[0.3em] text-[#9f9278]">No Map Selected</div>
-        <div class="mt-3 text-lg text-[#d8ceb8]">Upload a map and set one as the default world map.</div>
+        <div class="text-xs uppercase tracking-[0.3em] text-[#9f9278]">Loading…</div>
       </div>
     </div>
+
+    <div
+      v-else-if="mapsError"
+      class="flex h-full items-center justify-center"
+    >
+      <div class="max-w-sm text-center">
+        <div class="text-xs uppercase tracking-[0.3em] text-red-300">Could Not Load Maps</div>
+        <div class="mt-3 text-sm text-[#d8ceb8]">{{ mapsError }}</div>
+      </div>
+    </div>
+
+    <MapEmptyState
+      v-else
+      :can-manage-maps="canManageMaps"
+    />
 
 
     <MapLayerPanel
@@ -1760,6 +1875,8 @@ watch(pendingSearchSelection, async (selection) => {
       :entity-options="entityOptions"
       :map-options="mapOptions"
       :move-active="movePinActive"
+      :can-manage-visibility="canManageVisibility"
+      :visibility="editingPin ? effectivePinVisibility(editingPin) : 'world'"
       @close="closePinEditor"
       @save="savePin"
       @create-article="createArticleFromPin"
@@ -1767,6 +1884,7 @@ watch(pendingSearchSelection, async (selection) => {
       @start-move="startMovePin"
       @confirm-move="confirmMovePin"
       @cancel-move="cancelMovePin"
+      @set-visibility="(value) => editingPin?.id && setPinVisibility(editingPin.id, value)"
     />
 
     <MapImageOverlayEditor

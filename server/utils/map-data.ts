@@ -187,6 +187,21 @@ export async function setMapVisibility(mapId: string, visibility: WritableMapVis
   return { visibility: (json?.data?.visibility ?? visibility) as WritableMapVisibility }
 }
 
+// Player World Map closeout pass: the ONE-ACTION "default pins to GM
+// Only" control -- sets the map-level fallback every pin with no
+// visibility of its OWN inherits (see map-visibility.ts's `isPinReadable`).
+// A pin the GM has already individually revealed/hidden keeps that own
+// value regardless of this write; only pins that have never had their
+// own value set change behavior.
+export async function setMapPinDefaultVisibility(mapId: string, pinDefaultVisibility: WritableMapVisibility) {
+  const json = await dxFetch(`/items/maps/${mapId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ pin_default_visibility: pinDefaultVisibility })
+  })
+
+  return { pinDefaultVisibility: (json?.data?.pin_default_visibility ?? pinDefaultVisibility) as WritableMapVisibility }
+}
+
 // `objectId` is an individual overlay/road's OWN id -- see
 // server/utils/map-visibility.ts's header for why `layer_visibility`'s
 // key means this, not the Scene-layer bucket id every overlay/road on a

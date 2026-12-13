@@ -34,6 +34,17 @@ function principal(accountId: string, worldCaps: Record<string, WorldCapability[
 
 const WORLD_ID = '5'
 
+// Player World Map pass: `listPinsForMap` now takes the map's own
+// MapVisibilityInfo as a required third argument (it filters each pin
+// through `isPinReadable`, which needs it). None of these tests are about
+// a pin's OWN visibility (that is covered in map-visibility.test.ts and
+// map-pins-own-visibility.test.ts) -- every mocked pin row here has no
+// `visibility` field at all, so it reads as legacy-null/'world' regardless
+// of this map's own value, and a fully-readable (visibility: null) map
+// keeps every one of these pre-existing linked-entity assertions
+// unchanged.
+const MAP_INFO = { id: 'map-1', worldId: WORLD_ID, visibility: null, layerVisibility: null, pinDefaultVisibility: null }
+
 function jsonResponse(data: any) {
   return { ok: true, status: 200, text: async () => JSON.stringify({ data }) }
 }
@@ -83,7 +94,7 @@ describe('listPinsForMap -- linked-entity visibility filtering', () => {
     mockPinsAndEntity()
     const player = principal('acct-1', { [WORLD_ID]: ['world.read'] })
 
-    const [pin] = await listPinsForMap('map-1', player)
+    const [pin] = await listPinsForMap('map-1', player, MAP_INFO)
 
     expect(pin.entity).toBeNull()
     expect(pin.hasLinkedEntity).toBe(false)
@@ -95,7 +106,7 @@ describe('listPinsForMap -- linked-entity visibility filtering', () => {
     mockPinsAndEntity()
     const gm = principal('acct-gm', { [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
 
-    const [pin] = await listPinsForMap('map-1', gm)
+    const [pin] = await listPinsForMap('map-1', gm, MAP_INFO)
 
     expect(pin.entity?.title).toBe('The Hidden Vault')
     expect(pin.hasLinkedEntity).toBe(true)
@@ -106,7 +117,7 @@ describe('listPinsForMap -- linked-entity visibility filtering', () => {
     mockPinsAndEntity({ visibility: 'world', owner_account_id: null })
     const observer = principal('acct-1', { [WORLD_ID]: ['world.read'] })
 
-    const [pin] = await listPinsForMap('map-1', observer)
+    const [pin] = await listPinsForMap('map-1', observer, MAP_INFO)
 
     expect(pin.entity?.title).toBe('The Hidden Vault')
   })
@@ -115,7 +126,7 @@ describe('listPinsForMap -- linked-entity visibility filtering', () => {
     mockPinsAndEntity({ visibility: 'private', owner_account_id: 'acct-1' })
     const owner = principal('acct-1', { [WORLD_ID]: ['world.read', 'world.character.edit_own'] })
 
-    const [pin] = await listPinsForMap('map-1', owner)
+    const [pin] = await listPinsForMap('map-1', owner, MAP_INFO)
 
     expect(pin.entity?.title).toBe('The Hidden Vault')
   })
@@ -124,7 +135,7 @@ describe('listPinsForMap -- linked-entity visibility filtering', () => {
     mockPinsAndEntity()
     const worldbuilder = principal('acct-wb', { [WORLD_ID]: WORLDBUILDER_CAPS })
 
-    const [pin] = await listPinsForMap('map-1', worldbuilder)
+    const [pin] = await listPinsForMap('map-1', worldbuilder, MAP_INFO)
 
     expect(pin.entity).toBeNull()
     expect(pin.hasLinkedEntity).toBe(false)

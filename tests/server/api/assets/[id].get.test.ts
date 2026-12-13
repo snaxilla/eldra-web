@@ -20,6 +20,16 @@
 // its own generation/caching/concurrency behavior is already covered by
 // tests/server/utils/media-thumbnails.test.ts; these tests are about
 // this route's own branching logic, not re-proving that module.
+//
+// Map/overlay visibility pass: this route now also calls
+// `classifyMapOwnedAsset` (server/utils/map-visibility.ts) on every
+// request. It is mocked here for the same reason media-thumbnails is --
+// its own policy is covered exhaustively by
+// tests/server/utils/map-visibility.test.ts. It defaults to
+// `{mapOwned:false, hidden:false}` (what a portrait/pin/Content-Pack ref
+// returns), so every pre-existing test above continues to prove the
+// unchanged-behavior property it was written for. The map-owned branches
+// get their own describe block at the bottom.
 import type { H3Event } from 'h3'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ThumbnailGenerationOverloadedError } from '../../../../server/utils/media-thumbnails'
@@ -34,6 +44,14 @@ vi.mock('../../../../server/utils/media-thumbnails', async () => {
   )
   return { ...actual, getOrGenerateThumbnail: getOrGenerateThumbnailMock }
 })
+
+const { classifyMapOwnedAssetMock } = vi.hoisted(() => ({
+  classifyMapOwnedAssetMock: vi.fn()
+}))
+
+vi.mock('../../../../server/utils/map-visibility', () => ({
+  classifyMapOwnedAsset: classifyMapOwnedAssetMock
+}))
 
 const fetchMock = vi.fn()
 
@@ -51,26 +69,35 @@ function fakeResponse(init: { ok: boolean; status?: number; headers?: Record<str
   } as unknown as Response
 }
 
-function fakeEvent(id: string, query: Record<string, string> = {}) {
+function fakeEvent(id: string, query: Record<string, string> = {}, requestHeaders: Record<string, string> = {}) {
   const setHeaders: Record<string, string> = {}
   const search = new URLSearchParams(query).toString()
+  const res = {
+    statusCode: 200,
+    setHeader: (name: string, value: string) => {
+      setHeaders[String(name).toLowerCase()] = String(value)
+    },
+    getHeader: (name: string) => setHeaders[String(name).toLowerCase()],
+    removeHeader: () => {},
+    getHeaderNames: () => Object.keys(setHeaders)
+  }
   const event = {
-    context: { params: { id } },
+    context: { params: { id }, principal: null },
     path: `/api/assets/${id}${search ? `?${search}` : ''}`,
     node: {
-      res: {
-        setHeader: (name: string, value: string) => {
-          setHeaders[String(name).toLowerCase()] = String(value)
-        }
-      }
+      req: { headers: requestHeaders, method: 'GET', url: `/api/assets/${id}${search ? `?${search}` : ''}` },
+      res
     }
   } as unknown as H3Event
-  return { event, setHeaders }
+  return { event, setHeaders, res }
 }
 
 beforeEach(() => {
   fetchMock.mockReset()
   getOrGenerateThumbnailMock.mockReset()
+  // Default: a file with no map/overlay use at all -- the shape every
+  // pre-existing caller (portrait, pin art, Content Pack ref) produces.
+  classifyMapOwnedAssetMock.mockReset().mockResolvedValue({ mapOwned: false, hidden: false })
   vi.stubGlobal('fetch', fetchMock)
   process.env.DIRECTUS_URL = 'https://directus.example.internal'
   process.env.DIRECTUS_TOKEN = 'test-service-token'
@@ -335,5 +362,152 @@ describe('GET /api/assets/:id -- missing id / missing config, unchanged', () => 
 
     const { event } = fakeEvent('file-1')
     await expect(handler(event)).rejects.toMatchObject({ statusCode: 500 })
+  })
+})
+
+// Map/overlay visibility pass. Two distinct properties, deliberately
+// decided by two separate flags from one classification call:
+//   `hidden`   -- may this caller be served these bytes at all?
+//   `mapOwned` -- may a served response be REUSED from a cache without
+//                 asking again? (Authorization is revocable even though
+//                 the bytes are immutable.)
+describe('GET /api/assets/:id -- map/overlay-used files', () => {
+  it('a file used only by a map/layer this caller cannot read: 404, no-store, and never fetched upstream', async () => {
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: true })
+
+    const { event, setHeaders } = fakeEvent('hidden-map-bg')
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
+    expect(setHeaders['cache-control']).toBe('no-store')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('a hidden file is refused even when a preset is requested', async () => {
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: true })
+
+    const { event, setHeaders } = fakeEvent('hidden-map-bg', { preset: 'card' })
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
+    expect(setHeaders['cache-control']).toBe('no-store')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(getOrGenerateThumbnailMock).not.toHaveBeenCalled()
+  })
+
+  it('a readable map-used file is served, but must revalidate before reuse', async () => {
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: false })
+    fetchMock.mockResolvedValueOnce(
+      fakeResponse({
+        ok: true,
+        headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=2592000' }
+      })
+    )
+
+    const { event, setHeaders } = fakeEvent('visible-map-bg')
+    const result = await handler(event)
+
+    expect(result).toBe('stream-placeholder')
+    expect(setHeaders['content-type']).toBe('image/png')
+    // Directus's own long-lived, PUBLIC cache-control is replaced -- a
+    // shared cache must never serve this across the authorization
+    // boundary, and no stored copy may be reused without asking again.
+    expect(setHeaders['cache-control']).toBe('private, no-cache, must-revalidate')
+    expect(setHeaders['etag']).toBe('"visible-map-bg"')
+  })
+
+  it('a still-readable revalidation is a 304 with no upstream request at all', async () => {
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: false })
+
+    const { event, setHeaders, res } = fakeEvent('visible-map-bg', {}, { 'if-none-match': '"visible-map-bg"' })
+    const result = await handler(event)
+
+    expect(result).toBeNull()
+    expect(res.statusCode).toBe(304)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(setHeaders['cache-control']).toBe('private, no-cache, must-revalidate')
+  })
+
+  it('the preset is part of the validator -- ?preset=card serves different bytes for the same file id', async () => {
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: false })
+    fetchMock.mockResolvedValueOnce(fakeResponse({ ok: true, headers: { 'content-type': 'image/webp' } }))
+
+    const { event, setHeaders } = fakeEvent('visible-map-bg', { preset: 'card' })
+    await handler(event)
+
+    expect(setHeaders['etag']).toBe('"visible-map-bg-card"')
+    expect(setHeaders['cache-control']).toBe('private, no-cache, must-revalidate')
+  })
+
+  it('the bare-file validator is NOT accepted for a preset request (and vice versa)', async () => {
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: false })
+    fetchMock.mockResolvedValueOnce(fakeResponse({ ok: true, headers: { 'content-type': 'image/webp' } }))
+
+    const { event, res } = fakeEvent('visible-map-bg', { preset: 'card' }, { 'if-none-match': '"visible-map-bg"' })
+    await handler(event)
+
+    expect(res.statusCode).not.toBe(304)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('a hidden file is refused even when the caller presents a previously-valid ETag', async () => {
+    // The revocation property: a stale validator must not short-circuit
+    // the visibility check into a 304 that implies "your copy is still
+    // good."
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: true })
+
+    const { event, setHeaders, res } = fakeEvent('hidden-map-bg', {}, { 'if-none-match': '"hidden-map-bg"' })
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
+    expect(res.statusCode).not.toBe(304)
+    expect(setHeaders['cache-control']).toBe('no-store')
+  })
+
+  it('the oversized-source fallback derivative also revalidates when the file is map-owned', async () => {
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: false })
+    fetchMock
+      .mockResolvedValueOnce(fakeResponse({
+        ok: false,
+        status: 400,
+        textBody: JSON.stringify({
+          errors: [{ message: 'Illegal asset transformation.', extensions: { invalidTransformations: ['width', 'height'], code: 'ILLEGAL_ASSET_TRANSFORMATION' } }]
+        })
+      }))
+      .mockResolvedValueOnce(fakeResponse({ ok: true, headers: { 'content-type': 'image/png' }, body: 'original-stream' }))
+    getOrGenerateThumbnailMock.mockResolvedValueOnce(Buffer.from('fake-webp-bytes'))
+
+    const { event, setHeaders } = fakeEvent('huge-map-bg', { preset: 'card' })
+    await handler(event)
+
+    // The non-map-owned branch of this same path still asserts
+    // `public, max-age=31536000, immutable` above -- unchanged.
+    expect(setHeaders['cache-control']).toBe('private, no-cache, must-revalidate')
+    expect(setHeaders['etag']).toBe('"huge-map-bg-card"')
+  })
+
+  it('a file with no map/overlay use keeps its existing cache headers untouched', async () => {
+    // Explicitly pinned here (not only implied by the tests above):
+    // hardening this route must not change the caching posture of the
+    // ~80 non-map call sites.
+    fetchMock.mockResolvedValueOnce(
+      fakeResponse({
+        ok: true,
+        headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=2592000' }
+      })
+    )
+
+    const { event, setHeaders } = fakeEvent('a-portrait')
+    await handler(event)
+
+    expect(setHeaders['cache-control']).toBe('public, max-age=2592000')
+    expect(setHeaders['etag']).toBeUndefined()
+  })
+
+  it('the visibility check runs before Directus configuration is even read', async () => {
+    // Ordering property: a hidden file must be refused identically
+    // whether or not this deployment is configured, so a config error can
+    // never become an oracle for "this file exists but is hidden."
+    delete process.env.DIRECTUS_URL
+    delete process.env.NUXT_PUBLIC_DIRECTUS_URL
+    delete process.env.DIRECTUS_TOKEN
+    classifyMapOwnedAssetMock.mockResolvedValue({ mapOwned: true, hidden: true })
+
+    const { event } = fakeEvent('hidden-map-bg')
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
   })
 })

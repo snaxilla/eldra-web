@@ -81,25 +81,34 @@ export default defineEventHandler(async (event) => {
 
   const path = mapTileFilePath(mapId, z, x, y)
 
+  // Each filesystem call is guarded on its own rather than wrapping the
+  // whole success path: a single broad catch here would turn ANY error
+  // raised while building the response -- including a programming error
+  // -- into a misleading "Tile not found".
+  let stats
   try {
-    const info = await stat(path)
-    const etag = `"${info.size}-${Math.floor(info.mtimeMs)}"`
+    stats = await stat(path)
+  } catch {
+    throw createError({ statusCode: 404, statusMessage: 'Tile not found' })
+  }
 
-    setHeader(event, 'Content-Type', 'image/webp')
-    setHeader(event, 'Cache-Control', 'private, no-cache, must-revalidate')
-    setHeader(event, 'ETag', etag)
+  const etag = `"${stats.size}-${Math.floor(stats.mtimeMs)}"`
 
-    // Revalidation hit -- authorization above has already passed for
-    // THIS request, so reusing the viewer's stored copy is safe, and no
-    // tile bytes are re-sent.
-    if (getHeader(event, 'if-none-match') === etag) {
-      setResponseStatus(event, 304)
-      return null
-    }
+  setHeader(event, 'Content-Type', 'image/webp')
+  setHeader(event, 'Cache-Control', 'private, no-cache, must-revalidate')
+  setHeader(event, 'ETag', etag)
 
+  // Revalidation hit -- authorization above has already passed for THIS
+  // request, so reusing the viewer's stored copy is safe, and no tile
+  // bytes are re-sent.
+  if (getHeader(event, 'if-none-match') === etag) {
+    setResponseStatus(event, 304)
+    return null
+  }
+
+  try {
     return await readFile(path)
-  } catch (error: any) {
-    if (error?.statusCode) throw error
+  } catch {
     throw createError({ statusCode: 404, statusMessage: 'Tile not found' })
   }
 })

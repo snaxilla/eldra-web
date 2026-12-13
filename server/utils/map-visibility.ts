@@ -86,6 +86,18 @@ export async function requireMapReadAccess(
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
 
+  // When the route names the World itself, membership in THAT World is
+  // checked before any backend read: an unauthorized caller must not be
+  // able to cause a lookup at all (the property
+  // maps-layer-objects.get.auth.test.ts pins down), and a nonmember gets
+  // the same 403 every other World-scoped route gives rather than a 404
+  // that would depend on whether the map happens to exist. Routes with
+  // no World id of their own (map-tiles/**) cannot do this -- the owning
+  // World is only knowable from the map row -- so they check after.
+  if (expectedWorldId !== undefined) {
+    requireCapability(principal, 'world.read', { kind: 'world', worldId: String(expectedWorldId) })
+  }
+
   const info = await loadMapVisibilityInfo(mapId)
   if (!info || (expectedWorldId !== undefined && info.worldId !== String(expectedWorldId))) {
     throw createError({ statusCode: 404, statusMessage: MAP_NOT_FOUND })

@@ -3,6 +3,7 @@ import { requireCapability } from '../../../../utils/authorization'
 import { directusServiceRequest } from '../../../../utils/directus'
 import { mayReadRecord } from '../../../../utils/record-visibility'
 import { collectionSummaryDisplayType, collectionSummaryFacet, collectionSummaryMetaLines } from '../../../../utils/entity-collection-summary'
+import { filterArticleOverrideBlocks } from '../../../../utils/article-restricted-blocks'
 
 const RACE_FLUFF_FILE = '/opt/eldra/datasets/5etools-src/data/fluff-races.json'
 
@@ -251,7 +252,23 @@ export default defineEventHandler(async (event) => {
     })
   ])
 
-  const blocks = Array.isArray(blocksRes?.data) ? blocksRes.data : []
+  // Restricted Article Blocks pass. This route also seeds the Page
+  // Builder's own edit draft (entities/[entityId]/index.vue) -- but a
+  // non-Owner/GM editor (Worldbuilder included) never gets a Restricted
+  // Block's real content or audience roster here, even though they could
+  // edit this same article: only Owner/GM ever bypass the audience filter
+  // (see article-restricted-blocks.ts's own header). The matching
+  // write-side half of this guarantee lives in
+  // entities/[entityId]/blocks/[blockKey].put.ts, which refuses to save
+  // `article_override` for a non-Owner/GM principal whenever the
+  // CURRENTLY STORED article already contains a Restricted Block -- so a
+  // Worldbuilder's edit draft being filtered here can never silently
+  // erase a secret they were never shown.
+  const blocks = filterArticleOverrideBlocks(
+    Array.isArray(blocksRes?.data) ? blocksRes.data : [],
+    principal,
+    worldId
+  )
   const statblock = Array.isArray(statblockRes?.data) ? (statblockRes.data[0] || null) : null
   const actions = Array.isArray(actionsRes?.data) ? actionsRes.data : []
   const monsterProfile = Array.isArray(monsterProfileRes?.data) ? (monsterProfileRes.data[0] || null) : null

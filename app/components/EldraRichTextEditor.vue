@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { EditorContent, useEditor } from '@tiptap/vue-3'
-import { mergeAttributes } from '@tiptap/core'
+import { Node, mergeAttributes } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import Underline from '@tiptap/extension-underline'
 import Link from '@tiptap/extension-link'
@@ -12,6 +12,14 @@ import { TextStyle } from '@tiptap/extension-text-style'
 import Image from '@tiptap/extension-image'
 import WorldMediaPicker from '~/components/world/WorldMediaPicker.vue'
 import Placeholder from '@tiptap/extension-placeholder'
+import {
+  RESTRICTED_BLOCK_ACCOUNT_IDS_ATTR,
+  RESTRICTED_BLOCK_ATTR,
+  RESTRICTED_BLOCK_MODE_ATTR,
+  type RestrictedBlockAudienceMode
+} from '~/lib/eldra/restricted-block'
+
+type AudienceMember = { accountId: string; displayName: string; role: string }
 
 type MentionEntity = {
   id: string | number
@@ -95,13 +103,80 @@ const EldraImage = Image.extend({
   }
 })
 
+// Restricted Article Blocks pass. Storage/filtering contract lives in
+// ~/lib/eldra/restricted-block.ts (shared with the server-side filter) --
+// this Node is the ONLY place that ever produces a `<div>` in this
+// editor's output, and its own schema (`content: 'paragraph+'`) is what
+// lets that shared module's HTML scanner assume no nested `<div>` can
+// ever occur. `isolating: true` keeps backspace/delete from silently
+// merging content across the block's boundary -- removing one is an
+// explicit action (the toolbar's Remove button) below, not an accidental
+// keystroke.
+const RestrictedBlock = Node.create({
+  name: 'restrictedBlock',
+  group: 'block',
+  content: 'paragraph+',
+  defining: true,
+  isolating: true,
+
+  addAttributes() {
+    return {
+      audienceMode: {
+        default: 'gm-only',
+        parseHTML: (element) =>
+          element.getAttribute(RESTRICTED_BLOCK_MODE_ATTR) === 'specific-players' ? 'specific-players' : 'gm-only',
+        renderHTML: (attributes) => ({
+          [RESTRICTED_BLOCK_MODE_ATTR]: attributes.audienceMode === 'specific-players' ? 'specific-players' : 'gm-only'
+        })
+      },
+      accountIds: {
+        default: [] as string[],
+        parseHTML: (element) =>
+          String(element.getAttribute(RESTRICTED_BLOCK_ACCOUNT_IDS_ATTR) || '')
+            .split(',')
+            .map((id) => id.trim())
+            .filter(Boolean),
+        renderHTML: (attributes) => ({
+          [RESTRICTED_BLOCK_ACCOUNT_IDS_ATTR]: Array.isArray(attributes.accountIds) ? attributes.accountIds.join(',') : ''
+        })
+      }
+    }
+  },
+
+  parseHTML() {
+    return [{ tag: `div[${RESTRICTED_BLOCK_ATTR}="true"]` }]
+  },
+
+  renderHTML({ HTMLAttributes, node }) {
+    const accountIds = Array.isArray(node.attrs.accountIds) ? node.attrs.accountIds : []
+    const label = node.attrs.audienceMode === 'specific-players'
+      ? `Restricted -- ${accountIds.length} Player${accountIds.length === 1 ? '' : 's'}`
+      : 'Restricted -- GM Only'
+
+    return ['div', mergeAttributes(HTMLAttributes, {
+      [RESTRICTED_BLOCK_ATTR]: 'true',
+      'data-eldra-restricted-block-label': label,
+      class: 'eldra-restricted-block'
+    }), 0]
+  }
+})
+
 const props = withDefaults(defineProps<{
   modelValue: string
   worldId?: string | number
   articleTheme?: string
+  // Restricted Article Blocks pass -- gates the Insert button AND the
+  // audience-editing controls (mode buttons, member checklist, Remove).
+  // See ~/lib/eldra/world-article-audience-eligibility.ts's own header
+  // for why this is narrower than whatever let the caller reach this
+  // editor at all.
+  canManageRestrictedBlockAudience?: boolean
+  worldMembers?: AudienceMember[]
 }>(), {
   worldId: '',
-  articleTheme: 'codex'
+  articleTheme: 'codex',
+  canManageRestrictedBlockAudience: false,
+  worldMembers: () => []
 })
 
 const emit = defineEmits<{
@@ -362,6 +437,14 @@ const editor = useEditor({
     EldraImage.configure({
       allowBase64: false
     }),
+    // `Node.create(...)`'s own return type (`Node<any, any>`) does not
+    // structurally satisfy this array's inferred `AnyExtension` element
+    // type under this tiptap version's generics -- a type-only mismatch
+    // (Tiptap's runtime schema resolution does not care), same tolerance
+    // for a narrow `any` at an awkward library boundary as elsewhere in
+    // this codebase (see CLAUDE.md's "Loose typing at the Directus
+    // boundary").
+    RestrictedBlock as any,
     Placeholder.configure({ placeholder: 'Write your article here. Type @ to mention something in this world...' })
   ],
   editorProps: {
@@ -528,6 +611,73 @@ function removeSelectedImage() {
   editor.value.chain().focus().deleteSelection().run()
 }
 
+function restrictedBlockAttrs(): { audienceMode: RestrictedBlockAudienceMode; accountIds: string[] } {
+  const attrs = editor.value?.getAttributes('restrictedBlock') || {}
+  return {
+    audienceMode: attrs.audienceMode === 'specific-players' ? 'specific-players' : 'gm-only',
+    accountIds: Array.isArray(attrs.accountIds) ? attrs.accountIds : []
+  }
+}
+
+function restrictedAudienceButtonClass(mode: RestrictedBlockAudienceMode) {
+  return restrictedBlockAttrs().audienceMode === mode
+    ? 'eldra-selected-glow border-[rgba(251,191,36,0.85)] bg-[rgba(201,164,90,0.20)] text-[#fff7df]'
+    : ''
+}
+
+function insertRestrictedBlock() {
+  if (!editor.value) return
+
+  editor.value
+    .chain()
+    .focus()
+    .insertContent({
+      type: 'restrictedBlock',
+      attrs: { audienceMode: 'gm-only', accountIds: [] },
+      content: [{ type: 'paragraph' }]
+    })
+    .run()
+}
+
+function setRestrictedBlockMode(mode: RestrictedBlockAudienceMode) {
+  if (!editor.value?.isActive('restrictedBlock')) return
+
+  const accountIds = mode === 'specific-players' ? restrictedBlockAttrs().accountIds : []
+  editor.value.commands.updateAttributes('restrictedBlock', { audienceMode: mode, accountIds })
+}
+
+function toggleRestrictedBlockMember(accountId: string, checked: boolean) {
+  if (!editor.value?.isActive('restrictedBlock')) return
+
+  const current = restrictedBlockAttrs().accountIds
+  const next = checked
+    ? Array.from(new Set([...current, accountId]))
+    : current.filter((id) => id !== accountId)
+
+  editor.value.commands.updateAttributes('restrictedBlock', { audienceMode: 'specific-players', accountIds: next })
+}
+
+// No generic "delete the active node" command exists in Tiptap core --
+// walks up from the selection to find the restrictedBlock ancestor and
+// deletes its full range (wrapper + contents), the same direct
+// state.selection/$from approach refreshMentionMenu already uses above.
+function removeRestrictedBlock() {
+  const instance = editor.value
+  if (!instance?.isActive('restrictedBlock')) return
+
+  const { $from } = instance.state.selection
+
+  for (let depth = $from.depth; depth >= 0; depth--) {
+    const node = $from.node(depth)
+
+    if (node.type.name === 'restrictedBlock') {
+      const pos = $from.before(depth)
+      instance.chain().focus().deleteRange({ from: pos, to: pos + node.nodeSize }).run()
+      return
+    }
+  }
+}
+
 function chain() {
   return editor.value?.chain().focus()
 }
@@ -668,8 +818,23 @@ function buttonClass(name?: string, attrs?: Record<string, any>) {
 
         <button type="button" :class="buttonClass('link')" @click="setLink">Link</button>
         <button type="button" :class="buttonClass()" @click="chain()?.unsetLink().run()">Unlink</button>
-        <button type="button" :class="buttonClass('image')" @click="openMediaPicker">
+        <button
+          type="button"
+          :class="[buttonClass('image'), 'disabled:cursor-not-allowed disabled:opacity-50']"
+          :disabled="editor?.isActive('restrictedBlock')"
+          :title="editor?.isActive('restrictedBlock') ? 'Images are not supported inside a Restricted Block yet' : undefined"
+          @click="openMediaPicker"
+        >
           {{ editor?.isActive('image') ? 'Replace Image' : 'Image' }}
+        </button>
+
+        <button
+          v-if="canManageRestrictedBlockAudience"
+          type="button"
+          :class="buttonClass('restrictedBlock')"
+          @click="insertRestrictedBlock"
+        >
+          Restricted Block
         </button>
 
         <span class="mx-1 h-6 w-px bg-[rgba(201,164,90,0.22)]" />
@@ -719,6 +884,53 @@ function buttonClass(name?: string, attrs?: Record<string, any>) {
           <button type="button" :class="buttonClass()" @click="editImageCaption">Caption</button>
           <button type="button" :class="buttonClass()" @click="editImageAltText">Alt</button>
           <button type="button" :class="buttonClass()" @click="removeSelectedImage">Remove</button>
+        </template>
+
+        <template v-if="editor?.isActive('restrictedBlock') && canManageRestrictedBlockAudience">
+          <span class="mx-1 h-6 w-px bg-[rgba(201,164,90,0.22)]" />
+
+          <span class="text-[10px] uppercase tracking-[0.24em] text-[#9f9278]">Restricted Block</span>
+
+          <button
+            type="button"
+            :class="[buttonClass(), restrictedAudienceButtonClass('gm-only')]"
+            @click="setRestrictedBlockMode('gm-only')"
+          >
+            GM Only
+          </button>
+
+          <button
+            type="button"
+            :class="[buttonClass(), restrictedAudienceButtonClass('specific-players')]"
+            @click="setRestrictedBlockMode('specific-players')"
+          >
+            Specific Players
+          </button>
+
+          <div
+            v-if="restrictedBlockAttrs().audienceMode === 'specific-players'"
+            class="flex flex-wrap items-center gap-2 rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.54)] px-3 py-1.5"
+            @mousedown.stop
+            @pointerdown.stop
+            @click.stop
+          >
+            <label
+              v-for="member in worldMembers"
+              :key="member.accountId"
+              class="flex items-center gap-1 text-xs text-[#f5e7bd]"
+            >
+              <input
+                type="checkbox"
+                :checked="restrictedBlockAttrs().accountIds.includes(member.accountId)"
+                @change="toggleRestrictedBlockMember(member.accountId, ($event.target as HTMLInputElement).checked)"
+              >
+              {{ member.displayName }}
+            </label>
+
+            <span v-if="!worldMembers?.length" class="text-xs text-[#9f9278]">No other world members yet.</span>
+          </div>
+
+          <button type="button" :class="buttonClass()" @click="removeRestrictedBlock">Remove</button>
         </template>
 
         <div class="ml-auto text-xs text-[#9f9278]">
@@ -872,6 +1084,27 @@ function buttonClass(name?: string, attrs?: Record<string, any>) {
 
 :deep(.ProseMirror-selectednode) {
   outline: 2px solid rgba(201, 164, 90, 0.45);
+}
+
+:deep(.eldra-restricted-block) {
+  margin: 0.85rem 0;
+  border: 1px dashed rgba(251, 191, 36, 0.55);
+  background: rgba(251, 191, 36, 0.06);
+  padding: 0.75rem 1rem;
+}
+
+:deep(.eldra-restricted-block::before) {
+  content: attr(data-eldra-restricted-block-label);
+  display: block;
+  margin-bottom: 0.4rem;
+  font-size: 0.65rem;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(251, 191, 36, 0.85);
+}
+
+:deep(.eldra-restricted-block p) {
+  margin: 0.35rem 0;
 }
 :deep(.eldra-article-image) {
   display: block;

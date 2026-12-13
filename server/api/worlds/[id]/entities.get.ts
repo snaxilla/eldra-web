@@ -7,6 +7,7 @@ import { getCatalogueBackedEntityRows } from '../../../utils/catalogue-entity-br
 import { resolveDerivedImageUrl } from '../../../../app/lib/content-presentation/effective-image'
 import { collectionSummaryDisplayType, collectionSummaryFacet, collectionSummaryMetaLines } from '../../../utils/entity-collection-summary'
 import { buildClassArticleMarkdownFromBlocks, buildSpeciesArticleMarkdownFromBlocks } from '../../../../app/lib/world-entity-collection/catalogue-article-markdown'
+import { filterArticleOverrideBlocks } from '../../../utils/article-restricted-blocks'
 
 // Narrow structural type for the inline visibility filter below -- confirmed
 // (by direct typecheck experiment, see record-visibility.ts's own header)
@@ -453,7 +454,14 @@ export default defineEventHandler(async (event) => {
   ]
 
   return rows.map((row: any) => {
-    const entityBlocks = blocksByEntityId.get(String(row.id)) || []
+    // Restricted Article Blocks pass. No caller of this route's full
+    // (non-summary) mode resaves `article_override` content (confirmed by
+    // tracing every current caller: edit.vue and builder.vue both only
+    // ever request summary mode for this route) -- so, unlike entities/
+    // [entityId].get.ts, there is no resave-safety reason to show a
+    // Worldbuilder who is not also Owner/GM and not in a block's own
+    // audience anything other than the same filtered view a Player gets.
+    const entityBlocks = filterArticleOverrideBlocks(blocksByEntityId.get(String(row.id)) || [], principal, worldId)
     const derivedImageUrl = resolveDerivedImageUrl(
       row.effectiveImageOverride,
       () => resolveLegacyOrFluffImageUrl(row, entityBlocks)

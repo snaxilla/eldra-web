@@ -5,6 +5,7 @@
 // precedent admin.vue's own header already established for new imports.
 import { canEditWorldEntities } from '~/components/world/worldEntityDirectEditEligibility'
 import { canEditWorldSettings } from '~/lib/eldra/world-settings-eligibility'
+import { canManageArticleAudience } from '~/lib/eldra/world-article-audience-eligibility'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 import {
@@ -233,6 +234,30 @@ const { data: world } = await useFetch(() => `/api/worlds/${worldId.value}`)
 // pass already established, not a new permission system.
 const canAuthorArticle = computed(() => canEditWorldEntities(world.value?.capabilities))
 const canEditPageSettings = computed(() => canEditWorldSettings(world.value?.capabilities))
+
+// Restricted Article Blocks pass. Mirrors the Selective Pin Reveals
+// pass's own `loadWorldMembersForAudience` (worlds/[id]/index.vue): fetch
+// the "eligible members of this world" roster for the Specific Players
+// checklist ONLY when eligible to manage it at all, since GET /api/
+// worlds/:id/members itself 403s for anyone who is not Owner/GM.
+const canManageRestrictedBlockAudience = computed(() => canManageArticleAudience(world.value?.capabilities))
+const worldMembersForArticleAudience = ref<any[]>([])
+
+async function loadWorldMembersForArticleAudience() {
+  if (!canManageRestrictedBlockAudience.value) {
+    worldMembersForArticleAudience.value = []
+    return
+  }
+
+  try {
+    const response: any = await $fetch(`/api/worlds/${worldId.value}/members`)
+    worldMembersForArticleAudience.value = Array.isArray(response?.members) ? response.members : []
+  } catch {
+    worldMembersForArticleAudience.value = []
+  }
+}
+
+watch(canManageRestrictedBlockAudience, () => loadWorldMembersForArticleAudience(), { immediate: true })
 
 // BLANK ARTICLE + QUICK-CREATE IMAGE -- buildDrawerOpen must be declared
 // BEFORE authoringActive references it, not "further down" as the
@@ -1832,6 +1857,8 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
                 v-model="articleDraft"
                 :world-id="worldId"
                 :article-theme="normalizedArticleTheme(articleThemeDraft)"
+                :can-manage-restricted-block-audience="canManageRestrictedBlockAudience"
+                :world-members="worldMembersForArticleAudience"
               />
 
 <section

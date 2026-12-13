@@ -1,5 +1,8 @@
 import { directusServiceRequest } from '../../../../utils/directus'
 import { requireCapability } from '../../../../utils/authorization'
+import type { Principal } from '../../../../utils/authorization'
+import { mayReadRecord } from '../../../../utils/record-visibility'
+import { filterRestrictedBlocksForPrincipal } from '../../../../utils/article-restricted-blocks'
 
 function cleanText(value: any) {
   return String(value ?? '')
@@ -167,8 +170,17 @@ function tagsFromEntity(entity: any, blocks: any[]) {
   return Array.from(new Set(tags.filter(Boolean)))
 }
 
-function summaryFromEntity(entity: any, blocks: any[]) {
-  const articleOverride = String(blockByKey(blocks, 'article_override')?.data?.markdown || '').trim()
+// Restricted Article Blocks pass. This hover-preview teaser is read-only
+// (never feeds a resave -- WorldMentionText.vue/WorldEntityContextDrawer.vue
+// only ever render it), so it uses the single Owner/GM-only bypass -- see
+// article-restricted-blocks.ts's own header. The caller below has already
+// confirmed `mayReadRecord` for the target entity before this function is
+// ever invoked -- this only strips a Restricted Block a reader without
+// article-wide access could otherwise still have slipped past via the
+// summary text.
+function summaryFromEntity(entity: any, blocks: any[], principal: Principal | null, worldId: number) {
+  const rawArticleOverride = String(blockByKey(blocks, 'article_override')?.data?.markdown || '').trim()
+  const articleOverride = filterRestrictedBlocksForPrincipal(rawArticleOverride, principal, worldId)
   const overview = String(blockByKey(blocks, 'overview')?.data?.text || '').trim()
   const itemCore = blockByKey(blocks, 'item_core')?.data || null
   const spellCore = blockByKey(blocks, 'spell_core')?.data || null
@@ -247,6 +259,7 @@ export default defineEventHandler(async (event) => {
         'entity_type',
         'status',
         'visibility',
+        'owner_account_id',
         'summary',
         'image'
       ].join(',')
@@ -452,7 +465,20 @@ export default defineEventHandler(async (event) => {
 
     const entity = findEntityForMention(mention)
 
-    if (!entity) {
+    // Pre-existing gap, fixed by this pass: a mentioned entity's own
+    // read-visibility was never checked before its title/summary/preview
+    // were returned here -- a fully `private` entity leaked via mention
+    // hover regardless of Restricted Blocks entirely. Treated identically
+    // to "not found" (not a 403), matching entities/[entityId].get.ts's
+    // own precedent of never confirming an inaccessible record's
+    // existence to a reader who can't see it.
+    const entityReadable = !!entity && mayReadRecord(principal, {
+      worldId,
+      visibility: entity.visibility,
+      ownerAccountId: entity.owner_account_id
+    })
+
+    if (!entity || !entityReadable) {
       const unresolved = {
         resolved: false,
         label: mention,
@@ -482,7 +508,7 @@ export default defineEventHandler(async (event) => {
       entityType,
       type: entityType,
       displayType,
-      summary: summaryFromEntity(entity, entityBlocks),
+      summary: summaryFromEntity(entity, entityBlocks, principal, worldId),
       imageUrl,
       url,
       tags: tagsFromEntity(entity, entityBlocks)

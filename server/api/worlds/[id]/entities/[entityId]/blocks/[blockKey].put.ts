@@ -1,4 +1,6 @@
 import { requireCapability } from '../../../../../../utils/authorization'
+import { isWorldOwnerOrGM } from '../../../../../../utils/record-visibility'
+import { articleContainsRestrictedBlock } from '../../../../../../utils/article-restricted-blocks'
 
 function baseUrl() {
   return (process.env.DIRECTUS_URL || process.env.NUXT_PUBLIC_DIRECTUS_URL || '').replace(/\/$/, '')
@@ -81,10 +83,44 @@ export default defineEventHandler(async (event) => {
   params.set('filter[entity_id][_eq]', String(entityId))
   params.set('filter[block_key][_eq]', blockKey)
   params.append('fields[]', 'id')
+  params.append('fields[]', 'data')
   params.set('limit', '1')
 
   const existingRes = await dxFetch(`/items/block_instances?${params.toString()}`)
   const existing = Array.isArray(existingRes?.data) ? existingRes.data[0] : null
+
+  // Restricted Article Blocks pass: two directions, both refused outright
+  // (no merge system) for a non-Owner/GM principal (Worldbuilder included),
+  // scoped to `article_override` only -- every other block key, and an
+  // article with no Restricted Block on either side, is unaffected:
+  //
+  // 1. The STORED markdown already contains a Restricted Block. A
+  //    non-Owner/GM is only ever shown a FILTERED view of it (see
+  //    entities/[entityId].get.ts and article-restricted-blocks.ts's
+  //    header), so letting them save over it here would silently erase
+  //    whatever their own view omitted.
+  // 2. The INCOMING markdown contains a Restricted Block the stored
+  //    version does NOT. The Insert-menu control that places one is
+  //    already gated client-side to Owner/GM only
+  //    (world-article-audience-eligibility.ts), but that is UI only --
+  //    without this check a non-Owner/GM could still hand-craft a request
+  //    body containing the `data-eldra-restricted-block` marker directly
+  //    and add (and set the audience of) a brand-new Restricted Block on
+  //    an otherwise-plain article this capability lets them edit freely.
+  if (blockKey === 'article_override' && !isWorldOwnerOrGM(principal, worldId)) {
+    if (articleContainsRestrictedBlock(existing?.data?.markdown)) {
+      throw createError({
+        statusCode: 403,
+        statusMessage: 'This article contains a restricted block and can only be edited by the World Owner or GM'
+      })
+    }
+    if (articleContainsRestrictedBlock(data?.markdown)) {
+      throw createError({
+        statusCode: 403,
+        statusMessage: 'Only the World Owner or GM can add a restricted block to an article'
+      })
+    }
+  }
 
   let saved: any
 

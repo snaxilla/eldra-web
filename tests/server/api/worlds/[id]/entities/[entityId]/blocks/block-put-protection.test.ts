@@ -93,3 +93,96 @@ describe('generic block PUT -- ordinary blocks still follow the existing behavio
     expect(writes().length).toBeGreaterThan(0)
   })
 })
+
+// Restricted Article Blocks pass -- write-side half of the single-gate
+// guarantee (server/utils/article-restricted-blocks.ts's header). A
+// non-Owner/GM principal is only ever shown a FILTERED view of an
+// `article_override` that already contains a Restricted Block, so letting
+// them save over it would silently erase content their own view omitted.
+// The gate reads the EXISTING stored block, never the incoming body.
+describe('generic block PUT -- article_override containing a restricted block is read-only for non-Owner/GM', () => {
+  const RESTRICTED_HTML = '<p>Intro.</p><div data-eldra-restricted-block="true" data-eldra-audience-mode="gm-only"><p>Secret.</p></div>'
+  const PLAIN_HTML = '<p>Just an ordinary article.</p>'
+
+  function eventAs(worldCaps: string[], blockKey: string, body: unknown = { data: { markdown: 'new content' } }): H3Event {
+    return {
+      context: {
+        principal: {
+          accountId: 'principal-1',
+          platformCapabilities: new Set(),
+          worldCapabilities: new Map([[String(WORLD_ID), new Set(worldCaps)]]),
+          accountLookupKeys: []
+        },
+        params: { id: String(WORLD_ID), entityId: String(ENTITY_ID), blockKey }
+      },
+      node: { req: {}, res: { statusCode: 200 } },
+      _requestBody: body
+    } as unknown as H3Event
+  }
+
+  function stubExistingArticleOverride(markdown: string | null) {
+    vi.stubGlobal('fetch', async (url: string, init: { method?: string } = {}) => {
+      const method = init.method ?? 'GET'
+      calls.push({ url, method })
+      if (url.includes(`/items/entities/${ENTITY_ID}`)) return fakeResponse({ data: { id: ENTITY_ID, world_id: WORLD_ID } })
+      if (url.includes('/items/block_instances') && method === 'GET') {
+        return fakeResponse({ data: markdown === null ? [] : [{ id: 9, data: { markdown } }] })
+      }
+      return fakeResponse({ data: { id: 9 } })
+    })
+  }
+
+  it('a Worldbuilder (world.entity.edit only) is refused, and nothing is written', async () => {
+    stubExistingArticleOverride(RESTRICTED_HTML)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], 'article_override') as any))
+      .rejects.toMatchObject({ statusCode: 403 })
+    expect(writes()).toHaveLength(0)
+  })
+
+  it('Owner/GM (world.character.edit_any) may still save over it', async () => {
+    stubExistingArticleOverride(RESTRICTED_HTML)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit', 'world.character.edit_any'], 'article_override') as any))
+      .resolves.toBeDefined()
+    expect(writes().length).toBeGreaterThan(0)
+  })
+
+  it('a Worldbuilder may still edit an article with no restricted block at all', async () => {
+    stubExistingArticleOverride(PLAIN_HTML)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], 'article_override') as any))
+      .resolves.toBeDefined()
+    expect(writes().length).toBeGreaterThan(0)
+  })
+
+  it('a Worldbuilder may create a brand-new article_override block (nothing stored yet to protect)', async () => {
+    stubExistingArticleOverride(null)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], 'article_override') as any))
+      .resolves.toBeDefined()
+    expect(writes().length).toBeGreaterThan(0)
+  })
+
+  // dec0 follow-up: the Insert-menu control that places a Restricted Block
+  // is gated client-side (UI only), so the server must independently
+  // refuse a non-Owner/GM request whose INCOMING body adds one to an
+  // otherwise-plain article -- not just protect a block that already
+  // exists.
+  it('a Worldbuilder cannot add a NEW restricted block to a plain article (nothing stored yet)', async () => {
+    stubExistingArticleOverride(null)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], 'article_override', { data: { markdown: RESTRICTED_HTML } }) as any))
+      .rejects.toMatchObject({ statusCode: 403 })
+    expect(writes()).toHaveLength(0)
+  })
+
+  it('a Worldbuilder cannot add a NEW restricted block over an existing plain article', async () => {
+    stubExistingArticleOverride(PLAIN_HTML)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], 'article_override', { data: { markdown: RESTRICTED_HTML } }) as any))
+      .rejects.toMatchObject({ statusCode: 403 })
+    expect(writes()).toHaveLength(0)
+  })
+
+  it('Owner/GM may still add a new restricted block to a plain article', async () => {
+    stubExistingArticleOverride(PLAIN_HTML)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit', 'world.character.edit_any'], 'article_override', { data: { markdown: RESTRICTED_HTML } }) as any))
+      .resolves.toBeDefined()
+    expect(writes().length).toBeGreaterThan(0)
+  })
+})

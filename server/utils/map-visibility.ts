@@ -1,0 +1,295 @@
+// GM-only map/layer read-visibility. Closes the gap traced across
+// maps.get.ts / layer-objects/index.get.ts / map-pins/index.get.ts /
+// map-tiles/[mapId]/**: each previously enforced `world.read` only --
+// correct for "is this a World member at all," but no map or layer ever
+// carried a visibility concept of its own, so EVERY map (GM prep
+// included) and EVERY layer on it was readable by every World member,
+// Player included. See scripts/directus/alter-maps-visibility.mjs for
+// the two new nullable columns this enforces (`maps.visibility`,
+// `maps.layer_visibility`) and why neither changes any existing map's
+// current (fully visible) access on its own.
+//
+// Reuses server/utils/record-visibility.ts's EXISTING policy
+// (`mayReadRecord`) rather than inventing a parallel one -- maps/layers
+// have no owning Account (unlike entities/characters), so a `'private'`
+// map or layer is unconditionally Owner/GM-only (the "private + unowned"
+// branch `mayReadRecord` already has), never a "private + owned by me"
+// case. Worldbuilder's `world.map.edit`/`world.scene.edit` is
+// deliberately NOT treated as a visibility bypass, for the same reason
+// `mayReadRecord`'s own header documents for `world.entity.edit`: an
+// editing capability confers no private-record READ authority under
+// this policy. Only Owner/GM (`isWorldOwnerOrGM`) bypasses.
+//
+// A hidden map or layer is reported as 404 ("not found"), never 403 --
+// the same posture entities.get.ts's own visibility check uses -- so a
+// Player probing a GM-only mapId cannot distinguish "does not exist"
+// from "exists but you may not see it."
+import { createError } from 'h3'
+import type { Principal } from './authorization'
+import { requireCapability } from './authorization'
+import { directusServiceRequest } from './directus'
+import { checkFileUsage, withUsageScanAdmission } from './media-usage'
+import { isWorldOwnerOrGM, mayReadRecord } from './record-visibility'
+
+export type MapVisibilityInfo = {
+  id: string
+  worldId: string
+  visibility: unknown
+  layerVisibility: Record<string, unknown> | null
+}
+
+const MAP_NOT_FOUND = 'Map not found'
+
+async function loadMapVisibilityInfo(mapId: string): Promise<MapVisibilityInfo | null> {
+  const res: any = await directusServiceRequest('/items/maps', {
+    method: 'GET',
+    query: {
+      filter: { id: { _eq: mapId } },
+      fields: 'id,world,visibility,layer_visibility',
+      limit: 1
+    }
+  })
+
+  const row = Array.isArray(res?.data) ? res.data[0] : null
+  if (!row) return null
+
+  const layerVisibility =
+    row.layer_visibility && typeof row.layer_visibility === 'object' ? row.layer_visibility : null
+
+  return {
+    id: String(row.id),
+    worldId: String(row.world),
+    visibility: row.visibility,
+    layerVisibility
+  }
+}
+
+// Shared by every route that previously did its own "fetch the map row,
+// confirm it belongs to `worldId`, requireCapability('world.read', ...)"
+// (layer-objects/index.get.ts, map-pins/index.get.ts,
+// map-tiles/[mapId]/**) -- now ALSO enforces the map's own visibility,
+// in one place, so this gap cannot reopen route-by-route. Returns the
+// map's visibility info so the caller can reuse it (e.g. to filter
+// layers) without a second lookup.
+//
+// `expectedWorldId`, when given, must match the map's own World --
+// preserves the existing "a World A session must not reach a World B
+// map by id" check each of those routes already had (worded as its own
+// comment at each call site) -- a mismatch is reported identically to
+// "not found," never as evidence the map exists in a different World.
+export async function requireMapReadAccess(
+  principal: Principal | null,
+  mapId: string,
+  expectedWorldId?: string | number
+): Promise<MapVisibilityInfo> {
+  if (!principal) {
+    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
+  }
+
+  const info = await loadMapVisibilityInfo(mapId)
+  if (!info || (expectedWorldId !== undefined && info.worldId !== String(expectedWorldId))) {
+    throw createError({ statusCode: 404, statusMessage: MAP_NOT_FOUND })
+  }
+
+  requireCapability(principal, 'world.read', { kind: 'world', worldId: info.worldId })
+
+  if (!mayReadRecord(principal, { worldId: info.worldId, visibility: info.visibility })) {
+    throw createError({ statusCode: 404, statusMessage: MAP_NOT_FOUND })
+  }
+
+  return info
+}
+
+// A specific layer's effective visibility is its own override if one is
+// set for `layerId`, otherwise it inherits the map's own visibility --
+// so a map with no overrides at all (every existing map, today) has
+// every layer exactly as visible as the map itself, unchanged.
+export function isLayerReadable(
+  principal: Principal | null,
+  mapInfo: MapVisibilityInfo,
+  layerId: string
+): boolean {
+  const override = mapInfo.layerVisibility ? mapInfo.layerVisibility[layerId] : undefined
+  const visibility = override ?? mapInfo.visibility
+  return mayReadRecord(principal, { worldId: mapInfo.worldId, visibility })
+}
+
+// A Directus-filter twin of `mayReadRecord`'s per-row decision, for
+// bounding a `maps` query BEFORE a row-count cap (world-search.ts's
+// searchMaps) -- the same "DB filter is a bounding pre-filter, never the
+// sole authority" pattern record-visibility.ts's own
+// `buildReadableVisibilityFilter` uses for entities/eras. Deliberately
+// NOT a call to that shared function: it unconditionally adds an
+// `owner_account_id`-based clause for the private+owned case, and `maps`
+// has no such column at all (see this file's own header) -- sending a
+// filter against a nonexistent field is a Directus query error, not a
+// harmless no-op. Maps only ever have the "private + unowned" branch, so
+// that clause is correctly just omitted here, not approximated.
+export function buildMapReadableVisibilityFilter(
+  principal: Principal | null,
+  worldId: string | number
+): Record<string, unknown> | null {
+  if (!principal) return { id: { _eq: '__eldra_no_principal__' } }
+  if (isWorldOwnerOrGM(principal, worldId)) return null
+
+  return {
+    _or: [
+      { visibility: { _in: ['world', 'public'] } },
+      { visibility: { _null: true } },
+      { visibility: { _empty: true } }
+    ]
+  }
+}
+
+// Closes the second half of the map-visibility gap: maps.get.ts and
+// layer-objects/index.get.ts no longer hand out a hidden map's/layer's
+// own file id, but the generic, shared `/api/assets/:id` and
+// `/api/asset-proxy/:id` routes -- used by ~80 unrelated call sites
+// (portraits, pins, Content Pack refs) -- have never treated "knowing a
+// file id" as a secret, by long-standing, documented, pre-existing
+// design. This function is THEIR map-specific exception: given a raw
+// fileId, is it used ONLY as a hidden map's background image or a hidden
+// layer's image-overlay artwork, with no OTHER map/layer readable by
+// this principal also using it? If the file isn't map-related at all
+// (the overwhelming majority of asset requests -- portraits, etc.), both
+// lookups return empty and this is a cheap no-op, so non-map traffic is
+// unaffected. If the SAME file is also used by a map/layer this
+// principal CAN read, it is correctly still servable -- a coincidental
+// shared asset is not evidence the hidden map's bytes should also be
+// servable, but it does mean the file itself isn't exclusively hidden.
+async function findMapsByImageFile(fileId: string): Promise<Array<{ world: unknown; visibility: unknown }>> {
+  const res: any = await directusServiceRequest('/items/maps', {
+    method: 'GET',
+    query: { filter: { image_file: { _eq: fileId } }, fields: 'world,visibility', limit: 50 }
+  })
+  return Array.isArray(res?.data) ? res.data : []
+}
+
+// A pin carries no visibility of its own -- `map-pins/index.get.ts`
+// gates the whole pin list on `requireMapReadAccess` for the pin's own
+// map -- so a pin's image is readable exactly when its map is.
+async function findPinOwnersByImageFile(fileId: string): Promise<string[]> {
+  const res: any = await directusServiceRequest('/items/map_pins', {
+    method: 'GET',
+    query: { filter: { image: { _eq: fileId } }, fields: 'map_id', limit: 200 }
+  })
+  const rows = Array.isArray(res?.data) ? res.data : []
+  return rows.map((row: any) => String(row?.map_id || '')).filter(Boolean)
+}
+
+async function findOverlayOwnersByFile(fileId: string): Promise<Array<{ mapId: string; layerId: string }>> {
+  const res: any = await directusServiceRequest('/items/scene_layer_objects', {
+    method: 'GET',
+    query: { filter: { object_type: { _eq: 'image-overlay' } }, fields: 'map_id,layer_id,properties', limit: 200 }
+  })
+  const rows = Array.isArray(res?.data) ? res.data : []
+  return rows
+    .filter((row: any) => {
+      const props = row?.properties
+      const candidate = props?.imageFileId || props?.fileId
+      return candidate != null && String(candidate) === String(fileId)
+    })
+    .map((row: any) => ({ mapId: String(row.map_id), layerId: String(row.layer_id) }))
+}
+
+// `mapOwned` is reported separately from `hidden` because the two drive
+// different decisions at the generic asset routes: `hidden` decides
+// whether to serve the bytes at all, while `mapOwned` decides whether
+// the response may be reused from cache without asking again. Any file a
+// map or overlay uses -- readable right now or not -- must revalidate,
+// because its authorization can change later (a GM hides the map, or
+// hides the last visible pin/article that was keeping a shared file
+// readable). A file with no map/overlay use at all keeps its existing
+// cache behavior untouched.
+export type MapOwnedAssetClassification = {
+  mapOwned: boolean
+  hidden: boolean
+}
+
+export async function classifyMapOwnedAsset(
+  principal: Principal | null,
+  fileId: string
+): Promise<MapOwnedAssetClassification> {
+  const [mapOwners, overlayOwners] = await Promise.all([
+    findMapsByImageFile(fileId),
+    findOverlayOwnersByFile(fileId)
+  ])
+
+  if (mapOwners.length === 0 && overlayOwners.length === 0) {
+    return { mapOwned: false, hidden: false }
+  }
+
+  const visible: MapOwnedAssetClassification = { mapOwned: true, hidden: false }
+  const worldIds = new Set<string>()
+
+  for (const row of mapOwners) {
+    worldIds.add(String(row.world))
+    if (mayReadRecord(principal, { worldId: String(row.world), visibility: row.visibility })) return visible
+  }
+
+  for (const owner of overlayOwners) {
+    const mapInfo = await loadMapVisibilityInfo(owner.mapId)
+    if (!mapInfo) continue
+    worldIds.add(mapInfo.worldId)
+    if (isLayerReadable(principal, mapInfo, owner.layerId)) return visible
+  }
+
+  // A pin on a map this principal CAN read is a readable reference to
+  // the same file, even when every MAP/OVERLAY use of it is hidden --
+  // blocking here would blank out a legitimately player-visible pin
+  // image (the exact regression this branch exists to prevent). Pins
+  // are checked here rather than through media-usage.ts below because
+  // that module hardcodes `protected: false` for its own `map-pin`
+  // surface (written before maps had any visibility concept), which
+  // would wrongly treat a pin on a HIDDEN map as a readable reference.
+  const pinMapIds = await findPinOwnersByImageFile(fileId)
+  for (const pinMapId of pinMapIds) {
+    const mapInfo = await loadMapVisibilityInfo(pinMapId)
+    if (!mapInfo) continue
+    worldIds.add(mapInfo.worldId)
+    if (mayReadRecord(principal, { worldId: mapInfo.worldId, visibility: mapInfo.visibility })) return visible
+  }
+
+  // Every OTHER surface a file id can legitimately be referenced from
+  // (entity image, entity block/article body, World banner/sidebar, page
+  // background, timeline event, Content Workspace, platform settings) is
+  // delegated to media-usage.ts rather than re-enumerated here -- it is
+  // already the one module that answers "is this file referenced, and by
+  // what," and its per-place `protected` flag already applies the SAME
+  // `mayReadRecord` policy (including `ownerAccountId`) for every surface
+  // except the three map-owned ones handled above. Only reached for a
+  // file that IS referenced by a hidden map/overlay and has no readable
+  // map/overlay/pin use -- never on ordinary asset traffic.
+  //
+  // A found readable reference is checked BEFORE the partial-scan guard,
+  // deliberately: media-usage reports a confirmed CURRENT reference from
+  // a surface that DID succeed even when an unrelated surface failed (its
+  // own documented behavior), and a confirmed reference is a stronger
+  // fact than an unrelated outage -- so a legitimately visible pin or
+  // article keeps rendering even while some other surface is failing.
+  //
+  // FAIL CLOSED otherwise: an incomplete scan (`status: 'unknown'`) or a
+  // scan-admission refusal cannot prove the file is NOT exclusively
+  // hidden, so it stays blocked rather than served on an unverified
+  // guess. The affected set is narrow by construction (only files already
+  // confirmed to be used by a hidden map/overlay and by no readable
+  // map/overlay/pin), so this does not put ordinary artwork at risk
+  // during a Directus hiccup.
+  const MAP_OWNED_SURFACES = new Set(['map-image', 'image-overlay', 'map-pin'])
+
+  for (const worldId of worldIds) {
+    try {
+      const usage = await withUsageScanAdmission(() => checkFileUsage(worldId, fileId, principal))
+
+      const hasReadableOtherReference = usage.places.some(
+        (place) => place.kind === 'current' && !place.protected && !MAP_OWNED_SURFACES.has(place.surface)
+      )
+      if (hasReadableOtherReference) return visible
+    } catch {
+      // Blocked, same as a completed scan that found nothing readable --
+      // see FAIL CLOSED above.
+    }
+  }
+
+  return { mapOwned: true, hidden: true }
+}

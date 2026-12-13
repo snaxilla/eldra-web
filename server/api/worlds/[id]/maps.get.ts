@@ -1,4 +1,5 @@
 import { requireCapability } from '../../../utils/authorization'
+import { mayReadRecord } from '../../../utils/record-visibility'
 
 function baseUrl() {
   return (process.env.DIRECTUS_URL || process.env.NUXT_PUBLIC_DIRECTUS_URL || '').replace(/\/$/, '')
@@ -84,12 +85,24 @@ export default defineEventHandler(async (event) => {
   params.append('fields[]', 'tile_original_width')
   params.append('fields[]', 'tile_original_height')
   params.append('fields[]', 'tile_error')
+  params.append('fields[]', 'visibility')
   params.set('sort', 'title')
 
   const res = await dxFetch(`/items/maps?${params.toString()}`)
   const rows = Array.isArray(res?.data) ? res.data : []
 
-  return rows.map((row: any) => {
+  // GM-only map visibility pass (see server/utils/map-visibility.ts) --
+  // `world.read` above confirms World membership, but a GM-only map
+  // (`visibility: 'private'`) must still never appear in this list for
+  // an ordinary reader. Every map with no visibility set yet
+  // (`null`, the current state of every existing map) is unaffected --
+  // `mayReadRecord` treats that as `'world'`, exactly as visible as
+  // today.
+  const readableRows = rows.filter((row: { visibility?: unknown }) =>
+    mayReadRecord(principal, { worldId, visibility: row?.visibility })
+  )
+
+  return readableRows.map((row: any) => {
     const imageFileId = fileId(row?.image_file)
 
     return {
@@ -100,7 +113,13 @@ export default defineEventHandler(async (event) => {
       parentMapId: row?.parent_map_id ? String(row.parent_map_id) : null,
       isDefaultWorldMap: Boolean(row?.is_default_world_map),
       directusFileId: imageFileId,
-      imageUrl: imageFileId ? `/api/assets/${imageFileId}` : null,
+      // Map-scoped gated route (server/utils/map-visibility.ts), not the
+      // generic /api/assets/:id proxy -- that route's own "a GM-only map
+      // (private) must not expose its own background image" requirement
+      // needs the same requireMapReadAccess check the map/layer/pin/tile
+      // routes already use, not the generic proxy's bare "any resolved
+      // Principal" gate.
+      imageUrl: imageFileId ? `/api/worlds/${worldId}/maps/${row.id}/asset/${imageFileId}` : null,
       tileEnabled: Boolean(row?.tile_enabled),
       tileStatus: row?.tile_status || 'none',
       tilePath: row?.tile_path || null,

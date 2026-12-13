@@ -14,6 +14,7 @@
 import { directusServiceRequest } from './directus'
 import type { Principal } from './authorization'
 import { buildReadableVisibilityFilter, mayReadRecord } from './record-visibility'
+import { buildMapReadableVisibilityFilter } from './map-visibility'
 import { getCatalogueBackedEntityRows, getCatalogueBackedEnemyRows } from './catalogue-entity-bridge'
 import { buildCollectionTextFields, resolveLegacyOrFluffImageUrl } from '../api/worlds/[id]/entities.get'
 import { resolveDerivedImageUrl } from '../../app/lib/content-presentation/effective-image'
@@ -463,6 +464,7 @@ interface MapSearchRow {
   title: string
   slug: string
   image_file: unknown
+  visibility: unknown
 }
 
 function mapImageUrl(row: MapSearchRow): string | null {
@@ -471,31 +473,33 @@ function mapImageUrl(row: MapSearchRow): string | null {
   return fileId ? `/api/assets/${fileId}` : null
 }
 
-// Maps carry no `visibility` field at all (record-visibility.ts's own
-// header: "world.read IS their complete gate") -- the World-membership
-// check the caller already performed before any of these functions ran is
-// this source's entire authorization, exactly like maps.get.ts's own list
-// route.
-async function searchMaps(worldId: string | number, q: string): Promise<SourceResult> {
-  // No visibility predicate to merge in here -- `maps` carries no
-  // `visibility`/`owner_account_id` column at all (confirmed directly;
-  // applying `buildReadableVisibilityFilter`'s clauses to a collection
-  // without those columns would be a Directus filter error, not a no-op).
-  // World-scoping alone is this source's complete pre-filter, exactly as
-  // `mayReadRecord`'s own header documents for Maps generally. Maps are a
-  // single OUTPUT type (no entity_type-style fan-out needed), but still
-  // use the same three-tier exclusive design as entities/events for the
-  // same collation-safety/duplicate-title-safety the final correctness
-  // pass requires everywhere, not just where a type-crowding risk exists.
+// READ-VISIBILITY POLICY pass: `maps` now carries a `visibility` column
+// (GM-only map/layer visibility, server/utils/map-visibility.ts) -- the
+// prior "World-membership alone is this source's complete pre-filter"
+// conclusion is stale. Same DB-filter-pre-filter + per-row `mayReadRecord`
+// re-check pattern as searchLegacyEntities/searchTimelinesAndEvents above:
+// the DB filter bounds the tiered query so an unreadable map never crowds
+// a readable one out of the cap, and `mayReadRecord` is still the final
+// authority per row.
+async function searchMaps(worldId: string | number, principal: Principal, q: string): Promise<SourceResult> {
+  const worldFilter = { world: { _eq: worldId } }
+  // NOT buildReadableVisibilityFilter -- that helper's private+owned
+  // clause references `owner_account_id`, a column `maps` does not have.
+  // See buildMapReadableVisibilityFilter's own header.
+  const visibilityFilter = buildMapReadableVisibilityFilter(principal, worldId)
+  const baseFilter = visibilityFilter ? { ...worldFilter, ...visibilityFilter } : worldFilter
+
   const { rows, tokenTierTruncated } = await fetchTieredTitleMatches<MapSearchRow>(
     'maps',
-    { world: { _eq: worldId } },
+    baseFilter,
     q,
-    'id,title,slug,image_file,image_file.id'
+    'id,title,slug,image_file,image_file.id,visibility'
   )
 
   const candidates: RankedSearchCandidate[] = []
   for (const row of rows) {
+    if (!mayReadRecord(principal, { worldId, visibility: row.visibility })) continue
+
     const rank = matchRank(q, row.title)
     if (rank === null) continue
 
@@ -763,7 +767,7 @@ const SOURCES: Array<{
   run: (worldId: string | number, principal: Principal, q: string) => Promise<SourceResult>
 }> = [
   { affects: ['character', 'npc', 'background', 'location', 'entity', 'item', 'spell', 'species', 'class', 'feat', 'enemy'], run: (worldId, principal, q) => searchLegacyEntities(worldId, principal, q) },
-  { affects: ['map'], run: (worldId, _principal, q) => searchMaps(worldId, q) },
+  { affects: ['map'], run: (worldId, principal, q) => searchMaps(worldId, principal, q) },
   { affects: ['timeline', 'timeline_event'], run: (worldId, principal, q) => searchTimelinesAndEvents(worldId, principal, q) },
   { affects: CATALOGUE_ENTITY_TYPES, run: (worldId, _principal, q) => searchCatalogueEntities(worldId, q) },
   { affects: ['enemy'], run: (worldId, _principal, q) => searchCatalogueEnemies(worldId, q) }

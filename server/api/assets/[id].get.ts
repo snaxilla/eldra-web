@@ -41,7 +41,15 @@
 // 3. Any OTHER failure (file not found, auth failure, a genuinely corrupt
 //    file) propagates exactly as it always has -- never silently
 //    swallowed into a fallback that could mask an unrelated problem.
-import { createError, defineEventHandler, getQuery, getRouterParam, setHeader } from 'h3'
+import {
+  createError,
+  defineEventHandler,
+  getHeader,
+  getQuery,
+  getRouterParam,
+  setHeader,
+  setResponseStatus
+} from 'h3'
 import {
   getOrGenerateThumbnail,
   THUMBNAIL_CONTENT_TYPE,
@@ -50,6 +58,7 @@ import {
   ThumbnailGenerationOverloadedError,
   toNodeReadable
 } from '../../utils/media-thumbnails'
+import { classifyMapOwnedAsset } from '../../utils/map-visibility'
 
 // A small, fixed, named set -- per instruction ("keep card requests
 // limited to a small supported set of sizes/formats") -- never an
@@ -92,7 +101,16 @@ function isIllegalAssetTransformation(body: unknown): boolean {
   })
 }
 
-function forwardDirectusHeaders(event: Parameters<typeof setHeader>[0], res: Response): void {
+// `mapOwnedEtag`, when given, replaces BOTH of Directus's own caching
+// headers with a revalidate-before-reuse policy -- see the call site's
+// own comment for why a map/overlay-used file may not be reused from
+// cache without asking again. Every other file keeps exactly the
+// headers this function has always forwarded.
+function forwardDirectusHeaders(
+  event: Parameters<typeof setHeader>[0],
+  res: Response,
+  mapOwnedEtag?: string
+): void {
   const contentType = res.headers.get('content-type')
   const contentLength = res.headers.get('content-length')
   const cacheControl = res.headers.get('cache-control')
@@ -100,6 +118,13 @@ function forwardDirectusHeaders(event: Parameters<typeof setHeader>[0], res: Res
 
   if (contentType) setHeader(event, 'content-type', contentType)
   if (contentLength) setHeader(event, 'content-length', Number(contentLength))
+
+  if (mapOwnedEtag) {
+    setHeader(event, 'cache-control', 'private, no-cache, must-revalidate')
+    setHeader(event, 'etag', mapOwnedEtag)
+    return
+  }
+
   setHeader(event, 'cache-control', cacheControl || 'public, max-age=3600')
   if (etag) setHeader(event, 'etag', etag)
 }
@@ -112,6 +137,29 @@ export default defineEventHandler(async (event) => {
       statusCode: 400,
       statusMessage: 'Missing asset id'
     })
+  }
+
+  // Map-visibility pass (server/utils/map-visibility.ts): the one
+  // exception to this route's own "file id is not a secret" posture
+  // documented above -- a file used ONLY as a hidden map's background
+  // image or a hidden layer's overlay artwork, with no OTHER
+  // principal-readable map/layer also using it, must not be servable
+  // here either, since the client no longer leaks that file id but a
+  // caller who already has it some other way (bypassing the app) could
+  // still try this route directly. A no-op (two cheap, usually-empty
+  // lookups) for the overwhelming majority of requests -- portraits,
+  // pins, Content Pack refs -- that aren't map-related at all.
+  const principal = event.context.principal ?? null
+  const mapAsset = await classifyMapOwnedAsset(principal, id)
+
+  if (mapAsset.hidden) {
+    // `no-store` so the denial itself is never reused either: a bare 404
+    // is heuristically cacheable, which would make the REVERSE direction
+    // (a GM revealing a map, or restoring the visible pin/article that
+    // kept a shared file readable) fail to take effect for a viewer who
+    // had already been refused.
+    setHeader(event, 'cache-control', 'no-store')
+    throw createError({ statusCode: 404, statusMessage: `Failed to load asset ${id}` })
   }
 
   const baseUrl = (process.env.DIRECTUS_URL || process.env.NUXT_PUBLIC_DIRECTUS_URL || '').replace(/\/$/, '')
@@ -130,6 +178,29 @@ export default defineEventHandler(async (event) => {
   const presetKey = String(getQuery(event).preset || '')
   const preset = PRESETS[presetKey]
 
+  // A map/overlay-used file must revalidate before reuse, so hiding the
+  // map (or hiding the last visible pin/article that was keeping a
+  // shared file readable) takes effect on the viewer's NEXT request
+  // rather than whenever their cached copy happens to expire. Directus
+  // 11.12.0 sends no ETag of its own here, so the file id is the
+  // validator -- sound because a Directus file's bytes never change in
+  // place (the same fact this route's header already relies on for its
+  // oversized-source fallback caching). The preset is part of the
+  // validator because `?preset=card` serves DIFFERENT bytes for the same
+  // file id. A revalidation hit costs no image bytes and no upstream
+  // request at all. Files with no map/overlay use never reach any of
+  // this and keep the headers they have always had.
+  const mapOwnedEtag = mapAsset.mapOwned
+    ? (preset ? `"${id}-${presetKey}"` : `"${id}"`)
+    : undefined
+
+  if (mapOwnedEtag && getHeader(event, 'if-none-match') === mapOwnedEtag) {
+    setHeader(event, 'cache-control', 'private, no-cache, must-revalidate')
+    setHeader(event, 'etag', mapOwnedEtag)
+    setResponseStatus(event, 304)
+    return null
+  }
+
   if (preset) {
     const transformUrl =
       `${baseUrl}/assets/${encodedId}?width=${preset.width}&height=${preset.height}` +
@@ -138,7 +209,7 @@ export default defineEventHandler(async (event) => {
     const transformRes = await fetch(transformUrl, { headers: authHeaders })
 
     if (transformRes.ok) {
-      forwardDirectusHeaders(event, transformRes)
+      forwardDirectusHeaders(event, transformRes, mapOwnedEtag)
       return transformRes.body
     }
 
@@ -166,12 +237,21 @@ export default defineEventHandler(async (event) => {
 
         setHeader(event, 'content-type', THUMBNAIL_CONTENT_TYPE)
         setHeader(event, 'content-length', buffer.length)
-        // Content-addressed in effect: this exact fileId's bytes never
-        // change in place (confirmed -- no PATCH/replace-in-place path
-        // exists for Directus files anywhere in this codebase), so this
-        // is safe to cache indefinitely, matching map-tiles.ts's own
-        // convention for its own immutable derivative output.
-        setHeader(event, 'cache-control', 'public, max-age=31536000, immutable')
+        if (mapOwnedEtag) {
+          // Map/overlay-used file: the BYTES are still immutable, but
+          // the authorization to see them is not, so this derivative
+          // revalidates like every other map-owned response rather than
+          // being cached for a year.
+          setHeader(event, 'cache-control', 'private, no-cache, must-revalidate')
+          setHeader(event, 'etag', mapOwnedEtag)
+        } else {
+          // Content-addressed in effect: this exact fileId's bytes never
+          // change in place (confirmed -- no PATCH/replace-in-place path
+          // exists for Directus files anywhere in this codebase), so this
+          // is safe to cache indefinitely, matching map-tiles.ts's own
+          // convention for its own immutable derivative output.
+          setHeader(event, 'cache-control', 'public, max-age=31536000, immutable')
+        }
         return buffer
       } catch (error) {
         if (error instanceof ThumbnailGenerationOverloadedError) {
@@ -207,6 +287,6 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  forwardDirectusHeaders(event, res)
+  forwardDirectusHeaders(event, res, mapOwnedEtag)
   return res.body
 })

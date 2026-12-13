@@ -21,8 +21,15 @@
 // member via the pin preview. `listPinsForMap` is now given `principal`
 // and applies the shared policy per linked entity -- see map-pins.ts's
 // own `loadEntityPreview` comment.
-import { requireCapability } from '../../utils/authorization'
-import { directusServiceRequest } from '../../utils/directus'
+//
+// GM-only MAP visibility pass (server/utils/map-visibility.ts): pins
+// themselves still carry no visibility concept of their own (unchanged --
+// "preserve existing player-visible pins" on any map players can already
+// see), but if the MAP itself is GM-only, its pins must not leak through
+// this separate route just because its mapId is known.
+// `requireMapReadAccess` is the same shared check maps.get.ts/
+// layer-objects/index.get.ts now use.
+import { requireMapReadAccess } from '../../utils/map-visibility'
 import { listPinsForMap } from '../../utils/map-pins'
 
 export default defineEventHandler(async (event) => {
@@ -37,22 +44,7 @@ export default defineEventHandler(async (event) => {
   if (!principal) {
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
-
-  const mapRes: any = await directusServiceRequest('/items/maps', {
-    method: 'GET',
-    query: {
-      filter: { id: { _eq: mapId } },
-      fields: 'id,world',
-      limit: 1
-    }
-  })
-  const mapRow = Array.isArray(mapRes?.data) ? mapRes.data[0] : null
-
-  if (!mapRow) {
-    throw createError({ statusCode: 404, statusMessage: 'Map not found' })
-  }
-
-  requireCapability(principal, 'world.read', { kind: 'world', worldId: String(mapRow.world) })
+  await requireMapReadAccess(principal, mapId)
 
   return await listPinsForMap(mapId, principal)
 })

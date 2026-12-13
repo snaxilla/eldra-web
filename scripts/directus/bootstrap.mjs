@@ -35,7 +35,8 @@ const SCRIPTS = [
   'alter-world-content-pack-bindings-binding-modes.mjs',
   'alter-content-workspaces-revision-counters.mjs',
   'alter-world-page-presentations-background-source.mjs',
-  'alter-worlds-banner-image.mjs'
+  'alter-worlds-banner-image.mjs',
+  'alter-maps-visibility.mjs'
 ]
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url))

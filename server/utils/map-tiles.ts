@@ -2,7 +2,11 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import sharp from 'sharp'
 
-const TILE_ROOT = '/opt/eldra/maps'
+// Overridable so a test/dev fixture can serve real tile bytes from a
+// temporary directory instead of the deployment's own tile store (same
+// convention as ELDRA_5ETOOLS_DATA_DIR). Unset in production, where this
+// resolves to exactly the path it always has.
+const TILE_ROOT = process.env.ELDRA_MAP_TILES_ROOT || '/opt/eldra/maps'
 const TILE_SIZE = 256
 
 function safeId(value: string) {
@@ -16,6 +20,14 @@ export function mapTilePaths(mapId: string) {
     tileDir: `${TILE_ROOT}/tiles/${id}`,
     tileUrl: `/api/map-tiles/${id}/{z}/{x}/{y}.webp`
   }
+}
+
+// Single source of truth for where one tile lives on disk. The tile
+// route previously rebuilt this path from its own hardcoded copy of
+// TILE_ROOT, so the serving path and the generating path could drift
+// (and could not both follow the override above).
+export function mapTileFilePath(mapId: string, z: string, x: string, y: string) {
+  return `${mapTilePaths(mapId).tileDir}/${safeId(z)}/${safeId(x)}/${safeId(y)}.webp`
 }
 
 export async function generateMapTiles(options: {

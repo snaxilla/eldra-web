@@ -8,21 +8,36 @@
 // Fix: derive the owning World from the `maps` row (same lookup
 // map-pins/index.get.ts and layer-objects/index.get.ts already use for
 // the identical reason), gate on `world.read`, THEN read the tile file.
-// Tiles carry no visibility/ownership concept of their own -- same
-// conclusion as maps.get.ts/map-pins -- `world.read` is the complete
-// gate.
+//
+// GM-only map visibility pass (server/utils/map-visibility.ts):
+// "tiles carry no visibility/ownership concept of their own, world.read
+// is the complete gate" was this route's own conclusion BEFORE maps had
+// any visibility column at all -- now stale. A map's raster tiles ARE
+// its artwork; a GM-only map's tiles must not be fetchable by tile byte
+// range just because its mapId is known. `requireMapReadAccess` is the
+// same shared check every other map-content route now uses.
 //
 // CACHE-CONTROL CORRECTION: `public` was changed to `private`. A `public`
 // directive permits ANY shared/intermediate cache (a CDN, a reverse
 // proxy, even a different user's browser sharing a proxy) to serve a
 // cached tile WITHOUT this authorization check ever running again for a
 // second, differently-authorized caller -- exactly the "cached responses
-// must not bypass authorization" risk. `private` still allows the
-// REQUESTING user's own browser to cache the byte-identical,
-// content-addressed tile for the full year (tiles never change in place;
-// a changed map gets a new mapId per the existing tiling pipeline), so
-// the real-world caching benefit this header exists for is unaffected --
-// only cross-user/shared-cache reuse is removed.
+// must not bypass authorization" risk.
+//
+// REVOCATION CORRECTION (this pass): `private, max-age=31536000,
+// immutable` was ALSO wrong, for a different reason than `public` was.
+// Tile BYTES are immutable, but a tile's AUTHORIZATION is not: the
+// moment a GM hides a previously-visible map, every tile that viewer
+// already loaded stays readable from their own browser cache for up to
+// a year, without this route (or `requireMapReadAccess`) ever running
+// again -- so hiding a map would not actually take artwork away from
+// anyone who had already looked at it. `no-cache, must-revalidate` keeps
+// the stored copy but forces a conditional request before each reuse,
+// so a visibility change takes effect on the very next request. The
+// bandwidth benefit is preserved via ETag/304: a still-authorized viewer
+// re-sends no tile bytes, and a no-longer-authorized one gets a 404
+// instead of their cached copy. The ETag is content-derived (size +
+// mtime) and stable for an unchanged tile file.
 //
 // No new cross-request cache is introduced for the mapId -> World lookup
 // itself, despite this route being called once per tile (potentially
@@ -33,9 +48,9 @@
 // this is ever measured to matter in practice, a small immutable
 // mapId -> worldId cache would be the natural, bounded fix -- not added
 // here without that evidence.
-import { readFile } from 'node:fs/promises'
-import { requireCapability } from '../../../../../utils/authorization'
-import { directusServiceRequest } from '../../../../../utils/directus'
+import { readFile, stat } from 'node:fs/promises'
+import { requireMapReadAccess } from '../../../../../utils/map-visibility'
+import { mapTileFilePath } from '../../../../../utils/map-tiles'
 
 function safePart(value: any) {
   return String(value || '').replace(/[^a-zA-Z0-9_-]/g, '')
@@ -53,34 +68,38 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-
-  const mapRes: any = await directusServiceRequest('/items/maps', {
-    method: 'GET',
-    query: {
-      filter: { id: { _eq: mapId } },
-      fields: 'id,world',
-      limit: 1
-    }
-  })
-  const mapRow = Array.isArray(mapRes?.data) ? mapRes.data[0] : null
-
-  if (!mapRow) {
-    throw createError({ statusCode: 404, statusMessage: 'Tile not found' })
-  }
-
-  requireCapability(principal, 'world.read', { kind: 'world', worldId: String(mapRow.world) })
-
-  const path = `/opt/eldra/maps/tiles/${mapId}/${z}/${x}/${y}.webp`
 
   try {
-    const file = await readFile(path)
+    await requireMapReadAccess(principal, mapId)
+  } catch (error) {
+    // A bare 404 is heuristically cacheable, which would make the
+    // REVERSE direction (a GM revealing a map) fail to take effect for a
+    // viewer who had already been refused.
+    setHeader(event, 'Cache-Control', 'no-store')
+    throw error
+  }
+
+  const path = mapTileFilePath(mapId, z, x, y)
+
+  try {
+    const info = await stat(path)
+    const etag = `"${info.size}-${Math.floor(info.mtimeMs)}"`
+
     setHeader(event, 'Content-Type', 'image/webp')
-    setHeader(event, 'Cache-Control', 'private, max-age=31536000, immutable')
-    return file
-  } catch {
+    setHeader(event, 'Cache-Control', 'private, no-cache, must-revalidate')
+    setHeader(event, 'ETag', etag)
+
+    // Revalidation hit -- authorization above has already passed for
+    // THIS request, so reusing the viewer's stored copy is safe, and no
+    // tile bytes are re-sent.
+    if (getHeader(event, 'if-none-match') === etag) {
+      setResponseStatus(event, 304)
+      return null
+    }
+
+    return await readFile(path)
+  } catch (error: any) {
+    if (error?.statusCode) throw error
     throw createError({ statusCode: 404, statusMessage: 'Tile not found' })
   }
 })

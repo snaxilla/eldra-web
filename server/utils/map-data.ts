@@ -11,6 +11,7 @@ export type MapRecord = {
   imageUrl: string
   isDefaultWorldMap: boolean
   directusFileId: string | null
+  visibility: unknown
 }
 
 function serverBaseUrl() {
@@ -67,7 +68,7 @@ function getFormLength(form: FormData): Promise<number> {
   })
 }
 
-function normalize(item: any): MapRecord {
+function normalize(item: any, worldId: string): MapRecord {
   const fileId =
     typeof item?.image_file === 'string'
       ? item.image_file
@@ -78,12 +79,26 @@ function normalize(item: any): MapRecord {
     title: String(item?.title || ''),
     slug: String(item?.slug || ''),
     type: (item?.type || 'area') as MapType,
-    imageUrl: fileId ? `/api/asset-proxy/${fileId}` : '',
+    // Map-scoped gated route (server/utils/map-visibility.ts), not the
+    // generic /api/asset-proxy/:id proxy -- same reasoning as
+    // maps.get.ts's own imageUrl. This route's own caller
+    // (map-data/world/[id].get.ts) already filters hidden maps out of
+    // the array entirely, so this is defense-in-depth, not the primary
+    // fix for that route.
+    imageUrl: fileId ? `/api/worlds/${worldId}/maps/${String(item?.id || '')}/asset/${fileId}` : '',
     isDefaultWorldMap: Boolean(item?.is_default_world_map),
-    directusFileId: fileId ? String(fileId) : null
+    directusFileId: fileId ? String(fileId) : null,
+    visibility: item?.visibility ?? null
   }
 }
 
+// NOTE: this function is used both by read routes (which must filter the
+// result by visibility themselves -- see map-data/world/[id].get.ts) and by
+// internal write-path callers (createWorldMap's "existing.length === 0"
+// check, setDefaultWorldMapByMapId's "unset is_default_world_map on every
+// other map" loop) that need every row in the world regardless of
+// visibility. Filtering here would silently break those callers, so
+// visibility filtering is deliberately left to each read call site instead.
 export async function listWorldMaps(worldId: string) {
   const params = new URLSearchParams()
   params.set('filter[world][_eq]', worldId)
@@ -94,9 +109,10 @@ export async function listWorldMaps(worldId: string) {
   params.append('fields[]', 'is_default_world_map')
   params.append('fields[]', 'image_file')
   params.append('fields[]', 'image_file.id')
+  params.append('fields[]', 'visibility')
 
   const json = await dxFetch(`/items/maps?${params.toString()}`)
-  return (json?.data || []).map(normalize)
+  return (json?.data || []).map((item: any) => normalize(item, worldId))
 }
 
 export async function uploadDirectusFile(buffer: Buffer, filename: string, mime: string) {
@@ -144,7 +160,7 @@ export async function createWorldMap(worldId: string, title: string, type: MapTy
     })
   })
 
-  return normalize(json.data)
+  return normalize(json.data, worldId)
 }
 
 export async function setDefaultWorldMapByMapId(mapId: string) {

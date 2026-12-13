@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { buildFileFromGallerySelection } from '~/lib/maps/gallery-selection'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
-import { canEditWorldMaps } from '~/lib/eldra/world-map-eligibility'
+import { canEditWorldMaps, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
 import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
 
 definePageMeta({
@@ -21,6 +21,11 @@ const { data: world } = await useFetch(() => `/api/worlds/${worldId.value}`)
 // relying entirely on the server's own requireCapability to refuse an
 // unauthorized write after the form was already shown.
 const canManageMaps = computed(() => canEditWorldMaps(world.value?.capabilities))
+// GM Visibility Controls pass -- deliberately a SEPARATE, narrower check
+// than canManageMaps (see canManageMapVisibility's own header): the
+// visibility toggle is hidden from a Worldbuilder who could otherwise
+// edit maps but whose save would always 403.
+const canManageVisibility = computed(() => canManageMapVisibility(world.value?.capabilities))
 
 const maps = ref<any[]>([])
 const mapsLoading = ref(false)
@@ -45,7 +50,21 @@ function normalizeMap(row: any) {
         : row?.is_default_world_map === true || row?.is_default_world_map === 1,
     imageUrl: row?.imageUrl || row?.image_url || null,
     directusFileId: row?.directusFileId || row?.directus_file_id || null,
+    // GM Visibility Controls pass. Raw value kept (null/undefined for
+    // every map that predates this feature) -- `effectiveVisibility`
+    // below applies the same legacy-empty-means-'world' display rule
+    // the server's own mayReadRecord already uses for ACCESS, so this
+    // page's display never disagrees with what access actually is.
+    visibility: row?.visibility ?? null,
   }
+}
+
+// Mirrors record-visibility.ts's own legacy-empty handling: a map with
+// no visibility value set at all (every map that predates this feature)
+// is exactly as visible as 'world' -- never shown as "GM only" when
+// nothing has actually hidden it.
+function effectiveVisibility(map: any): 'world' | 'private' {
+  return map?.visibility === 'private' ? 'private' : 'world'
 }
 
 async function loadMaps() {
@@ -219,6 +238,38 @@ async function setAsWorldMap(mapId: string) {
     await loadMaps()
   } catch (error) {
     console.error('Failed to set default world map', error)
+  }
+}
+
+// GM Visibility Controls pass. Immediate on click (no separate "Save"
+// step), matching MapLayerPanel.vue's own layer-checkbox pattern --
+// this single field has no other draft state to batch it with. Leaves
+// the clicked map's own visibility unchanged on failure (an optimistic
+// `maps.value` mutation here would show a state the server never
+// persisted), and re-fetches the full list only once the server
+// confirms, so a failed save shows the error without ever re-rendering
+// the stale (not-yet-reverted) value as if it had succeeded.
+const visibilitySaveBusy = ref<Record<string, boolean>>({})
+const visibilitySaveError = ref<Record<string, string>>({})
+
+async function setMapVisibility(mapId: string, visibility: 'world' | 'private') {
+  visibilitySaveError.value[mapId] = ''
+  visibilitySaveBusy.value[mapId] = true
+
+  try {
+    await $fetch(`/api/worlds/${worldId.value}/maps/${mapId}/visibility`, {
+      method: 'POST',
+      body: { visibility }
+    })
+    await loadMaps()
+  } catch (error: any) {
+    visibilitySaveError.value[mapId] =
+      error?.data?.statusMessage ||
+      error?.data?.message ||
+      error?.message ||
+      'Failed to save visibility.'
+  } finally {
+    visibilitySaveBusy.value[mapId] = false
   }
 }
 
@@ -510,9 +561,56 @@ function parentOptionsFor(mapId: string) {
               >
                 Tiles: {{ map.tileStatus }}
               </span>
+
+              <span
+                v-if="effectiveVisibility(map) === 'private'"
+                class="rounded-none border border-amber-400/25 bg-amber-400/10 px-2.5 py-1 text-xs text-amber-200"
+              >
+                GM Only
+              </span>
             </div>
 
             <div class="mt-4 grid gap-4">
+              <div v-if="canManageVisibility">
+                <label class="mb-2 block text-xs uppercase tracking-[0.25em] text-[#9f9278]">Visibility</label>
+
+                <div class="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    class="rounded-none border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+                    :class="effectiveVisibility(map) === 'world'
+                      ? 'border-[rgba(201,164,90,0.45)] bg-[rgba(201,164,90,0.16)] text-[#fff7df]'
+                      : 'border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.5)] text-[#9f9278] hover:bg-[rgba(201,164,90,0.08)]'"
+                    :disabled="visibilitySaveBusy[map.id]"
+                    @click="setMapVisibility(map.id, 'world')"
+                  >
+                    Visible to Players
+                  </button>
+
+                  <button
+                    type="button"
+                    class="rounded-none border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+                    :class="effectiveVisibility(map) === 'private'
+                      ? 'border-amber-400/45 bg-amber-400/16 text-amber-100'
+                      : 'border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.5)] text-[#9f9278] hover:bg-[rgba(201,164,90,0.08)]'"
+                    :disabled="visibilitySaveBusy[map.id]"
+                    @click="setMapVisibility(map.id, 'private')"
+                  >
+                    GM Only
+                  </button>
+
+                  <span v-if="visibilitySaveBusy[map.id]" class="self-center text-xs text-[#9f9278]">Saving…</span>
+                </div>
+
+                <div v-if="visibilitySaveError[map.id]" class="mt-2 text-xs text-red-300">
+                  {{ visibilitySaveError[map.id] }}
+                </div>
+
+                <div v-else class="mt-2 text-xs leading-5 text-[#766c56]">
+                  A hidden map stays hidden to Players regardless of any individual overlay or road's own visibility.
+                </div>
+              </div>
+
               <div>
                 <label class="mb-2 block text-xs uppercase tracking-[0.25em] text-[#9f9278]">Parent Map</label>
 

@@ -128,7 +128,12 @@ export default defineEventHandler(async (event) => {
       tileFormat: row?.tile_format || null,
       tileOriginalWidth: row?.tile_original_width ?? null,
       tileOriginalHeight: row?.tile_original_height ?? null,
-      tileError: row?.tile_error || null
+      tileError: row?.tile_error || null,
+      // GM Visibility Controls pass -- the raw value (including
+      // null/undefined for every map that predates this feature) so the
+      // client can apply the same legacy-empty-means-'world' display
+      // rule `mayReadRecord` already uses for access.
+      visibility: row?.visibility ?? null
     }
   })
 })

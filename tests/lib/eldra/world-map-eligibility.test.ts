@@ -3,7 +3,7 @@
 // POINTS, MAP THUMBNAILS, AND MAP WORDING).
 
 import { describe, expect, it } from 'vitest'
-import { canEditWorldMaps } from '../../../app/lib/eldra/world-map-eligibility'
+import { canEditWorldMaps, canManageMapVisibility } from '../../../app/lib/eldra/world-map-eligibility'
 
 describe('canEditWorldMaps', () => {
   it('true when world.map.edit is present', () => {
@@ -21,5 +21,24 @@ describe('canEditWorldMaps', () => {
   it('false when capabilities is missing/not an array', () => {
     expect(canEditWorldMaps(undefined)).toBe(false)
     expect(canEditWorldMaps(null)).toBe(false)
+  })
+})
+
+describe('canManageMapVisibility', () => {
+  it('true when world.character.edit_any is present (Owner/GM)', () => {
+    expect(canManageMapVisibility(['world.character.edit_any'])).toBe(true)
+  })
+
+  it('false for a Worldbuilder -- holds world.map.edit but not world.character.edit_any', () => {
+    expect(canManageMapVisibility(['world.map.edit', 'world.scene.edit', 'world.entity.edit'])).toBe(false)
+  })
+
+  it('false for an ordinary player', () => {
+    expect(canManageMapVisibility(['world.read', 'world.character.create'])).toBe(false)
+  })
+
+  it('false when capabilities is missing/not an array', () => {
+    expect(canManageMapVisibility(undefined)).toBe(false)
+    expect(canManageMapVisibility(null)).toBe(false)
   })
 })

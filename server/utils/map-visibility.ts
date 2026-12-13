@@ -24,6 +24,30 @@
 // the same posture entities.get.ts's own visibility check uses -- so a
 // Player probing a GM-only mapId cannot distinguish "does not exist"
 // from "exists but you may not see it."
+//
+// GM VISIBILITY CONTROLS pass (write side): `layer_visibility`'s key --
+// generic by design (just `Record<string, visibility>`) -- is, as of
+// this pass, each individual overlay/road's own `objectId`, never the
+// shared Scene-layer bucket id ('image-overlays'/'roads' -- every
+// overlay/road a map has shares ONE of those two bucket ids, so keying
+// on it could only ever hide or reveal ALL overlays, or ALL roads,
+// together). "hide or reveal an individual overlay or road" means
+// per-OBJECT granularity, and `isLayerReadable` itself is unchanged by
+// this choice -- it has never cared what its `layerId` string means,
+// only whether `layer_visibility` has an entry for it. The one real
+// consequence is in `findOverlayOwnersByFile` below: it must now resolve
+// each row's own `object_id`, not its shared `layer_id`, to ask the
+// right question of `isLayerReadable`.
+//
+// WRITE AUTHORITY: `requireMapVisibilityWriteAccess` gates every
+// visibility write at Owner/GM (`isWorldOwnerOrGM`), not
+// `world.map.edit`/`world.scene.edit` -- Worldbuilder holds those too,
+// and the read policy above already made a deliberate call that
+// Worldbuilder's editing capability confers no private-record READ
+// authority. Letting it also confer WRITE authority over visibility
+// would reopen that exact gap through the back door: a Worldbuilder who
+// cannot read a GM-only map could simply flip it to 'world' and read it
+// that way -- worse, so could every Player once a Worldbuilder did.
 import { createError } from 'h3'
 import type { Principal } from './authorization'
 import { requireCapability } from './authorization'
@@ -112,6 +136,34 @@ export async function requireMapReadAccess(
   return info
 }
 
+// Gates every visibility WRITE (whole-map hide/reveal, or an individual
+// overlay/road's own override) at Owner/GM -- see this file's own header
+// for why `world.map.edit`/`world.scene.edit` (held by Worldbuilder too)
+// is deliberately not enough here, unlike ordinary map-content edits.
+// `requireCapability` alone already gives the "403 before any backend
+// read" property for a caller who holds no role in this World at all
+// (no `worldCapabilities` entry means `can()` returns false before this
+// function ever calls `loadMapVisibilityInfo`), matching
+// `requireMapReadAccess`'s own ordering above.
+export async function requireMapVisibilityWriteAccess(
+  principal: Principal | null,
+  worldId: string | number,
+  mapId: string
+): Promise<MapVisibilityInfo> {
+  if (!principal) {
+    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
+  }
+
+  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId: String(worldId) })
+
+  const info = await loadMapVisibilityInfo(mapId)
+  if (!info || info.worldId !== String(worldId)) {
+    throw createError({ statusCode: 404, statusMessage: MAP_NOT_FOUND })
+  }
+
+  return info
+}
+
 // A specific layer's effective visibility is its own override if one is
 // set for `layerId`, otherwise it inherits the map's own visibility --
 // so a map with no overrides at all (every existing map, today) has
@@ -189,10 +241,18 @@ async function findPinOwnersByImageFile(fileId: string): Promise<string[]> {
   return rows.map((row: any) => String(row?.map_id || '')).filter(Boolean)
 }
 
-async function findOverlayOwnersByFile(fileId: string): Promise<Array<{ mapId: string; layerId: string }>> {
+// Returns each matching overlay's own `objectId` -- the `layer_visibility`
+// key this pass's write side actually uses (see this file's header) --
+// not the shared bucket `layer_id` every image-overlay on a map has in
+// common. Using the bucket id here would check the wrong key: a GM
+// hiding ONE overlay's artwork (an override keyed by that overlay's own
+// objectId) would never be seen by this lookup, and the file would stay
+// servable through the generic asset routes after the overlay meant to
+// be hidden was hidden.
+async function findOverlayOwnersByFile(fileId: string): Promise<Array<{ mapId: string; objectId: string }>> {
   const res: any = await directusServiceRequest('/items/scene_layer_objects', {
     method: 'GET',
-    query: { filter: { object_type: { _eq: 'image-overlay' } }, fields: 'map_id,layer_id,properties', limit: 200 }
+    query: { filter: { object_type: { _eq: 'image-overlay' } }, fields: 'map_id,object_id,properties', limit: 200 }
   })
   const rows = Array.isArray(res?.data) ? res.data : []
   return rows
@@ -201,7 +261,7 @@ async function findOverlayOwnersByFile(fileId: string): Promise<Array<{ mapId: s
       const candidate = props?.imageFileId || props?.fileId
       return candidate != null && String(candidate) === String(fileId)
     })
-    .map((row: any) => ({ mapId: String(row.map_id), layerId: String(row.layer_id) }))
+    .map((row: any) => ({ mapId: String(row.map_id), objectId: String(row.object_id) }))
 }
 
 // `mapOwned` is reported separately from `hidden` because the two drive
@@ -243,7 +303,7 @@ export async function classifyMapOwnedAsset(
     const mapInfo = await loadMapVisibilityInfo(owner.mapId)
     if (!mapInfo) continue
     worldIds.add(mapInfo.worldId)
-    if (isLayerReadable(principal, mapInfo, owner.layerId)) return visible
+    if (isLayerReadable(principal, mapInfo, owner.objectId)) return visible
   }
 
   // A pin on a map this principal CAN read is a readable reference to

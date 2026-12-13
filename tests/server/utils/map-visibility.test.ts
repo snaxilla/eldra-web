@@ -26,6 +26,7 @@ import {
   classifyMapOwnedAsset,
   isLayerReadable,
   requireMapReadAccess,
+  requireMapVisibilityWriteAccess,
   type MapVisibilityInfo
 } from '../../../server/utils/map-visibility'
 
@@ -168,6 +169,65 @@ describe('requireMapReadAccess', () => {
   })
 })
 
+describe('requireMapVisibilityWriteAccess', () => {
+  function mockMapRow(row: Record<string, unknown> | null) {
+    directusServiceRequestMock.mockResolvedValue({ data: row ? [row] : [] })
+  }
+
+  it('rejects an unauthenticated caller before any lookup', async () => {
+    await expect(requireMapVisibilityWriteAccess(null, WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 401 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  it('rejects a Player before any lookup -- world.read alone is not write authority', async () => {
+    await expect(requireMapVisibilityWriteAccess(player, WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 403 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  // The write-side twin of the read policy's own "map-editing capability
+  // is not a visibility bypass" rule: Worldbuilder holds
+  // world.map.edit/world.scene.edit but must not be able to grant itself
+  // (or everyone else) read access by simply flipping a hidden map's
+  // visibility to 'world'.
+  it('rejects a Worldbuilder before any lookup, despite world.map.edit/world.scene.edit', async () => {
+    await expect(requireMapVisibilityWriteAccess(worldbuilder, WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 403 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  it('rejects a nonmember of a DIFFERENT World before any lookup', async () => {
+    await expect(requireMapVisibilityWriteAccess(gm, OTHER_WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 403 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  it('lets Owner/GM through and returns the current map info to merge overrides against', async () => {
+    mockMapRow({ id: 'map-1', world: WORLD_ID, visibility: 'private', layer_visibility: { 'overlay-obj-1': 'world' } })
+    await expect(requireMapVisibilityWriteAccess(gm, WORLD_ID, 'map-1')).resolves.toEqual({
+      id: 'map-1',
+      worldId: WORLD_ID,
+      visibility: 'private',
+      layerVisibility: { 'overlay-obj-1': 'world' }
+    })
+  })
+
+  it('a nonexistent map is 404', async () => {
+    mockMapRow(null)
+    await expect(requireMapVisibilityWriteAccess(gm, WORLD_ID, 'missing')).rejects.toMatchObject({ statusCode: 404 })
+  })
+
+  it('a World A GM cannot write visibility on a World B map by id', async () => {
+    mockMapRow({ id: 'map-1', world: OTHER_WORLD_ID, visibility: null })
+    await expect(requireMapVisibilityWriteAccess(gm, WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 404 })
+  })
+
+  // Unlike requireMapReadAccess, a hidden map's own visibility is
+  // irrelevant here -- holding Owner/GM write authority already implies
+  // read-everything, so there is no separate mayReadRecord check to pass.
+  it('Owner/GM can write visibility on a map that is already hidden', async () => {
+    mockMapRow({ id: 'map-1', world: WORLD_ID, visibility: 'private' })
+    await expect(requireMapVisibilityWriteAccess(gm, WORLD_ID, 'map-1')).resolves.toMatchObject({ visibility: 'private' })
+  })
+})
+
 describe('buildMapReadableVisibilityFilter', () => {
   it('Owner/GM gets no filter at all -- they read every map in the World', () => {
     expect(buildMapReadableVisibilityFilter(gm, WORLD_ID)).toBeNull()
@@ -266,10 +326,10 @@ describe('classifyMapOwnedAsset', () => {
     })
   })
 
-  it('a file on a hidden LAYER of an otherwise-readable map is hidden', async () => {
+  it('a file on a hidden individual overlay (object-id override) of an otherwise-readable map is hidden', async () => {
     mockDirectus({
-      overlays: [{ map_id: 'map-1', layer_id: 'gm-notes', properties: { imageFileId: 'overlay-file' } }],
-      mapsById: { 'map-1': { id: 'map-1', world: WORLD_ID, visibility: null, layer_visibility: { 'gm-notes': 'private' } } }
+      overlays: [{ map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-obj-1', properties: { imageFileId: 'overlay-file' } }],
+      mapsById: { 'map-1': { id: 'map-1', world: WORLD_ID, visibility: null, layer_visibility: { 'overlay-obj-1': 'private' } } }
     })
     checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
     await expect(classifyMapOwnedAsset(player, 'overlay-file')).resolves.toEqual({
@@ -278,10 +338,27 @@ describe('classifyMapOwnedAsset', () => {
     })
   })
 
-  it('a file on a REVEALED layer is not hidden', async () => {
+  it('a file on a REVEALED individual overlay is not hidden, even while a DIFFERENT overlay object-id on the same map is hidden', async () => {
     mockDirectus({
-      overlays: [{ map_id: 'map-1', layer_id: 'pins', properties: { imageFileId: 'overlay-file' } }],
-      mapsById: { 'map-1': { id: 'map-1', world: WORLD_ID, visibility: null, layer_visibility: { 'gm-notes': 'private' } } }
+      overlays: [{ map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-obj-2', properties: { imageFileId: 'overlay-file' } }],
+      mapsById: { 'map-1': { id: 'map-1', world: WORLD_ID, visibility: null, layer_visibility: { 'overlay-obj-1': 'private' } } }
+    })
+    await expect(classifyMapOwnedAsset(player, 'overlay-file')).resolves.toEqual({
+      mapOwned: true,
+      hidden: false
+    })
+  })
+
+  it('the shared Scene-layer bucket id is never consulted -- hiding one overlay does not key off \'image-overlays\'', async () => {
+    // Regression guard for the exact bug this pass's write-side design
+    // decision warns about: if this ever again checked the bucket id
+    // instead of the object's own id, a `layer_visibility` override
+    // keyed by a bucket id would incorrectly hide every overlay sharing
+    // it. Here the override is (incorrectly, hypothetically) keyed by
+    // the bucket id itself -- it must be ignored.
+    mockDirectus({
+      overlays: [{ map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-obj-1', properties: { imageFileId: 'overlay-file' } }],
+      mapsById: { 'map-1': { id: 'map-1', world: WORLD_ID, visibility: null, layer_visibility: { 'image-overlays': 'private' } } }
     })
     await expect(classifyMapOwnedAsset(player, 'overlay-file')).resolves.toEqual({
       mapOwned: true,
@@ -392,7 +469,7 @@ describe('classifyMapOwnedAsset', () => {
 
   it('matches an overlay that stores its file under the legacy `fileId` property name', async () => {
     mockDirectus({
-      overlays: [{ map_id: 'map-1', layer_id: 'pins', properties: { fileId: 'overlay-file' } }],
+      overlays: [{ map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-obj-1', properties: { fileId: 'overlay-file' } }],
       mapsById: { 'map-1': { id: 'map-1', world: WORLD_ID, visibility: null } }
     })
     await expect(classifyMapOwnedAsset(player, 'overlay-file')).resolves.toEqual({
@@ -403,7 +480,7 @@ describe('classifyMapOwnedAsset', () => {
 
   it('ignores overlays that reference a different file', async () => {
     mockDirectus({
-      overlays: [{ map_id: 'map-1', layer_id: 'pins', properties: { imageFileId: 'some-other-file' } }]
+      overlays: [{ map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-obj-1', properties: { imageFileId: 'some-other-file' } }]
     })
     await expect(classifyMapOwnedAsset(player, 'overlay-file')).resolves.toEqual({
       mapOwned: false,

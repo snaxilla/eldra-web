@@ -86,7 +86,39 @@ describe('GET /api/worlds/:id/maps/:mapId/layer-objects -- authorization boundar
     directusServiceRequestMock.mockResolvedValueOnce({ data: [{ id: MAP_ID, world: Number(WORLD_ID) }] })
 
     const result = await handler(event(p, WORLD_ID))
-    expect(result).toEqual({ objects: [] })
+    // GM Visibility Controls pass: an ordinary World.read-only member
+    // (not Owner/GM) never receives the raw layer_visibility override
+    // map -- see this route's own comment on why.
+    expect(result).toEqual({ objects: [], layerVisibility: null })
     expect(listLayerObjectsMock).toHaveBeenCalledWith(MAP_ID, undefined)
+  })
+
+  it('rewrites image-overlay artwork URLs with the OBJECT\'s own id, not the shared Scene-layer bucket id', async () => {
+    const p = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock.mockResolvedValueOnce({ data: [{ id: MAP_ID, world: Number(WORLD_ID) }] })
+    listLayerObjectsMock.mockResolvedValueOnce([
+      {
+        layerId: 'image-overlays',
+        object: {
+          objectId: 'overlay-obj-1',
+          objectType: 'image-overlay',
+          properties: { imageFileId: 'file-123' }
+        }
+      }
+    ])
+
+    const result = await handler(event(p, WORLD_ID))
+    const imageUrl = (result as any).objects[0].object.properties.imageUrl
+    expect(imageUrl).toBe(`/api/worlds/${WORLD_ID}/maps/${MAP_ID}/asset/file-123?layerId=overlay-obj-1`)
+  })
+
+  it('Owner/GM DOES receive the raw layer_visibility override map, for the layer editor to read current state from', async () => {
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.character.edit_any'] })
+    directusServiceRequestMock.mockResolvedValueOnce({
+      data: [{ id: MAP_ID, world: Number(WORLD_ID), layer_visibility: { 'overlay-obj-1': 'private' } }]
+    })
+
+    const result = await handler(event(p, WORLD_ID))
+    expect(result).toEqual({ objects: [], layerVisibility: { 'overlay-obj-1': 'private' } })
   })
 })

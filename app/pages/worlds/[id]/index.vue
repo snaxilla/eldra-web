@@ -23,6 +23,7 @@ import MapSelectedPinCard from '~/components/world/map/MapSelectedPinCard.vue'
 import MapPinEditor from '~/components/world/map/MapPinEditor.vue'
 import MapBuildBanner from '~/components/world/map/MapBuildBanner.vue'
 import MapRoadEditor from '~/components/world/map/MapRoadEditor.vue'
+import { canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
 import type { LayerObject, SceneModel } from '~/lib/eldra/scene'
 
 const route = useRoute()
@@ -114,8 +115,24 @@ function normalizeMap(row: any) {
     tileOriginalWidth: row?.tileOriginalWidth ?? row?.tile_original_width ?? null,
     tileOriginalHeight: row?.tileOriginalHeight ?? row?.tile_original_height ?? null,
     tileError: row?.tileError || row?.tile_error || null,
+    // GM Visibility Controls pass -- raw value, so the Build UI's object
+    // (overlay/road) visibility toggle can show each object's EFFECTIVE
+    // visibility (its own override, else this) without a second fetch.
+    visibility: row?.visibility ?? null,
   }
 }
+
+// Mirrors record-visibility.ts's own legacy-empty handling -- a map
+// with no visibility value set is exactly as visible as 'world'.
+function effectiveMapVisibility(map: any): 'world' | 'private' {
+  return map?.visibility === 'private' ? 'private' : 'world'
+}
+
+// GM Visibility Controls pass -- same deliberately-narrow check as
+// maps.vue's own canManageVisibility (see canManageMapVisibility's own
+// header): Owner/GM only, never Worldbuilder, even though Worldbuilder
+// can otherwise author overlays/roads here.
+const canManageVisibility = computed(() => canManageMapVisibility(world.value?.capabilities))
 
 async function loadMaps() {
   mapsLoading.value = true
@@ -185,6 +202,34 @@ const selectedRoadId = ref<string | null>(null)
 const roadSaveError = ref('')
 const savingRoadDraft = ref(false)
 
+// GM Visibility Controls pass -- each individual overlay/road's own
+// visibility OVERRIDE (keyed by objectId, never the shared Scene-layer
+// bucket id -- see server/utils/map-visibility.ts's header), for the
+// CURRENT map only. Only ever populated for Owner/GM (the GET route
+// withholds it from everyone else); stays empty for a Player, who never
+// needs it since they only ever receive objects they can already read.
+const currentMapLayerVisibility = ref<Record<string, string>>({})
+
+function objectVisibilityOverride(objectId: string): 'world' | 'private' | null {
+  const value = currentMapLayerVisibility.value[String(objectId || '')]
+  return value === 'world' || value === 'private' ? value : null
+}
+
+function effectiveObjectVisibility(objectId: string): 'world' | 'private' {
+  return objectVisibilityOverride(objectId) ?? effectiveMapVisibility(activeMap.value)
+}
+
+async function setObjectVisibility(objectId: string, visibility: 'world' | 'private') {
+  if (!currentMapId.value || !objectId) return
+
+  const result = await $fetch<{ layerVisibility: Record<string, string> }>(
+    `/api/worlds/${worldId.value}/maps/${currentMapId.value}/layer-visibility`,
+    { method: 'POST', body: { objectId, visibility } }
+  )
+
+  currentMapLayerVisibility.value = result?.layerVisibility || {}
+}
+
 function readSceneLayerObjectsForMap(mapId: string) {
   return {
     imageOverlays: imageOverlayObjectsByMapId.value[mapId] || [],
@@ -216,9 +261,15 @@ function applySceneLayerObjectsToCache(
 }
 
 async function fetchLayerObjectsForMap(mapId: string) {
-  const result = await $fetch<{ objects: Array<{ layerId: string; object: LayerObject }> }>(
-    `/api/worlds/${worldId.value}/maps/${mapId}/layer-objects`
-  )
+  const result = await $fetch<{
+    objects: Array<{ layerId: string; object: LayerObject }>
+    layerVisibility?: Record<string, string> | null
+  }>(`/api/worlds/${worldId.value}/maps/${mapId}/layer-objects`)
+
+  // Only ever non-null for Owner/GM (see this route's own comment) --
+  // a Player's assignment here is always a no-op `{}`.
+  currentMapLayerVisibility.value = result?.layerVisibility || {}
+
   return result?.objects || []
 }
 
@@ -699,6 +750,11 @@ watch(currentMapId, () => {
   imageOverlaySaveError.value = ''
   roadDraftVertices.value = []
   selectedRoadId.value = null
+  // Cleared eagerly (not just reassigned once the new map's own fetch
+  // resolves) so the previous map's overrides can never flash against
+  // the next map's objects for the instant between switching and that
+  // fetch completing.
+  currentMapLayerVisibility.value = {}
   if (mode.value === 'build') {
     activeBuildTool.value = 'select'
   }
@@ -1684,9 +1740,12 @@ watch(pendingSearchSelection, async (selection) => {
       :vertex-count="Array.isArray(selectedRoad?.geometry?.coordinates) ? selectedRoad.geometry.coordinates.length : 0"
       :saving="savingRoad"
       :save-error="roadEditorSaveError"
+      :can-manage-visibility="canManageVisibility"
+      :visibility="selectedRoad ? effectiveObjectVisibility(selectedRoad.objectId) : 'world'"
       @close="closeRoadEditor"
       @save="saveRoadEditor"
       @delete="deleteSelectedRoad"
+      @set-visibility="(value) => selectedRoad && setObjectVisibility(selectedRoad.objectId, value)"
     />
 
     <MapPinEditor
@@ -1716,9 +1775,12 @@ watch(pendingSearchSelection, async (selection) => {
       :world-id="worldId"
       :saving-overlay="savingImageOverlay"
       :save-error="imageOverlaySaveError"
+      :can-manage-visibility="canManageVisibility"
+      :visibility="editingImageOverlay?.objectId ? effectiveObjectVisibility(editingImageOverlay.objectId) : 'world'"
       @close="closeImageOverlayEditor"
       @save="saveImageOverlay"
       @remove="removeImageOverlay"
+      @set-visibility="(value) => editingImageOverlay?.objectId && setObjectVisibility(editingImageOverlay.objectId, value)"
     />
 
   </div>

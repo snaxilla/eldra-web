@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import 'leaflet/dist/leaflet.css'
 import type { LayerObject, SceneLayer, SceneModel } from '~/lib/eldra/scene'
 import { computeCoverZoom, computeZoomFraction, pinReferenceZoom, shouldRefitOnResize } from './worldMapViewport'
+import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 
 type Pin = {
   id: string
@@ -1237,7 +1238,7 @@ async function renderMap() {
     map.setMaxZoom(maxZoom)
     map.options.zoomSnap = 0.25
 
-    tileLayer = L.tileLayer(String(props.tilePath), {
+    tileLayer = L.tileLayer(versionedTileUrlTemplate(String(props.tilePath)), {
       tileSize: 256,
       minZoom,
       maxZoom,

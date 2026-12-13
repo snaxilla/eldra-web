@@ -1,5 +1,6 @@
 import { isLayerReadable, requireMapReadAccess } from '../../../../../../utils/map-visibility'
 import { listLayerObjects } from '../../../../../../utils/scene-layer-objects'
+import { isWorldOwnerOrGM } from '../../../../../../utils/record-visibility'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -27,12 +28,16 @@ export default defineEventHandler(async (event) => {
 
   const objects = await listLayerObjects(mapId, layerId)
 
-  // Per-layer visibility, within an otherwise-readable map: a GM-only
-  // layer (e.g. prep notes) on a map players can otherwise see must
-  // still be excluded for an ordinary reader. A map/layer combination
-  // with no override at all (every existing map today) passes every
-  // object through unchanged.
-  const readableObjects = objects.filter((entry) => isLayerReadable(principal, mapInfo, entry.layerId))
+  // GM Visibility Controls pass: the key checked here is each object's
+  // OWN `objectId`, not the shared Scene-layer bucket id
+  // ('image-overlays'/'roads') every overlay/road on a map shares --
+  // see server/utils/map-visibility.ts's own header for why that
+  // distinction is load-bearing (keying on the bucket id could only
+  // ever hide or reveal every overlay, or every road, together, never
+  // "an individual overlay or road"). A map/object combination with no
+  // override at all (every existing map today) passes every object
+  // through unchanged, inheriting the map's own visibility.
+  const readableObjects = objects.filter((entry) => isLayerReadable(principal, mapInfo, entry.object.objectId))
 
   // Rewrite any persisted image-overlay artwork URL to the map-scoped
   // gated route (server/utils/map-visibility.ts), not whatever the
@@ -41,6 +46,13 @@ export default defineEventHandler(async (event) => {
   // serve time, so it applies uniformly to every existing persisted
   // object as well as new ones, without touching client-side authoring
   // code or the persisted row shape itself.
+  //
+  // The `?layerId=` query param that route checks is this object's own
+  // `objectId` -- same key this file's `isLayerReadable` call above
+  // uses, and for the same reason (see map-visibility.ts's header):
+  // passing the shared bucket id here would ask that route the wrong
+  // question and could serve a specific hidden overlay's artwork simply
+  // because other overlays on the same map remain visible.
   const rewrittenObjects = readableObjects.map((entry) => {
     const properties = entry.object.properties as Record<string, unknown> | undefined
     const imageFileId = String(properties?.imageFileId || properties?.fileId || '').trim()
@@ -52,11 +64,18 @@ export default defineEventHandler(async (event) => {
         ...entry.object,
         properties: {
           ...properties,
-          imageUrl: `/api/worlds/${worldId}/maps/${mapId}/asset/${imageFileId}?layerId=${encodeURIComponent(entry.layerId)}`
+          imageUrl: `/api/worlds/${worldId}/maps/${mapId}/asset/${imageFileId}?layerId=${encodeURIComponent(entry.object.objectId)}`
         }
       }
     }
   })
 
-  return { objects: rewrittenObjects }
+  // GM Visibility Controls pass: the raw override map is only ever
+  // useful to whoever can act on it (only Owner/GM can write it -- see
+  // requireMapVisibilityWriteAccess), and withholding it from everyone
+  // else avoids exposing even the bare fact that some objectId has an
+  // override on an otherwise-readable map.
+  const layerVisibility = isWorldOwnerOrGM(principal, worldId) ? mapInfo.layerVisibility : null
+
+  return { objects: rewrittenObjects, layerVisibility }
 })

@@ -68,12 +68,18 @@ const props = defineProps<{
   vertexCount: number
   saving: boolean
   saveError?: string
+  // GM Visibility Controls pass -- see MapImageOverlayEditor.vue's
+  // identical props for the full rationale (effective value computed by
+  // the parent; Owner/GM-only gate).
+  canManageVisibility?: boolean
+  visibility?: 'world' | 'private'
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'save'): void
   (e: 'delete'): void
+  (e: 'set-visibility', value: 'world' | 'private'): void
 }>()
 
 // Applies a preset's defaults to the draft's style fields. Does not
@@ -218,6 +224,38 @@ function onPresetChange() {
             </select>
           </div>
         </div>
+      </div>
+
+      <div v-if="canManageVisibility" class="mt-4 border-t border-eldra-accent/22 pt-4">
+        <div class="mb-2 text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Visibility</div>
+
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+            :class="visibility === 'world'
+              ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+              : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+            @click="emit('set-visibility', 'world')"
+          >
+            Visible to Players
+          </button>
+
+          <button
+            type="button"
+            class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+            :class="visibility === 'private'
+              ? 'border-amber-400/45 bg-amber-400/16 text-amber-100'
+              : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+            @click="emit('set-visibility', 'private')"
+          >
+            GM Only
+          </button>
+        </div>
+
+        <p class="mt-2 text-xs leading-5 text-eldra-text-faint">
+          Hides this road alone from Players. The rest of the map stays as visible as it already is.
+        </p>
       </div>
 
       <div class="mt-4 flex gap-2">

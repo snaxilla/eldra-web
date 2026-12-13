@@ -163,6 +163,68 @@ export async function createWorldMap(worldId: string, title: string, type: MapTy
   return normalize(json.data, worldId)
 }
 
+// GM Visibility Controls pass. Both functions are thin, direct PATCHes
+// to the map's own row -- the caller (the `visibility.post.ts`/
+// `layer-visibility.post.ts` routes) is responsible for the actual
+// authorization gate (server/utils/map-visibility.ts's
+// `requireMapVisibilityWriteAccess`, Owner/GM only) before either of
+// these is ever reached; this module stays a pure persistence boundary,
+// the same split it already has for every other map write below.
+//
+// Last-write-wins, deliberately not a CAS: this is a single GM clicking
+// a toggle in their own UI, not a public, concurrency-sensitive flow
+// (contrast the Invitation system's atomic writes) -- two GMs racing to
+// change the SAME map's visibility at the same instant is not a
+// realistic scenario worth the added complexity.
+export type WritableMapVisibility = 'world' | 'private'
+
+export async function setMapVisibility(mapId: string, visibility: WritableMapVisibility) {
+  const json = await dxFetch(`/items/maps/${mapId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ visibility })
+  })
+
+  return { visibility: (json?.data?.visibility ?? visibility) as WritableMapVisibility }
+}
+
+// `objectId` is an individual overlay/road's OWN id -- see
+// server/utils/map-visibility.ts's header for why `layer_visibility`'s
+// key means this, not the Scene-layer bucket id every overlay/road on a
+// map otherwise shares. `visibility: null` clears the override, so the
+// object goes back to inheriting the map's own visibility -- the same
+// state every object that has never had an override set is already in.
+// `currentLayerVisibility` is passed in (rather than fetched here again)
+// because every real caller already has it from the same
+// `requireMapVisibilityWriteAccess` call that authorized this write.
+export async function setMapLayerVisibility(
+  mapId: string,
+  objectId: string,
+  visibility: WritableMapVisibility | null,
+  currentLayerVisibility: Record<string, unknown> | null
+) {
+  const current = currentLayerVisibility || {}
+
+  // `{ [objectId]: _, ...rest }` rather than `delete` -- lint
+  // (@typescript-eslint/no-dynamic-delete) rejects deleting a
+  // dynamically-computed property key; rebuilding the object without it
+  // is equivalent here since `current` is a plain, freshly-spread object
+  // with no prototype chain this could disturb.
+  const nextLayerVisibility: Record<string, unknown> =
+    visibility === null
+      ? Object.fromEntries(Object.entries(current).filter(([key]) => key !== objectId))
+      : { ...current, [objectId]: visibility }
+
+  const json = await dxFetch(`/items/maps/${mapId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ layer_visibility: nextLayerVisibility })
+  })
+
+  const persisted = json?.data?.layer_visibility
+  return {
+    layerVisibility: (persisted && typeof persisted === 'object' ? persisted : nextLayerVisibility) as Record<string, unknown>
+  }
+}
+
 export async function setDefaultWorldMapByMapId(mapId: string) {
   const current = await dxFetch(`/items/maps/${mapId}?fields[]=id&fields[]=world`)
   const worldId = String(current?.data?.world || '')

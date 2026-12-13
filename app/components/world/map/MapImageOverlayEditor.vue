@@ -16,12 +16,23 @@ const props = defineProps<{
   worldId: string | number
   savingOverlay: boolean
   saveError: string
+  // GM Visibility Controls pass. `visibility` is the EFFECTIVE value
+  // (this overlay's own override if it has one, else the map's own
+  // visibility) -- computed by the parent, which also owns the override
+  // state (see index.vue's currentMapLayerVisibility). `canManageVisibility`
+  // mirrors maps.vue's own Owner/GM-only gate (see
+  // canManageMapVisibility's header) -- hidden entirely for a
+  // Worldbuilder, who can author this overlay's content but whose save
+  // here would always 403.
+  canManageVisibility?: boolean
+  visibility?: 'world' | 'private'
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'save'): void
   (e: 'remove'): void
+  (e: 'set-visibility', value: 'world' | 'private'): void
 }>()
 
 const pickerOpen = ref(false)
@@ -248,6 +259,41 @@ function removeOverlay() {
 
               <div class="eldra-glass-section rounded-none px-4 py-2 text-xs text-eldra-text-faint">
                 The overlay uses the current map bounds and is toggled through the Image Overlays layer.
+              </div>
+
+              <div
+                v-if="canManageVisibility && cleanText(editingOverlay.objectId)"
+                class="border-t border-eldra-accent/22 pt-4"
+              >
+                <label class="mb-1.5 block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Visibility</label>
+
+                <div class="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+                    :class="visibility === 'world'
+                      ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                      : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                    @click="emit('set-visibility', 'world')"
+                  >
+                    Visible to Players
+                  </button>
+
+                  <button
+                    type="button"
+                    class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+                    :class="visibility === 'private'
+                      ? 'border-amber-400/45 bg-amber-400/16 text-amber-100'
+                      : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                    @click="emit('set-visibility', 'private')"
+                  >
+                    GM Only
+                  </button>
+                </div>
+
+                <p class="mt-2 text-xs leading-5 text-eldra-text-faint">
+                  Hides this overlay alone from Players. The rest of the map stays as visible as it already is.
+                </p>
               </div>
             </div>
           </div>

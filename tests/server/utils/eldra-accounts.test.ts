@@ -575,7 +575,16 @@ describe('getAccountById', () => {
 
     const account = await getAccountById(ELDRA_ACCOUNT_ID)
 
-    expect(account).toEqual({ id: ELDRA_ACCOUNT_ID, displayName: 'Sam Ledoux', status: 'active' })
+    expect(account).toEqual({
+      id: ELDRA_ACCOUNT_ID,
+      displayName: 'Sam Ledoux',
+      status: 'active',
+      emailVerifiedAt: null,
+      verifiedEmail: null,
+      activeResetTokenHash: null,
+      resetBlockedReason: null,
+      resetGeneration: 0
+    })
   })
 
   it('returns null for an unknown id -- never throws, never creates one', async () => {

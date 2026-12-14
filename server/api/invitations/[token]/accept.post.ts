@@ -32,8 +32,9 @@
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
 import { formatAccountDisplayName } from '../../../utils/accounts'
 import { resolveAuthenticatedAccount } from '../../../utils/authorization'
-import { DIRECTUS_ME_FIELDS, directusRequest, setSessionCookies } from '../../../utils/directus'
+import { DIRECTUS_ME_FIELDS, directusRequest } from '../../../utils/directus'
 import { listPlatformGrants, resolveAccountForIdentity } from '../../../utils/eldra-accounts'
+import { issueLocalSessionAtomic, setLocalSessionCookie } from '../../../utils/local-sessions'
 import { isInvitationsEnabled, redeemInvitation } from '../../../utils/world-invitations'
 
 // directusRequest (server/utils/directus.ts) has no generic/return type --
@@ -145,11 +146,25 @@ export default defineEventHandler(async (event) => {
   })
   const platformCapabilities = await listPlatformGrants(account.id)
 
-  // setSessionCookies (server/utils/directus.ts) only sets the refresh
-  // cookie `if (refreshToken)` -- '' is behaviorally identical to
-  // undefined there, so this default changes nothing at runtime, only
-  // satisfies the parameter's non-optional `string` type.
-  setSessionCookies(event, accessToken, refreshToken ?? '')
+  // Password Recovery for Invited Players: redeemInvitation's own
+  // fresh-account-creation branch already called markAccountEmailVerified
+  // for this exact account (world-invitations.ts), so this account is
+  // recovery-eligible from the moment it exists. It therefore never
+  // receives the legacy eldra_session/eldra_refresh cookies -- only the
+  // local-session cookie, same as an ordinary recovery-eligible login
+  // (server/api/auth/login.post.ts). No fence/generation race to close
+  // here, unlike that route: this account is brand new in this same
+  // request, so its reset_generation is exactly what was just resolved,
+  // not a value that could have gone stale during this handler's own run.
+  const issued = await issueLocalSessionAtomic(account.id, account.resetGeneration, accessToken, refreshToken ?? null)
+  if (!issued.ok) {
+    // Should be unreachable -- a brand-new account, resolved moments ago
+    // in this same request, cannot already be mid-reset or blocked -- but
+    // fail loudly rather than silently completing acceptance with no
+    // session if it ever happens.
+    throw createError({ statusCode: 500, statusMessage: 'Your invitation was accepted, but signing you in failed. Please sign in normally.' })
+  }
+  setLocalSessionCookie(event, issued.token, issued.expiresAt)
 
   return {
     ok: true,

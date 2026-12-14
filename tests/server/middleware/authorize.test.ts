@@ -76,6 +76,23 @@ describe('isApiRoute / isPublicApiRoute / requiresAuthentication -- pure routing
     expect(isPublicApiRoute('/api/auth/register')).toBe(false)
     expect(isPublicApiRoute('/api/auth/')).toBe(false)
     expect(isPublicApiRoute('/api/auth/oidc/')).toBe(false)
+    expect(isPublicApiRoute('/api/auth/reset-password')).toBe(false)
+  })
+
+  // Password Recovery for Invited Players: a visitor who forgot their
+  // password has no session to present, same reasoning as login/logout/me.
+  it('the forgot-password request and its config routes are public', () => {
+    expect(isPublicApiRoute('/api/auth/forgot-password')).toBe(true)
+    expect(isPublicApiRoute('/api/auth/forgot-password/config')).toBe(true)
+  })
+
+  // UNLIKE the rest of /api/auth/** above, this one IS prefix-matched --
+  // the raw reset token is a path segment, the same "every token value"
+  // shape /api/invitations/ already has below.
+  it('the public reset-password preview and confirm routes are public for any token value', () => {
+    expect(isPublicApiRoute('/api/auth/reset-password/abc123')).toBe(true)
+    expect(isPublicApiRoute('/api/auth/reset-password/some-other-token-value')).toBe(true)
+    expect(requiresAuthentication('/api/auth/reset-password/abc123')).toBe(false)
   })
 
   // Player Onboarding Pass 2 (Email Invite Flow): UNLIKE /api/auth/**

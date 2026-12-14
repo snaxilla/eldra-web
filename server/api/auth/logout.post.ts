@@ -5,8 +5,35 @@
 import { defineEventHandler, deleteCookie, getCookie } from 'h3'
 import { directusRequest, getSessionToken } from '../../utils/directus'
 import { clearEldraSessionCookie, getEldraSessionToken, revokeEldraSession } from '../../utils/eldra-sessions'
+import { clearLocalSessionCookie, getLocalSessionToken, resolveLocalSession, revokeLocalSession } from '../../utils/local-sessions'
 
 export default defineEventHandler(async (event) => {
+  // Password Recovery for Invited Players: a local session, if any.
+  // Checked and cleared independently of the other two branches below --
+  // a recovery-eligible account's login only ever set this ONE cookie
+  // (never eldra_session/eldra_refresh/eldra_oidc_session), but logout
+  // must be safe to call regardless of which cookie kind (or a stale
+  // leftover from switching auth methods) is present. Best-effort revokes
+  // the row's own live Directus credential at Directus itself too --
+  // this row held a real, usable Directus session server-side, the same
+  // class of credential the legacy branch below revokes for itself.
+  const localSessionToken = getLocalSessionToken(event)
+  if (localSessionToken) {
+    const session = await resolveLocalSession(localSessionToken).catch(() => null)
+    if (session?.directusRefreshToken) {
+      try {
+        await directusRequest('/auth/logout', {
+          method: 'POST',
+          unauthenticated: true,
+          headers: { Authorization: `Bearer ${session.directusAccessToken}` },
+          body: { refresh_token: session.directusRefreshToken }
+        })
+      } catch {}
+    }
+    await revokeLocalSession(localSessionToken).catch(() => {})
+  }
+  clearLocalSessionCookie(event)
+
   // OIDC-issued session, if any. Checked and cleared independently of the
   // Directus branch below -- a given login only ever set one of the two
   // cookies, but logout must be safe to call regardless of which one (or

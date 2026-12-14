@@ -23,7 +23,7 @@
 import { createError } from 'h3'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { directusServiceRequest } from './directus'
-import { resolveAccountForIdentity } from './eldra-accounts'
+import { markAccountEmailVerified, resolveAccountForIdentity } from './eldra-accounts'
 import { sendInvitationEmail } from './mailer'
 import { getWorldById } from './worlds'
 import {
@@ -535,6 +535,14 @@ export async function redeemInvitation(rawToken: string, input: RedeemInvitation
         displayName
       })
       eldraAccountId = account.id
+
+      // Password Recovery for Invited Players: this is the ONE event this
+      // codebase treats as "verified email" -- a human just proved control
+      // of `email` by receiving and completing this invitation. Set here,
+      // once, on the fresh-account-creation branch only -- never on the
+      // `accepting_account_id` reuse branch below (that one implies an
+      // earlier attempt already set it).
+      await markAccountEmailVerified(eldraAccountId, email)
     } catch (error: any) {
       const directusMessage = String(error?.data?.errors?.[0]?.message ?? error?.message ?? '')
       const isUniqueCollision = directusMessage.toLowerCase().includes('unique')

@@ -76,7 +76,7 @@
 // nothing about production behavior.
 import { createHash } from 'node:crypto'
 import { appendResponseHeader, createError, getResponseHeader, type H3Event } from 'h3'
-import { fetchDirectusMe, getSessionToken } from './directus'
+import { directusRequest, fetchDirectusMe, getSessionToken } from './directus'
 import { formatAccountDisplayName } from './accounts'
 import {
   DIRECTUS_PROVIDER,
@@ -87,6 +87,7 @@ import {
   type EldraAccount
 } from './eldra-accounts'
 import { getEldraSessionToken, resolveEldraSession } from './eldra-sessions'
+import { getLocalSessionToken, refreshLocalSessionCredential, resolveLocalSession } from './local-sessions'
 import { listMembershipsForAccount, type WorldMembershipRole } from './world-memberships'
 
 // ---------------------------------------------------------------------------
@@ -508,6 +509,64 @@ async function resolveWorldCapabilities(
 // which hop it does NOT reach and why (fetchDirectusMe's own pre-existing,
 // unchanged catch below).
 export async function resolveAuthenticatedAccount(event: H3Event, signal?: AbortSignal): Promise<EldraAccount | null> {
+  // THREE SESSION KINDS, NOW (Password Recovery for Invited Players).
+  // Checked FIRST, ahead of the Eldra-OIDC and legacy-Directus branches
+  // below: a recovery-eligible account's browser holds ONLY this cookie --
+  // never eldra_session/eldra_refresh, never eldra_oidc_session -- so
+  // there is no ordering conflict with the other two, but checking it
+  // first keeps the fail-closed discipline uniform (resolve the narrowest,
+  // most purpose-built credential kind before falling back to a more
+  // general one). See server/utils/local-sessions.ts's own header for why
+  // this cookie carries no Directus credential at all -- the row behind it
+  // does, server-side only.
+  const localSessionToken = getLocalSessionToken(event)
+  if (localSessionToken) {
+    const session = await resolveLocalSession(localSessionToken, signal)
+    if (!session) {
+      return null
+    }
+
+    const account = await getAccountById(session.accountId, signal)
+    if (!account || account.status !== 'active') {
+      return null
+    }
+
+    // Belt-and-suspenders alongside revokeAllLocalSessionsForAccount's own
+    // explicit bulk revoke: a session validly issued under an OLDER
+    // generation must never authenticate once a reset has since bumped the
+    // account's current one, even if its own row was somehow missed by
+    // that revoke.
+    if (account.resetGeneration !== session.resetGenerationAtIssue) {
+      return null
+    }
+
+    let accessToken = session.directusAccessToken
+    try {
+      await directusRequest('/users/me?fields=id', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` },
+        ...(signal ? { signal } : {})
+      })
+    } catch (error: any) {
+      if (signal?.aborted && (error === signal.reason || error?.name === 'AbortError')) {
+        throw error
+      }
+
+      const statusCode = error?.response?.status ?? error?.statusCode
+      if (statusCode !== 401) {
+        return null
+      }
+
+      const refreshed = await refreshLocalSessionCredential(session)
+      if (!refreshed) {
+        return null
+      }
+      accessToken = refreshed.accessToken
+    }
+
+    return account
+  }
+
   const eldraSessionToken = getEldraSessionToken(event)
   if (eldraSessionToken) {
     // Not wrapped in try/catch: a session-STORE failure (not "no
@@ -615,6 +674,23 @@ export async function resolveAuthenticatedAccount(event: H3Event, signal?: Abort
     // as unauthenticated is the fail-closed reading, and keeps
     // suspension a single Eldra-owned fact rather than something that
     // also has to be mirrored into Directus.
+    return null
+  }
+
+  // Password Recovery for Invited Players, round-3 correction: a
+  // recovery-eligible account (emailVerifiedAt set) must NEVER
+  // authenticate through this legacy Directus-cookie branch -- regardless
+  // of whether the local-session branch above was skipped because its own
+  // cookie was absent, invalid, or expired. Without this check, a
+  // recovery-eligible account that still happened to carry a legacy
+  // eldra_session/eldra_refresh cookie (e.g. one that predates becoming
+  // recovery-eligible, or one left over after a local-session cookie was
+  // stripped) would fall through and authenticate here, bypassing every
+  // protection the local-session design exists to provide -- the exact
+  // gap this round's security review found. This branch refuses on its
+  // own terms rather than relying on cookie-presence ordering to keep a
+  // recovery-eligible account out.
+  if (account.emailVerifiedAt) {
     return null
   }
 

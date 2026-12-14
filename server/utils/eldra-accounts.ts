@@ -69,6 +69,21 @@ export type EldraAccount = {
   id: string
   displayName: string
   status: string
+  // Password Recovery for Invited Players. "Verified email" is exactly one
+  // event: a human proved control of a real inbox by completing invitation
+  // acceptance (world-invitations.ts's redeemInvitation) -- the only
+  // account-creation path that sets these two fields. A stored
+  // verifiedEmail alone is not sufficient for recovery eligibility: see
+  // server/utils/password-reset.ts, which re-checks it against the
+  // CURRENT Directus email at both the request and confirm steps.
+  emailVerifiedAt: string | null
+  verifiedEmail: string | null
+  // The per-account reset fence/generation -- read-only here. Every write
+  // to these three fields goes through server/utils/password-reset-atomic.ts,
+  // never through this module.
+  activeResetTokenHash: string | null
+  resetBlockedReason: string | null
+  resetGeneration: number
 }
 
 export type EldraIdentityLink = {
@@ -78,7 +93,9 @@ export type EldraIdentityLink = {
   providerSubject: string
 }
 
-const ACCOUNT_FIELDS = 'id,display_name,status'
+const ACCOUNT_FIELDS =
+  'id,display_name,status,email_verified_at,verified_email,active_reset_token_hash,' +
+  'reset_blocked_reason,reset_generation'
 const IDENTITY_LINK_FIELDS = 'id,account_id,provider,provider_subject'
 
 // Canonical single-column stand-ins for the two composite unique keys
@@ -109,7 +126,12 @@ function normalizeAccount(row: any): EldraAccount {
   return {
     id: String(row?.id ?? ''),
     displayName: String(row?.display_name ?? ''),
-    status: String(row?.status ?? 'active')
+    status: String(row?.status ?? 'active'),
+    emailVerifiedAt: row?.email_verified_at ?? null,
+    verifiedEmail: row?.verified_email ?? null,
+    activeResetTokenHash: row?.active_reset_token_hash ?? null,
+    resetBlockedReason: row?.reset_blocked_reason ?? null,
+    resetGeneration: Number(row?.reset_generation ?? 0)
   }
 }
 
@@ -614,6 +636,25 @@ async function findIdentityLinksByAccount(accountId: string, signal?: AbortSigna
   }, signal)
 
   return (Array.isArray(res?.data) ? res.data : []).map(normalizeIdentityLink)
+}
+
+// Password Recovery for Invited Players. Sets the ONE event this codebase
+// treats as "verified email" -- called exactly once, by
+// world-invitations.ts's redeemInvitation, right after the Directus user
+// it just created is resolved to this Account. A plain, non-conditional
+// PATCH -- a one-time write at account-creation time, the same class of
+// write insertAccount below already performs freely, not a conditional
+// transition that needs CAS (those live in password-reset-atomic.ts).
+export async function markAccountEmailVerified(accountId: string, email: string): Promise<void> {
+  const now = new Date().toISOString()
+  await identityStoreRequest('markAccountEmailVerified', `/items/${ACCOUNTS_COLLECTION}/${accountId}`, {
+    method: 'PATCH',
+    body: {
+      email_verified_at: now,
+      verified_email: email,
+      updated_at: now
+    }
+  })
 }
 
 async function insertAccount(input: { displayName: string }): Promise<EldraAccount> {

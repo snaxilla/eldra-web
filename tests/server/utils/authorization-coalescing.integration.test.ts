@@ -20,12 +20,14 @@ const {
   directusServiceRequestMock,
   fetchDirectusMeMock,
   getSessionTokenMock,
-  getEldraSessionTokenMock
+  getEldraSessionTokenMock,
+  getLocalSessionTokenMock
 } = vi.hoisted(() => ({
   directusServiceRequestMock: vi.fn(),
   fetchDirectusMeMock: vi.fn(),
   getSessionTokenMock: vi.fn(),
-  getEldraSessionTokenMock: vi.fn()
+  getEldraSessionTokenMock: vi.fn(),
+  getLocalSessionTokenMock: vi.fn()
 }))
 
 // `directusServiceRequest` is the one function eldra-accounts.ts,
@@ -60,6 +62,16 @@ vi.mock('../../../server/utils/accounts', () => ({
     `${String(row?.first_name ?? '').trim()} ${String(row?.last_name ?? '').trim()}`.trim() || String(row?.email ?? '')
 }))
 
+// Password Recovery for Invited Players: resolveAuthenticatedAccount now
+// checks a local-session cookie FIRST, ahead of both branches this file
+// measures. Mocked to report "no local-session cookie present" (this
+// file's own real-chain measurement is about the OIDC/Directus chains,
+// not this feature) -- without this, the real h3 getCookie call inside
+// local-sessions.ts throws against the bare `fakeEvent` object below.
+vi.mock('../../../server/utils/local-sessions', () => ({
+  getLocalSessionToken: getLocalSessionTokenMock
+}))
+
 const { resolvePrincipal } = await import('../../../server/utils/authorization')
 
 const fakeEvent = {} as any
@@ -81,6 +93,7 @@ beforeEach(() => {
   fetchDirectusMeMock.mockReset()
   getSessionTokenMock.mockReset()
   getEldraSessionTokenMock.mockReset().mockReturnValue('') // no Eldra session by default
+  getLocalSessionTokenMock.mockReset().mockReturnValue('') // no local session by default
 })
 
 describe('resolvePrincipal -- Directus-session branch, REAL resolveAccountForIdentity (not mocked away)', () => {

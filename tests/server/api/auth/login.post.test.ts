@@ -18,25 +18,49 @@ import type { H3Event } from 'h3'
 const {
   directusRequestMock,
   setSessionCookiesMock,
+  clearSessionCookiesMock,
   resolveAccountForIdentityMock,
   listPlatformGrantsMock,
   clearEldraSessionCookieMock,
   getEldraSessionTokenMock,
-  revokeEldraSessionMock
+  revokeEldraSessionMock,
+  resolveRecoveryEligibilityByEmailMock,
+  issueLocalSessionAtomicMock,
+  setLocalSessionCookieMock
 } = vi.hoisted(() => ({
   directusRequestMock: vi.fn(),
   setSessionCookiesMock: vi.fn(),
+  clearSessionCookiesMock: vi.fn(),
   resolveAccountForIdentityMock: vi.fn(),
   listPlatformGrantsMock: vi.fn(),
   clearEldraSessionCookieMock: vi.fn(),
   getEldraSessionTokenMock: vi.fn(),
-  revokeEldraSessionMock: vi.fn()
+  revokeEldraSessionMock: vi.fn(),
+  resolveRecoveryEligibilityByEmailMock: vi.fn(),
+  issueLocalSessionAtomicMock: vi.fn(),
+  setLocalSessionCookieMock: vi.fn()
 }))
 
 vi.mock('../../../../server/utils/directus', () => ({
   directusRequest: directusRequestMock,
   setSessionCookies: setSessionCookiesMock,
+  clearSessionCookies: clearSessionCookiesMock,
   DIRECTUS_ME_FIELDS: 'id,email,first_name,last_name,role.id,role.name'
+}))
+
+// Password Recovery for Invited Players: login now does an email-based
+// eligibility lookup BEFORE calling Directus's own /auth/login (see
+// local-sessions.ts's own header for why). Mocked at the module boundary
+// like every other store this test does not otherwise exercise -- the
+// default below (null) is what makes every EXISTING test here keep
+// exercising the unchanged legacy cookie path.
+vi.mock('../../../../server/utils/password-reset', () => ({
+  resolveRecoveryEligibilityByEmail: resolveRecoveryEligibilityByEmailMock
+}))
+
+vi.mock('../../../../server/utils/local-sessions', () => ({
+  issueLocalSessionAtomic: issueLocalSessionAtomicMock,
+  setLocalSessionCookie: setLocalSessionCookieMock
 }))
 
 // Phase 1: the route now also resolves the Eldra Account behind the
@@ -84,11 +108,15 @@ const ELDRA_ACCOUNT_ID = 'eldra-account-0001'
 beforeEach(() => {
   directusRequestMock.mockReset()
   setSessionCookiesMock.mockReset()
+  clearSessionCookiesMock.mockReset()
   resolveAccountForIdentityMock.mockReset()
   listPlatformGrantsMock.mockReset()
   clearEldraSessionCookieMock.mockReset()
   getEldraSessionTokenMock.mockReset()
   revokeEldraSessionMock.mockReset()
+  resolveRecoveryEligibilityByEmailMock.mockReset()
+  issueLocalSessionAtomicMock.mockReset()
+  setLocalSessionCookieMock.mockReset()
 
   resolveAccountForIdentityMock.mockResolvedValue({
     id: ELDRA_ACCOUNT_ID,
@@ -97,6 +125,10 @@ beforeEach(() => {
   })
   listPlatformGrantsMock.mockResolvedValue([])
   getEldraSessionTokenMock.mockReturnValue('')
+  // Not a recovery-eligible account by default -- every EXISTING test
+  // below is unaffected by this feature and must exercise the unchanged
+  // legacy cookie path exactly as before it existed.
+  resolveRecoveryEligibilityByEmailMock.mockResolvedValue(null)
 })
 
 describe('POST /api/auth/login', () => {

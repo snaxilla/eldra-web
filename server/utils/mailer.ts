@@ -142,6 +142,44 @@ export async function sendInvitationEmail(input: SendInvitationEmailInput): Prom
   }
 }
 
+export type SendPasswordResetEmailInput = {
+  to: string
+  resetUrl: string
+}
+
+// Password Recovery for Invited Players. Deliberately gives no hint
+// either way about whether `to` belongs to an eligible account -- the
+// caller (password-reset.ts's requestPasswordReset) only calls this after
+// already deciding to send, so this function's whole job is composing and
+// delivering the message, not deciding whether one should exist.
+export async function sendPasswordResetEmail(input: SendPasswordResetEmailInput): Promise<void> {
+  const { transport, fromAddress, fromName } = getTransport()
+
+  try {
+    await transport.sendMail({
+      from: `"${fromName}" <${fromAddress}>`,
+      to: input.to,
+      subject: 'Reset your Eldra password',
+      text: [
+        'A password reset was requested for your Eldra account.',
+        '',
+        `Reset your password: ${input.resetUrl}`,
+        '',
+        'This link expires in 30 minutes and can only be used once.',
+        'If you did not request this, you can safely ignore this email.'
+      ].join('\n'),
+      html: [
+        '<p>A password reset was requested for your Eldra account.</p>',
+        `<p><a href="${escapeHtml(input.resetUrl)}">Reset your password</a></p>`,
+        '<p>This link expires in 30 minutes and can only be used once.</p>',
+        '<p>If you did not request this, you can safely ignore this email.</p>'
+      ].join('\n')
+    })
+  } catch (error: any) {
+    throw new MailerSendError(error?.message || String(error))
+  }
+}
+
 // Test-only: forces a fresh transport on the next call so a mocked/
 // re-pointed config does not leak across test files. Production never
 // calls this.

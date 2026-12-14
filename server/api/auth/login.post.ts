@@ -18,11 +18,13 @@
 // same reason server/middleware/authorize.ts does) so this route is
 // directly unit-testable under plain Vitest.
 import { createError, defineEventHandler, readBody } from 'h3'
-import { DIRECTUS_ME_FIELDS, directusRequest, setSessionCookies } from '../../utils/directus'
+import { DIRECTUS_ME_FIELDS, clearSessionCookies, directusRequest, setSessionCookies } from '../../utils/directus'
 import { formatAccountDisplayName } from '../../utils/accounts'
 import { listPlatformGrants, resolveAccountForIdentity } from '../../utils/eldra-accounts'
 import { clearEldraSessionCookie, getEldraSessionToken, revokeEldraSession } from '../../utils/eldra-sessions'
+import { issueLocalSessionAtomic, setLocalSessionCookie } from '../../utils/local-sessions'
 import { resolveLoginEmail } from '../../utils/players'
+import { resolveRecoveryEligibilityByEmail } from '../../utils/password-reset'
 
 export default defineEventHandler(async (event) => {
   const body = await readBody(event)
@@ -37,6 +39,17 @@ export default defineEventHandler(async (event) => {
   }
 
   const email = resolveLoginEmail(identifier)
+
+  // Password Recovery for Invited Players: resolved BEFORE calling
+  // Directus's own /auth/login below, specifically so reset_generation is
+  // captured ahead of the one network call in this handler slow/pausable
+  // enough for a concurrent password reset to complete underneath it. See
+  // server/utils/local-sessions.ts's own header for why capturing this
+  // any later would not actually close that race. Returns null for every
+  // account this feature does not affect (unknown email, never verified,
+  // address changed since verification) -- those fall through to the
+  // entirely unchanged legacy login path below.
+  const recoveryEligibility = await resolveRecoveryEligibilityByEmail(email)
 
   // `unauthenticated: true` (Phase 1 authorization preflight, finding A):
   // Directus's `/auth/login` takes its credential in the request BODY and
@@ -151,6 +164,47 @@ export default defineEventHandler(async (event) => {
     }
   }
   clearEldraSessionCookie(event)
+
+  // Password Recovery for Invited Players: a recovery-eligible account
+  // NEVER receives the legacy eldra_session/eldra_refresh cookies -- see
+  // local-sessions.ts's own header for why a separately-presented Directus
+  // credential cookie would reopen the exact pairing gap this design
+  // closes. Sanity check: the account this pre-login lookup found by email
+  // must be the SAME account Directus's own password check just
+  // authenticated as (resolved above via the real, now-confirmed Directus
+  // user id) -- a mismatch here should never happen in practice and is
+  // treated as a hard failure rather than silently trusting either value.
+  if (recoveryEligibility) {
+    if (recoveryEligibility.accountId !== account.id) {
+      console.error('[auth] recovery eligibility account mismatch at login -- pre-login lookup and post-login identity resolution disagree', {
+        eligibilityAccountId: recoveryEligibility.accountId,
+        resolvedAccountId: account.id
+      })
+      throw createError({ statusCode: 401, statusMessage: 'Login failed' })
+    }
+
+    const issued = await issueLocalSessionAtomic(recoveryEligibility.accountId, recoveryEligibility.resetGeneration, accessToken, refreshToken || null)
+    if (!issued.ok) {
+      // No cookie of any kind is set on this branch -- neither the new
+      // local-session cookie nor the legacy Directus ones, which this
+      // account never receives in the first place.
+      throw createError({ statusCode: 401, statusMessage: 'Login failed' })
+    }
+
+    // A recovery-eligible account may have signed in before via the
+    // legacy path (if this is its first login since becoming eligible) --
+    // clear any leftover legacy cookies so no mixed cookie set survives a
+    // successful recovery-eligible login.
+    clearSessionCookies(event)
+    setLocalSessionCookie(event, issued.token, issued.expiresAt)
+
+    return {
+      ok: true,
+      user: row,
+      accountId: account.id,
+      platformCapabilities
+    }
+  }
 
   // Everything required has resolved -- only now does the browser get a
   // session.

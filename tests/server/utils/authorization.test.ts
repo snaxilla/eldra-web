@@ -16,28 +16,49 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const {
   fetchDirectusMeMock,
   getSessionTokenMock,
+  directusRequestMock,
   listMembershipsForAccountMock,
   resolveAccountForIdentityMock,
   getAccountByIdMock,
   listLegacyDirectusUuidSubjectsForAccountMock,
   listPlatformGrantsMock,
   getEldraSessionTokenMock,
-  resolveEldraSessionMock
+  resolveEldraSessionMock,
+  getLocalSessionTokenMock,
+  resolveLocalSessionMock,
+  refreshLocalSessionCredentialMock
 } = vi.hoisted(() => ({
   fetchDirectusMeMock: vi.fn(),
   getSessionTokenMock: vi.fn(),
+  directusRequestMock: vi.fn(),
   listMembershipsForAccountMock: vi.fn(),
   resolveAccountForIdentityMock: vi.fn(),
   getAccountByIdMock: vi.fn(),
   listLegacyDirectusUuidSubjectsForAccountMock: vi.fn(),
   listPlatformGrantsMock: vi.fn(),
   getEldraSessionTokenMock: vi.fn(),
-  resolveEldraSessionMock: vi.fn()
+  resolveEldraSessionMock: vi.fn(),
+  getLocalSessionTokenMock: vi.fn(),
+  resolveLocalSessionMock: vi.fn(),
+  refreshLocalSessionCredentialMock: vi.fn()
 }))
 
 vi.mock('../../../server/utils/directus', () => ({
   fetchDirectusMe: fetchDirectusMeMock,
-  getSessionToken: getSessionTokenMock
+  getSessionToken: getSessionTokenMock,
+  directusRequest: directusRequestMock
+}))
+
+// Password Recovery for Invited Players: resolveAuthenticatedAccount now
+// checks a THIRD session kind first, ahead of the Eldra-OIDC and legacy
+// Directus branches below -- mocked at the boundary like every other
+// session kind here. The default below (empty token) is what makes every
+// EXISTING test keep passing unchanged -- "no local-session cookie
+// present."
+vi.mock('../../../server/utils/local-sessions', () => ({
+  getLocalSessionToken: getLocalSessionTokenMock,
+  resolveLocalSession: resolveLocalSessionMock,
+  refreshLocalSessionCredential: refreshLocalSessionCredentialMock
 }))
 
 vi.mock('../../../server/utils/world-memberships', () => ({
@@ -84,9 +105,15 @@ import {
 } from '../../../server/utils/authorization'
 import type { WorldMembershipRecord } from '../../../server/utils/world-memberships'
 
-// resolvePrincipal only ever threads its `event` argument through to the
-// (mocked) getSessionToken/fetchDirectusMe -- it never reads anything off
-// it directly, so an empty object stands in for a real H3Event here.
+// resolvePrincipal only ever threads its `event` argument through to
+// (mocked) getSessionToken/fetchDirectusMe/getEldraSessionToken/
+// getLocalSessionToken -- it never reads anything off it directly, so an
+// empty object stands in for a real H3Event here. This relies on EVERY
+// cookie-reading call resolveAuthenticatedAccount makes being mocked at
+// the module boundary (directus.ts, eldra-sessions.ts, local-sessions.ts)
+// -- an unmocked one would call h3's real getCookie against this fake
+// event and throw, which is exactly what happened when the local-session
+// branch was added without its own mock here.
 const fakeEvent = {} as any
 
 // Directus wraps every /users/me response in a `{ data: {...} }` envelope
@@ -175,6 +202,7 @@ const ELDRA_ACCOUNT_ID = 'eldra-account-0001'
 beforeEach(() => {
   fetchDirectusMeMock.mockReset()
   getSessionTokenMock.mockReset()
+  directusRequestMock.mockReset()
   listMembershipsForAccountMock.mockReset()
   resolveAccountForIdentityMock.mockReset()
   getAccountByIdMock.mockReset()
@@ -182,6 +210,9 @@ beforeEach(() => {
   listPlatformGrantsMock.mockReset()
   getEldraSessionTokenMock.mockReset()
   resolveEldraSessionMock.mockReset()
+  getLocalSessionTokenMock.mockReset()
+  resolveLocalSessionMock.mockReset()
+  refreshLocalSessionCredentialMock.mockReset()
 
   listMembershipsForAccountMock.mockResolvedValue([]) // no memberships, unless a test overrides it
   resolveAccountForIdentityMock.mockResolvedValue({
@@ -195,6 +226,11 @@ beforeEach(() => {
   // Directus-session test and must fall through to that branch exactly
   // as before OIDC existed.
   getEldraSessionTokenMock.mockReturnValue('')
+  // No local-session cookie by default, for the identical reason --
+  // Password Recovery for Invited Players added this as the FIRST branch
+  // resolveAuthenticatedAccount checks, so every EXISTING test (Directus
+  // or OIDC) must fall through it exactly as before this feature existed.
+  getLocalSessionTokenMock.mockReturnValue('')
 })
 
 describe('resolvePrincipal', () => {

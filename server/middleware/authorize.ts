@@ -51,7 +51,13 @@ export const PUBLIC_API_ROUTES = new Set([
   '/api/auth/me',
   '/api/auth/oidc/config',
   '/api/auth/oidc/login',
-  '/api/auth/oidc/callback'
+  '/api/auth/oidc/callback',
+  // Password Recovery for Invited Players: a visitor who has forgotten
+  // their password is, by definition, not signed in -- both must be
+  // reachable with no session. config exposes only a boolean (whether to
+  // show the login page's link), never anything account-specific.
+  '/api/auth/forgot-password',
+  '/api/auth/forgot-password/config'
 ])
 
 // Nuxt/Nitro modules that register their own server routes under /api/**
@@ -82,7 +88,18 @@ const INTERNAL_API_PREFIXES = ['/api/_']
 // one generalized rule. The GM-facing invitation routes
 // (`/api/worlds/[id]/invitations/**`) are a DIFFERENT path prefix
 // entirely and stay behind deny-by-default like any other route.
-const PUBLIC_API_ROUTE_PREFIXES = ['/api/invitations/']
+//
+// Password Recovery for Invited Players adds exactly one more entry:
+// `/api/auth/reset-password/` carries the raw reset token as a path
+// SEGMENT (GET to preview, POST to confirm), the same "every token value"
+// shape /api/invitations/ already has, and for the identical reason -- a
+// visitor who clicked the emailed link has no session to present. This is
+// a NARROW, exact prefix (`/api/auth/reset-password/`, trailing slash),
+// not a loosening of /api/auth/**'s own "no prefix match" rule: every
+// OTHER path under /api/auth/ (including /api/auth/reset-password with no
+// trailing segment at all) is still governed by the exact-match Set above
+// and the dedicated test asserting no prefix match there.
+const PUBLIC_API_ROUTE_PREFIXES = ['/api/invitations/', '/api/auth/reset-password/']
 
 export function isApiRoute(pathname: string): boolean {
   return pathname.startsWith('/api/')

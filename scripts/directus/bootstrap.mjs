@@ -39,7 +39,10 @@ const SCRIPTS = [
   'alter-maps-visibility.mjs',
   'alter-map-pins-visibility.mjs',
   'alter-maps-pin-default-visibility.mjs',
-  'alter-map-pins-audience.mjs'
+  'alter-map-pins-audience.mjs',
+  'add-eldra-accounts-recovery-fields.mjs',
+  'create-eldra-local-sessions-schema.mjs',
+  'create-password-reset-tokens-schema.mjs'
 ]
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url))

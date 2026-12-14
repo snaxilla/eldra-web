@@ -44,6 +44,15 @@ const errorMessage = ref('')
 const { data: oidcConfig } = await useFetch('/api/auth/oidc/config')
 const oidcConfigured = computed(() => !!oidcConfig.value?.configured)
 
+// Password Recovery for Invited Players. `enabled` combines the real
+// feature flag AND whether outbound mail is configured (no point linking
+// to a flow that cannot deliver) -- see
+// server/api/auth/forgot-password/config.get.ts's own header: this
+// endpoint controls ONLY whether this link is shown, never a security
+// decision any route itself makes.
+const { data: passwordRecoveryConfig } = await useFetch('/api/auth/forgot-password/config')
+const passwordRecoveryEnabled = computed(() => !!passwordRecoveryConfig.value?.enabled)
+
 // Carries the SAME `?redirect=` this page already honors for the
 // Directus form through to the OIDC flow, so "sign in with your identity
 // provider" lands a visitor wherever middleware/auth.ts or admin.ts
@@ -160,6 +169,14 @@ async function submit() {
           >
             {{ loading ? 'Signing in...' : 'Sign In' }}
           </button>
+
+          <NuxtLink
+            v-if="passwordRecoveryEnabled"
+            to="/forgot-password"
+            class="block text-center text-sm text-slate-400 hover:text-slate-200"
+          >
+            Forgot password?
+          </NuxtLink>
         </form>
 
         <!-- Shown only when an OIDC provider (e.g. Authentik, Zitadel --

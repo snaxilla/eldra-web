@@ -11,6 +11,8 @@ import {
   worldArticleAudienceFromStored,
   worldArticleAudienceToStored
 } from '~/lib/eldra/world-article-audience'
+import type { AudienceMember } from '~/lib/eldra/audience'
+import AudienceMemberPicker from '~/components/AudienceMemberPicker.vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 import {
@@ -259,19 +261,33 @@ const canEditPageSettings = computed(() => canEditWorldSettings(world.value?.cap
 // checklist ONLY when eligible to manage it at all, since GET /api/
 // worlds/:id/members itself 403s for anyone who is not Owner/GM.
 const canManageRestrictedBlockAudience = computed(() => canManageArticleAudience(world.value?.capabilities))
-const worldMembersForArticleAudience = ref<any[]>([])
+const worldMembersForArticleAudience = ref<AudienceMember[]>([])
+const worldMembersForArticleAudiencePending = ref(false)
+// A roster load failure only ever empties this roster -- never
+// articleAudienceDraft.accountIds or a Restricted Block's own stored
+// accountIds, both of which come from the entity/article data itself, not
+// from this fetch. Surfaced to AudienceMemberPicker as loadError.
+const worldMembersForArticleAudienceError = ref('')
 
 async function loadWorldMembersForArticleAudience() {
   if (!canManageRestrictedBlockAudience.value) {
     worldMembersForArticleAudience.value = []
+    worldMembersForArticleAudienceError.value = ''
     return
   }
 
+  worldMembersForArticleAudiencePending.value = true
+  worldMembersForArticleAudienceError.value = ''
   try {
     const response: any = await $fetch(`/api/worlds/${worldId.value}/members`)
     worldMembersForArticleAudience.value = Array.isArray(response?.members) ? response.members : []
-  } catch {
+  } catch (error) {
     worldMembersForArticleAudience.value = []
+    const data = (error as { data?: { statusMessage?: string; message?: string } } | null)?.data
+    worldMembersForArticleAudienceError.value =
+      data?.statusMessage || data?.message || (error as Error)?.message || 'Failed to load world members.'
+  } finally {
+    worldMembersForArticleAudiencePending.value = false
   }
 }
 
@@ -908,12 +924,9 @@ function setArticleAudienceMode(mode: string) {
     : { mode }
 }
 
-function toggleArticleAudienceMember(accountId: string, checked: boolean) {
+function setArticleAudienceSelection(accountIds: string[]) {
   if (!canManageWorldArticleAudience.value) return
-  const current = new Set(articleAudienceDraft.value.accountIds || [])
-  if (checked) current.add(accountId)
-  else current.delete(accountId)
-  articleAudienceDraft.value = { mode: 'specific-players', accountIds: Array.from(current) }
+  articleAudienceDraft.value = { mode: 'specific-players', accountIds }
 }
 
 
@@ -1833,22 +1846,16 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
 
           <div
             v-if="articleAudienceDraft.mode === 'specific-players'"
-            class="flex w-full flex-wrap items-center gap-2 rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.54)] px-3 py-1.5"
+            class="w-full rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.54)] px-3 py-2"
           >
-            <label
-              v-for="member in worldMembersForArticleAudience"
-              :key="member.accountId"
-              class="flex items-center gap-1 text-xs text-[#f5e7bd]"
-            >
-              <input
-                type="checkbox"
-                :checked="(articleAudienceDraft.accountIds || []).includes(member.accountId)"
-                @change="toggleArticleAudienceMember(member.accountId, ($event.target as HTMLInputElement).checked)"
-              >
-              {{ member.displayName }}
-            </label>
-
-            <span v-if="!worldMembersForArticleAudience?.length" class="text-xs text-[#9f9278]">No other world members yet.</span>
+            <AudienceMemberPicker
+              id-prefix="article-audience"
+              :members="worldMembersForArticleAudience"
+              :selected-account-ids="articleAudienceDraft.accountIds || []"
+              :loading="worldMembersForArticleAudiencePending"
+              :load-error="worldMembersForArticleAudienceError"
+              @update:selected-account-ids="setArticleAudienceSelection"
+            />
           </div>
         </div>
 
@@ -1962,6 +1969,8 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
                 :article-theme="normalizedArticleTheme(articleThemeDraft)"
                 :can-manage-restricted-block-audience="canManageRestrictedBlockAudience"
                 :world-members="worldMembersForArticleAudience"
+                :world-members-pending="worldMembersForArticleAudiencePending"
+                :world-members-error="worldMembersForArticleAudienceError"
               />
 
 <section

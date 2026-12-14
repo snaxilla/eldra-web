@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import MapPinEditorHeader from '~/components/world/map/MapPinEditorHeader.vue'
-import type { Audience } from '~/lib/eldra/audience'
-
-type AudienceMember = { accountId: string; displayName: string; role: string }
+import AudienceMemberPicker from '~/components/AudienceMemberPicker.vue'
+import type { Audience, AudienceMember } from '~/lib/eldra/audience'
 
 const props = defineProps<{
   open: boolean
@@ -37,6 +36,12 @@ const props = defineProps<{
   // the same roster GET /api/worlds/:id/members already returns (see
   // AdminMembersPanel.vue). Owner/GM only, fetched by the parent page.
   worldMembers?: AudienceMember[]
+  // Audience Picker UX pass -- distinguishes "still loading" / "failed to
+  // load" from a genuine empty roster, passed straight through to
+  // AudienceMemberPicker. Never affects `audience`/`specificPlayerAccountIds`
+  // itself -- a roster load failure only ever empties `worldMembers`.
+  worldMembersPending?: boolean
+  worldMembersError?: string
 }>()
 
 const emit = defineEmits<{
@@ -63,14 +68,6 @@ const emit = defineEmits<{
 const specificPlayerAccountIds = computed<string[]>(() =>
   props.audience?.mode === 'specific-players' ? [...props.audience.accountIds] : []
 )
-
-function toggleSpecificPlayer(accountId: string, checked: boolean) {
-  const current = specificPlayerAccountIds.value
-  const next = checked
-    ? Array.from(new Set([...current, accountId]))
-    : current.filter((id) => id !== accountId)
-  emit('set-audience', { mode: 'specific-players', accountIds: next })
-}
 
 const PIN_TYPE_OPTIONS = [
   { label: 'Location', value: 'location' },
@@ -412,29 +409,16 @@ const ICON_OPTIONS = [
 
             <div
               v-if="audience?.mode === 'specific-players'"
-              class="mt-3 space-y-1.5 border border-eldra-accent/18 bg-eldra-panel/40 px-3 py-2.5"
+              class="mt-3 border border-eldra-accent/18 bg-eldra-panel/40 px-3 py-2.5"
             >
-              <p class="text-xs text-eldra-text-faint">
-                Visible only to the members checked below (and the GM). Check or uncheck to add or remove someone at any time.
-              </p>
-
-              <label
-                v-for="member in worldMembers"
-                :key="member.accountId"
-                class="flex items-center gap-2 py-0.5 text-xs text-eldra-text-soft"
-              >
-                <input
-                  type="checkbox"
-                  class="h-3.5 w-3.5 rounded border-white/10 bg-eldra-panel/72"
-                  :checked="specificPlayerAccountIds.includes(member.accountId)"
-                  @change="toggleSpecificPlayer(member.accountId, ($event.target as HTMLInputElement).checked)"
-                >
-                <span>{{ member.displayName }} <span class="text-eldra-text-faint">({{ member.role }})</span></span>
-              </label>
-
-              <p v-if="!worldMembers?.length" class="text-xs text-eldra-text-faint">
-                No other members in this world yet.
-              </p>
+              <AudienceMemberPicker
+                id-prefix="pin-audience"
+                :members="worldMembers || []"
+                :selected-account-ids="specificPlayerAccountIds"
+                :loading="worldMembersPending"
+                :load-error="worldMembersError"
+                @update:selected-account-ids="(ids) => emit('set-audience', { mode: 'specific-players', accountIds: ids })"
+              />
             </div>
 
             <p class="mt-2 text-xs leading-5 text-eldra-text-faint">

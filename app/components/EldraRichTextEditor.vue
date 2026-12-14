@@ -11,6 +11,7 @@ import { Color } from '@tiptap/extension-color'
 import { TextStyle } from '@tiptap/extension-text-style'
 import Image from '@tiptap/extension-image'
 import WorldMediaPicker from '~/components/world/WorldMediaPicker.vue'
+import AudienceMemberPicker from '~/components/AudienceMemberPicker.vue'
 import Placeholder from '@tiptap/extension-placeholder'
 import {
   RESTRICTED_BLOCK_ACCOUNT_IDS_ATTR,
@@ -18,8 +19,7 @@ import {
   RESTRICTED_BLOCK_MODE_ATTR,
   type RestrictedBlockAudienceMode
 } from '~/lib/eldra/restricted-block'
-
-type AudienceMember = { accountId: string; displayName: string; role: string }
+import type { AudienceMember } from '~/lib/eldra/audience'
 
 type MentionEntity = {
   id: string | number
@@ -172,11 +172,19 @@ const props = withDefaults(defineProps<{
   // editor at all.
   canManageRestrictedBlockAudience?: boolean
   worldMembers?: AudienceMember[]
+  // Audience Picker UX pass -- distinguishes "still loading" / "failed to
+  // load" from a genuine empty roster, passed straight through to
+  // AudienceMemberPicker. Never affects a Restricted Block's own stored
+  // accountIds -- a roster load failure only ever empties `worldMembers`.
+  worldMembersPending?: boolean
+  worldMembersError?: string
 }>(), {
   worldId: '',
   articleTheme: 'codex',
   canManageRestrictedBlockAudience: false,
-  worldMembers: () => []
+  worldMembers: () => [],
+  worldMembersPending: false,
+  worldMembersError: ''
 })
 
 const emit = defineEmits<{
@@ -646,15 +654,9 @@ function setRestrictedBlockMode(mode: RestrictedBlockAudienceMode) {
   editor.value.commands.updateAttributes('restrictedBlock', { audienceMode: mode, accountIds })
 }
 
-function toggleRestrictedBlockMember(accountId: string, checked: boolean) {
+function setRestrictedBlockSelection(accountIds: string[]) {
   if (!editor.value?.isActive('restrictedBlock')) return
-
-  const current = restrictedBlockAttrs().accountIds
-  const next = checked
-    ? Array.from(new Set([...current, accountId]))
-    : current.filter((id) => id !== accountId)
-
-  editor.value.commands.updateAttributes('restrictedBlock', { audienceMode: 'specific-players', accountIds: next })
+  editor.value.commands.updateAttributes('restrictedBlock', { audienceMode: 'specific-players', accountIds })
 }
 
 // No generic "delete the active node" command exists in Tiptap core --
@@ -909,25 +911,19 @@ function buttonClass(name?: string, attrs?: Record<string, any>) {
 
           <div
             v-if="restrictedBlockAttrs().audienceMode === 'specific-players'"
-            class="flex flex-wrap items-center gap-2 rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.54)] px-3 py-1.5"
+            class="w-full max-w-xs rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.54)] px-3 py-2"
             @mousedown.stop
             @pointerdown.stop
             @click.stop
           >
-            <label
-              v-for="member in worldMembers"
-              :key="member.accountId"
-              class="flex items-center gap-1 text-xs text-[#f5e7bd]"
-            >
-              <input
-                type="checkbox"
-                :checked="restrictedBlockAttrs().accountIds.includes(member.accountId)"
-                @change="toggleRestrictedBlockMember(member.accountId, ($event.target as HTMLInputElement).checked)"
-              >
-              {{ member.displayName }}
-            </label>
-
-            <span v-if="!worldMembers?.length" class="text-xs text-[#9f9278]">No other world members yet.</span>
+            <AudienceMemberPicker
+              id-prefix="restricted-block-audience"
+              :members="worldMembers"
+              :selected-account-ids="restrictedBlockAttrs().accountIds"
+              :loading="worldMembersPending"
+              :load-error="worldMembersError"
+              @update:selected-account-ids="setRestrictedBlockSelection"
+            />
           </div>
 
           <button type="button" :class="buttonClass()" @click="removeRestrictedBlock">Remove</button>

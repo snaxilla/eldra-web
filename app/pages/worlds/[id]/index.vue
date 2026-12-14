@@ -27,7 +27,7 @@ import MapEmptyState from '~/components/world/map/MapEmptyState.vue'
 import { canEditWorldMaps, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
 import { useWorldMapVisibilityStream, type MapVisibilityStreamEvent } from '~/composables/useWorldMapVisibilityStream'
 import { resolveMapVisibilityRefetchPlan } from '~/lib/eldra/map-visibility-refetch'
-import type { Audience } from '~/lib/eldra/audience'
+import type { Audience, AudienceMember } from '~/lib/eldra/audience'
 import { audienceFromPinRow, audienceToPinRow } from '~/lib/eldra/map-pin-audience'
 import type { LayerObject, SceneModel } from '~/lib/eldra/scene'
 
@@ -187,17 +187,29 @@ await loadMaps()
 // canManageVisibility -- the same Owner/GM-only check this pass's own
 // pin-visibility write route enforces -- so a Player/Worldbuilder
 // session never even attempts a call that route would 403 on anyway.
-const worldMembersForAudience = ref<Array<{ accountId: string; displayName: string; role: string }>>([])
+const worldMembersForAudience = ref<AudienceMember[]>([])
+const worldMembersForAudiencePending = ref(false)
+// A roster load failure only ever empties the ROSTER (the picker's own
+// candidate list) -- never editingPin's stored audience/accountIds, which
+// come from the pin row itself and are untouched by this fetch. Surfaced
+// to AudienceMemberPicker as loadError so "failed to load" reads
+// differently from the genuine "no other eligible members" empty state.
+const worldMembersForAudienceError = ref('')
 
 async function loadWorldMembersForAudience() {
   if (!canManageVisibility.value) return
+  worldMembersForAudiencePending.value = true
+  worldMembersForAudienceError.value = ''
   try {
-    const response = await $fetch<{ members: Array<{ accountId: string; displayName: string; role: string }> }>(
-      `/api/worlds/${worldId.value}/members`
-    )
+    const response = await $fetch<{ members: AudienceMember[] }>(`/api/worlds/${worldId.value}/members`)
     worldMembersForAudience.value = response.members || []
-  } catch {
+  } catch (error) {
     worldMembersForAudience.value = []
+    const data = (error as { data?: { statusMessage?: string; message?: string } } | null)?.data
+    worldMembersForAudienceError.value =
+      data?.statusMessage || data?.message || (error as Error)?.message || 'Failed to load world members.'
+  } finally {
+    worldMembersForAudiencePending.value = false
   }
 }
 
@@ -1915,6 +1927,8 @@ watch(pendingSearchSelection, async (selection) => {
       :can-manage-visibility="canManageVisibility"
       :audience="editingPin ? effectivePinAudience(editingPin) : { mode: 'inherit' }"
       :world-members="worldMembersForAudience"
+      :world-members-pending="worldMembersForAudiencePending"
+      :world-members-error="worldMembersForAudienceError"
       @close="closePinEditor"
       @save="savePin"
       @create-article="createArticleFromPin"

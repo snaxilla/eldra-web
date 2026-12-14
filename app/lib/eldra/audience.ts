@@ -64,3 +64,19 @@ export function isAudienceMember(audience: Audience, accountId: string | null): 
       return accountId != null && audience.accountIds.includes(accountId)
   }
 }
+
+// Audience Picker UX pass -- the roster shape `GET /api/worlds/:id/members`
+// returns, as consumed by every "Specific Players" editor (MapPinEditor.vue,
+// the whole-article audience editor, EldraRichTextEditor.vue's Restricted
+// Block). Previously redeclared independently (and inconsistently -- one
+// copy, one inline `any[]`) at each of those three call sites; centralized
+// here since it is this file's own `Audience`/`isAudienceMember` that gives
+// `role` its meaning (`'owner' | 'gm' | 'worldbuilder' | 'player' |
+// 'observer'`, per server/utils/world-memberships.ts's `WorldMembershipRole`
+// -- not re-imported here to keep this app-layer file free of a server/
+// import, since the shape, not the exact union, is all a picker needs).
+export type AudienceMember = {
+  accountId: string
+  displayName: string
+  role: string
+}

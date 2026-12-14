@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import WorldSearchControl from '~/components/world/WorldSearchControl.vue'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
+import { useAuth } from '~/composables/useAuth'
 
 const props = defineProps<{
   world: any
@@ -54,6 +55,50 @@ const showPins = useState<boolean>('world-map-show-pins', () => true)
 
 const worldId = computed(() => String(props.world?.id || ''))
 
+// Player world navigation cleanup -- Game Admin, Media Gallery, and
+// Importer are hidden from Players by mirroring each destination's OWN
+// real access rule, never a new one invented for the sidebar:
+//
+// - Game Admin (`/worlds/:id/admin`) is gated by the global `admin`
+//   route middleware (app/middleware/admin.ts), which checks Eldra
+//   PLATFORM admin status (`useAuth().isAdmin`), not any World-scoped
+//   role -- a pre-existing gap from before the per-World capability
+//   model existed (see git history: `fix(admin): protect world admin
+//   with middleware`, Aug 2026, predates World capabilities entirely).
+//   Mirroring it here, rather than a World capability that LOOKS more
+//   "correct" (e.g. `world.settings.edit`), is deliberate: showing the
+//   link to a World Owner/GM who is not separately a platform admin
+//   would be a link that 404s/redirects for them when clicked, exactly
+//   the "menu item that doesn't match the real page" bug this task
+//   exists to avoid. See this task's Final Report for the fuller
+//   writeup of this discrepancy.
+// - Media Gallery (`/worlds/:id/media`) has no client route middleware
+//   at all; every one of its own API calls (server/api/worlds/[id]/
+//   media*.ts) is gated server-side on `world.entity.edit` (Owner/GM/
+//   Worldbuilder -- confirmed across media.get, upload.post,
+//   delete-batch.post, folders*, usage*, [fileId]/*). Re-derived here
+//   from `world.capabilities` rather than reusing the `canBuild` prop,
+//   even though they resolve to the same capability today -- `canBuild`
+//   is documented as Build-mode-specific and the two could legitimately
+//   diverge later; this computed is named for what it actually gates.
+// - Importer (`/worlds/:id/importer`) has no client route middleware
+//   either; its consequential action (every `server/api/import/save/
+//   5etools/*.post.ts` route) is gated server-side on
+//   `world.content.bind_pack` (Owner/GM only -- absent from
+//   WORLDBUILDER_CAPABILITIES). The preview/label-lookup routes it also
+//   calls have no auth check of their own at all (a separate,
+//   pre-existing gap, out of scope here), but they expose no World data
+//   and nothing is saved without this capability.
+const { isAdmin } = useAuth()
+
+function hasWorldCapability(capability: string): boolean {
+  return Array.isArray(props.world?.capabilities) && props.world.capabilities.includes(capability)
+}
+
+const canSeeGameAdmin = computed(() => isAdmin.value)
+const canSeeMediaGallery = computed(() => hasWorldCapability('world.entity.edit'))
+const canSeeImporter = computed(() => hasWorldCapability('world.content.bind_pack'))
+
 // World-first sidebar header + custom World banner pass. `world.banner_image_url`
 // (server/api/worlds/[id]/index.get.ts) is the ORIGINAL asset URL -- never
 // rendered directly (per the task's own "no new transform preset, don't
@@ -68,7 +113,7 @@ const bannerImageUrl = computed(() => {
 const navItems = computed(() => [
   { label: 'World Map', icon: 'i-lucide-map', to: `/worlds/${worldId.value}` },
   { label: 'Overview', icon: 'i-lucide-file-text', to: `/worlds/${worldId.value}/overview` },
-  { label: 'Game Admin', icon: 'i-lucide-crown', to: `/worlds/${worldId.value}/admin` },
+  ...(canSeeGameAdmin.value ? [{ label: 'Game Admin', icon: 'i-lucide-crown', to: `/worlds/${worldId.value}/admin` }] : []),
   { label: 'Characters', icon: 'i-lucide-users', to: `/worlds/${worldId.value}/characters` },
   { label: 'Locations', icon: 'i-lucide-map-pin', to: `/worlds/${worldId.value}/locations` },
   { label: 'Spells', icon: 'i-lucide-sparkles', to: `/worlds/${worldId.value}/spells` },
@@ -79,9 +124,8 @@ const navItems = computed(() => [
     { label: 'Feats', icon: 'i-lucide-badge-plus', to: `/worlds/${worldId.value}/feats` },
   { label: 'Maps', icon: 'i-lucide-map', to: `/worlds/${worldId.value}/maps` },
   { label: 'Timelines', icon: 'i-lucide-git-commit-horizontal', to: `/worlds/${worldId.value}/timelines` },
-  { label: 'Media Gallery', icon: 'i-lucide-images', to: `/worlds/${worldId.value}/media` },
-  { label: 'Other', icon: 'i-lucide-folder', to: `/worlds/${worldId.value}/other` },
-  { label: 'Importer', icon: 'i-lucide-download', to: `/worlds/${worldId.value}/importer` },
+  ...(canSeeMediaGallery.value ? [{ label: 'Media Gallery', icon: 'i-lucide-images', to: `/worlds/${worldId.value}/media` }] : []),
+  ...(canSeeImporter.value ? [{ label: 'Importer', icon: 'i-lucide-download', to: `/worlds/${worldId.value}/importer` }] : []),
 ])
 </script>
 

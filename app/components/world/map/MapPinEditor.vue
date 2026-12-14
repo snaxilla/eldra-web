@@ -9,6 +9,7 @@ import {
   findMapPinOption,
   isBlankMapPinOptionLabel,
   resolveMapPinTypeLabel,
+  type MapPinMarkerStyleOption,
   type MapPinSettings
 } from '~/lib/eldra/map-pin-styles'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
@@ -149,12 +150,29 @@ const colorOptions = computed(() => {
   return [...active, existing ?? { id: currentId, label: currentId, hex: currentId }]
 })
 
+// Custom Marker Artwork pass -- `editingPin.icon` stores the Marker
+// STYLE's id, never the glyph key directly (see markerStyleOptions'
+// own comment on this exact field just above) -- resolving the matching
+// style here, once, is what lets the preview correctly draw a custom
+// style's artwork (or its OWN fallback icon, which is not always the
+// same as the raw stored id -- a true custom style has id !== icon).
+// This also fixes a latent gap the live preview had before this pass:
+// it previously passed the raw style id straight through as if it were
+// already a glyph key, which only ever rendered correctly for a DEFAULT
+// style (where id === icon by construction -- see map-pin-styles.ts's
+// own DEFAULT_MARKER_STYLE_OPTIONS comment).
+const currentMarkerStyle = computed(() => findMapPinOption(settings.value.markerStyles, props.editingPin?.icon))
+
 // Live combined preview -- same rendering path as the map itself
 // (WorldMapLeaflet.client.vue's makePinHtml also calls buildMapPinSvgMarkup).
-const livePreviewMarkup = computed(() => buildMapPinSvgMarkup(props.editingPin?.color, props.editingPin?.icon))
+const livePreviewMarkup = computed(() => buildMapPinSvgMarkup(
+  props.editingPin?.color,
+  currentMarkerStyle.value?.icon ?? props.editingPin?.icon,
+  { artworkFileId: currentMarkerStyle.value?.artworkFileId }
+))
 
-function markerSwatchMarkup(icon: string): string {
-  return buildMapPinSvgMarkup(props.editingPin?.color, icon)
+function markerSwatchMarkup(option: MapPinMarkerStyleOption): string {
+  return buildMapPinSvgMarkup(props.editingPin?.color, option.icon, { artworkFileId: option.artworkFileId })
 }
 
 // "Add Type…" inline form. Opening/canceling never touches editingPin --
@@ -354,7 +372,7 @@ watch(
                   @click="editingPin.icon = opt.id"
                 >
                   <!-- eslint-disable-next-line vue/no-v-html -- developer-authored catalog SVG only, never user input (see map-pin-icon-catalog.ts's own header) -->
-                  <span class="h-6 w-5 shrink-0" v-html="markerSwatchMarkup(opt.icon)" />
+                  <span class="h-6 w-5 shrink-0" v-html="markerSwatchMarkup(opt)" />
                   <span class="text-xs">{{ opt.label }}</span>
                 </button>
               </div>

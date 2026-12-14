@@ -453,6 +453,55 @@ describe('checkFileUsage -- maps, image overlays, pins (maps.world, not maps.wor
   })
 })
 
+describe('checkFileUsage -- Custom Marker Artwork (world_map_pin_settings.marker_styles)', () => {
+  it('finds artworkFileId referenced by a Marker Style, reported in-use and not protected', async () => {
+    mockDirectus({
+      '/items/world_map_pin_settings': {
+        data: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Custom Banner', icon: 'flag', artworkFileId: FILE_ID }] }]
+      }
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.places).toEqual([
+      { surface: 'map-pin-marker-style', recordId: 'settings-1', label: 'Used by a Marker Style (World Pin Catalog)', protected: false, kind: 'current' }
+    ])
+    expect(result.status).toBe('in-use')
+  })
+
+  it('does not match a Marker Style with no artworkFileId, or one referencing a different file', async () => {
+    mockDirectus({
+      '/items/world_map_pin_settings': {
+        data: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Castle', icon: 'castle' }, { id: 'style-2', label: 'Other', icon: 'tower', artworkFileId: 'different-file' }] }]
+      }
+    })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.places).toEqual([])
+    expect(result.status).toBe('none')
+  })
+
+  it('a 403 on /items/world_map_pin_settings reports unknown, naming the surface', async () => {
+    const forbidden = Object.assign(new Error('forbidden'), { statusCode: 403 })
+    mockDirectus({ '/items/world_map_pin_settings': forbidden })
+
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, GM)
+    expect(result.status).toBe('unknown')
+    expect(result.diagnostics?.failedSurfaces).toContain('Map Pin Marker Styles')
+  })
+
+  it('a Protected caller still gets protected: false -- Marker Style catalog contents are already readable by any World member', async () => {
+    mockDirectus({
+      '/items/world_map_pin_settings': {
+        data: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Custom Banner', icon: 'flag', artworkFileId: FILE_ID }] }]
+      }
+    })
+
+    const player = principal('player-1', { [WORLD_ID]: ['world.read'] })
+    const result = await checkFileUsage(WORLD_ID, FILE_ID, player)
+    expect(result.places[0]?.protected).toBe(false)
+  })
+})
+
 describe('checkFileUsage -- timeline events (eras scoped by slug prefix, not world_id)', () => {
   it('finds the structured imageFileId inside the eldra:event-meta comment', async () => {
     mockDirectus({

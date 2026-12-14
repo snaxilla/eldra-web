@@ -14,6 +14,13 @@ type Pin = {
   color?: string | null
   pinType?: string | null
   icon?: string | null
+  // Custom Marker Artwork pass -- the ONE deliberate, explicitly-requested
+  // exception to "never change renderer contracts unless explicitly
+  // requested" (CLAUDE.md); see index.vue's own visiblePins comment for
+  // why. A Directus file id (never a URL/markup), resolved to a
+  // derivative URL by buildMapPinSvgMarkup/buildMapPinArtworkUrl below --
+  // this renderer still never learns about Marker Styles or option ids.
+  artworkFileId?: string | null
 }
 
 // Rendering-quality defaults for every line-based Scene Graph object
@@ -314,6 +321,12 @@ const resolvedPins = computed<Pin[]>(() => {
           color: object.style?.color ?? null,
           pinType: object.properties?.pinType ?? null,
           icon: object.style?.icon ?? null,
+          // Custom Marker Artwork pass -- this IS the renderer's actual
+          // live input (index.vue's pinLayerObjects/scene.layers watch),
+          // not the `props.pins`/`pinsLayer?.data?.pins` fallback
+          // branches below, which CLAUDE.md's own Technical Debt section
+          // already documents as unreachable from the current caller.
+          artworkFileId: object.style?.artworkFileId ?? null,
         }
       })
   }
@@ -508,7 +521,7 @@ function snapTargetToCoords(target: RoadSnapTarget) {
 // Style/Color option id into those happens upstream, in the World Map
 // page's `visiblePins` computed, not here.
 function makePinHtml(pin: Pin, selected: boolean, width: number, height: number) {
-  const markup = buildMapPinSvgMarkup(pin.color, pin.icon, { selected })
+  const markup = buildMapPinSvgMarkup(pin.color, pin.icon, { selected, artworkFileId: pin.artworkFileId })
 
   return `
     <div style="

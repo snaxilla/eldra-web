@@ -47,8 +47,8 @@ function illegalTransformBody() {
 }
 
 describe('THUMBNAIL_PRESETS', () => {
-  it('defines exactly the card preset', () => {
-    expect(Object.keys(THUMBNAIL_PRESETS)).toEqual(['card'])
+  it('defines exactly card and pin-icon', () => {
+    expect(Object.keys(THUMBNAIL_PRESETS)).toEqual(['card', 'pin-icon'])
   })
 })
 
@@ -162,6 +162,29 @@ describe('fetchPresetAsset', () => {
     await expect(
       fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-missing', presetKey: 'card' })
     ).rejects.toMatchObject({ statusCode: 404 })
+  })
+
+  // Custom Marker Artwork pass -- the SAME fileId, falling back for BOTH
+  // presets, must not have one preset's cached bytes leak into the
+  // other's response. Regression guard for the exact bug a shared,
+  // preset-unaware cache key would reintroduce.
+  it('caches card and pin-icon fallback derivatives of the same fileId independently, each at its own preset size', async () => {
+    const original = await tinyPngBuffer()
+
+    fetchMock
+      .mockResolvedValueOnce({ ok: false, status: 400, text: async () => JSON.stringify(illegalTransformBody()) })
+      .mockResolvedValueOnce({ ok: true, body: new Response(original).body })
+      .mockResolvedValueOnce({ ok: false, status: 400, text: async () => JSON.stringify(illegalTransformBody()) })
+      .mockResolvedValueOnce({ ok: true, body: new Response(original).body })
+
+    const cardResult = await fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-shared', presetKey: 'card' })
+    const pinIconResult = await fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-shared', presetKey: 'pin-icon' })
+
+    expect(cardResult.kind).toBe('fallback')
+    expect(pinIconResult.kind).toBe('fallback')
+    // Both fetched the original independently -- neither served the
+    // other's cached buffer back for a different preset.
+    expect(fetchMock).toHaveBeenCalledTimes(4)
   })
 
   it('maps thumbnail-generation overload to a 503, never hanging or falling back to the original', async () => {

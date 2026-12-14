@@ -212,3 +212,77 @@ describe('saveMapPinSettings', () => {
     expect(rows).toHaveLength(0)
   })
 })
+
+// Custom Marker Artwork pass -- `artworkFileId` ownership validation.
+// Uses its own mock (rather than createFakeDirectusStore, whose own
+// assertion locks every call to `/items/world_map_pin_settings`) since
+// this is the one path that ALSO queries `/files` -- see
+// verifyFilesBelongToWorld in server/utils/media-usage.ts, reused rather
+// than reimplemented here.
+describe('saveMapPinSettings -- artworkFileId ownership validation', () => {
+  function mockDirectusWithFiles(options: { rows?: FakeRow[]; worldFileIds?: string[] } = {}) {
+    const rows: FakeRow[] = (options.rows ?? []).map((row) => ({ ...row }))
+    let nextId = 100
+
+    directusServiceRequestMock.mockImplementation(async (path: string, init: any = {}) => {
+      const method = init.method || 'GET'
+
+      if (path === '/files') {
+        const requested = (init.query?.filter?.id?._in ?? []) as string[]
+        const owned = requested.filter((id) => (options.worldFileIds ?? []).includes(id))
+        return { data: owned.map((id) => ({ id })) }
+      }
+
+      expect(path.startsWith('/items/world_map_pin_settings')).toBe(true)
+
+      if (method === 'GET') {
+        const worldId = init.query?.filter?.world_id?._eq
+        return { data: rows.filter((row) => row.world_id === worldId) }
+      }
+      if (method === 'POST') {
+        const row = { id: nextId++, ...init.body }
+        rows.push(row)
+        return { data: row }
+      }
+      if (method === 'PATCH') {
+        const id = Number(path.split('/').pop())
+        const row = rows.find((candidate) => candidate.id === id)
+        Object.assign(row!, init.body)
+        return { data: row }
+      }
+      throw new Error(`unexpected ${method} ${path}`)
+    })
+
+    return rows
+  }
+
+  it('accepts a Marker Style artworkFileId that belongs to this World', async () => {
+    mockDirectusWithFiles({ worldFileIds: ['media-1'] })
+
+    const styles = DEFAULT_MAP_PIN_SETTINGS.markerStyles.map((o, i) => (i === 0 ? { ...o, artworkFileId: 'media-1' } : o))
+    const saved = await saveMapPinSettings('7', { markerStyles: styles })
+
+    expect(saved.markerStyles[0]!.artworkFileId).toBe('media-1')
+  })
+
+  it('rejects a Marker Style artworkFileId that does not belong to this World, and persists nothing', async () => {
+    const rows = mockDirectusWithFiles({ worldFileIds: [] })
+
+    const styles = DEFAULT_MAP_PIN_SETTINGS.markerStyles.map((o, i) => (i === 0 ? { ...o, artworkFileId: 'someone-elses-file' } : o))
+    await expect(saveMapPinSettings('7', { markerStyles: styles })).rejects.toMatchObject({ statusCode: 400 })
+
+    expect(rows).toHaveLength(0)
+  })
+
+  it('never queries /files when no markerStyles patch is present', async () => {
+    mockDirectusWithFiles({})
+    await saveMapPinSettings('7', { pinColors: DEFAULT_MAP_PIN_SETTINGS.pinColors })
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files', expect.anything())
+  })
+
+  it('never queries /files when every markerStyle in the patch has no artworkFileId', async () => {
+    mockDirectusWithFiles({})
+    await saveMapPinSettings('7', { markerStyles: DEFAULT_MAP_PIN_SETTINGS.markerStyles })
+    expect(directusServiceRequestMock).not.toHaveBeenCalledWith('/files', expect.anything())
+  })
+})

@@ -34,11 +34,19 @@ import {
 } from './media-thumbnails'
 
 // A small, fixed, named set -- never an arbitrary caller-supplied
-// width/height. Today there is exactly one: the gallery/picker/map-card
-// size. A second preset (e.g. a larger "detail" size) would be a
-// one-line addition here, not a redesign.
+// width/height. `card` is the gallery/picker/map-card size; `pin-icon`
+// (Custom Marker Artwork pass) is a second, much smaller preset for a
+// Marker Style's custom artwork -- the map pin's own inner glyph area
+// never renders larger than a few dozen CSS pixels even at max zoom on a
+// retina display (see WorldMapLeaflet.client.vue's PIN_ZOOM_TUNING), so
+// 128x128 is generous headroom for sharpness without fetching anything
+// close to a full-size original for every marker. Both presets share the
+// same quality/transform policy (THUMBNAIL_QUALITY, fetchPresetAsset's
+// Directus-transform-then-sharp-fallback below) -- only the target
+// dimensions differ.
 export const THUMBNAIL_PRESETS: Record<string, { width: number; height: number }> = {
-  card: { width: THUMBNAIL_MAX_DIMENSION, height: THUMBNAIL_MAX_DIMENSION }
+  card: { width: THUMBNAIL_MAX_DIMENSION, height: THUMBNAIL_MAX_DIMENSION },
+  'pin-icon': { width: 128, height: 128 }
 }
 
 // Verified against Directus 11.12.0's own source
@@ -109,14 +117,23 @@ export async function fetchPresetAsset(params: {
 
   if (transformRes.status === 400 && isIllegalAssetTransformation(parsedBody)) {
     try {
-      const buffer = await getOrGenerateThumbnail(fileId, async () => {
+      // Custom Marker Artwork pass -- preset-QUALIFIED cache key, now that
+      // a second preset ('pin-icon', 128) exists alongside 'card' (640):
+      // the bare fileId alone can no longer be the key, or a 'card'
+      // request cached first would silently serve its 640x640 bytes back
+      // to a LATER 'pin-icon' request for the same file (and vice versa)
+      // -- see getOrGenerateThumbnail's own header. `preset.width` is
+      // passed as the fallback's own target dimension so the generated
+      // bytes actually match the REQUESTED preset's size, not always
+      // 'card'’s.
+      const buffer = await getOrGenerateThumbnail(`${fileId}:${presetKey}`, async () => {
         const originalRes = await fetch(`${baseUrl}/assets/${encodedId}`, { headers: authHeaders })
         if (!originalRes.ok) {
           const text = await originalRes.text()
           throw createError({ statusCode: originalRes.status, statusMessage: text || `Failed to load asset ${fileId}` })
         }
         return toNodeReadable(originalRes.body)
-      })
+      }, preset.width)
       return { kind: 'fallback', buffer, contentType: THUMBNAIL_CONTENT_TYPE }
     } catch (error) {
       if (error instanceof ThumbnailGenerationOverloadedError) {

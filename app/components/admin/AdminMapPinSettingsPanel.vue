@@ -33,6 +33,8 @@ import {
 } from '~/lib/eldra/map-pin-styles'
 import { MAP_PIN_ICON_CATALOG } from '~/lib/eldra/map-pin-icon-catalog'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
+import WorldMediaPicker from '~/components/world/WorldMediaPicker.vue'
+import type { MediaFile } from '~/composables/useMediaBrowser'
 
 const props = defineProps<{
   worldId: string | number
@@ -149,6 +151,60 @@ const filteredIconCatalog = computed(() => {
 
 function iconSwatch(icon: string): string {
   return buildMapPinSvgMarkup('#3b82f6', icon)
+}
+
+// Custom Marker Artwork pass -- the Marker Style ROW's own swatch (its
+// CURRENT resolved appearance, artwork included), distinct from
+// iconSwatch above (a plain catalog-icon preview, used only by the
+// "Change Icon" browsing grid, which never shows artwork since it is
+// choosing the FALLBACK icon, not the style's current rendering).
+function styleSwatch(option: MapPinMarkerStyleOption): string {
+  return buildMapPinSvgMarkup('#3b82f6', option.icon, { artworkFileId: option.artworkFileId })
+}
+
+// Raster formats this pipeline's own transform path reliably handles end
+// to end (Directus's live on-the-fly transform, and this app's own sharp
+// fallback for oversized sources -- both confirmed elsewhere in this
+// pass). SVG is deliberately excluded here -- not an injection risk by
+// itself (it is only ever referenced by URL inside an `<image href>`,
+// never inlined), but Directus's live transform does not meaningfully
+// resize a vector source, so a chosen SVG would not actually get a
+// correctly-sized bounded derivative the way every other format does.
+// .ico is excluded for the same practical reason: sharp/libvips has no
+// reliable built-in ICO decoder, so the sharp fallback path cannot be
+// trusted to decode one. Both are explained to the GM in the UI rather
+// than silently rejected with no reason.
+const SUPPORTED_ARTWORK_MIME_TYPES = new Set(['image/png', 'image/webp', 'image/jpeg', 'image/gif'])
+
+const artworkPickerForId = ref<string | null>(null)
+const artworkError = ref('')
+
+function openArtworkPicker(option: MapPinMarkerStyleOption) {
+  artworkError.value = ''
+  artworkPickerForId.value = option.id
+}
+
+function setMarkerStyleArtwork(optionId: string, artworkFileId: string | null) {
+  void save({
+    markerStyles: settings.value.markerStyles.map((o) => (o.id === optionId ? { ...o, artworkFileId } : o))
+  })
+}
+
+function selectArtwork(file: MediaFile) {
+  const optionId = artworkPickerForId.value
+  artworkPickerForId.value = null
+  if (!optionId) return
+
+  if (!SUPPORTED_ARTWORK_MIME_TYPES.has(String(file.type || '').toLowerCase())) {
+    artworkError.value = `"${file.title || file.filename}" is a ${file.type || 'file'} -- supported formats are PNG, WebP, JPEG, and GIF.`
+    return
+  }
+
+  setMarkerStyleArtwork(optionId, file.id)
+}
+
+function clearMarkerStyleArtwork(option: MapPinMarkerStyleOption) {
+  setMarkerStyleArtwork(option.id, null)
 }
 
 async function addMarkerStyle() {
@@ -325,8 +381,8 @@ function moveColor(index: number, direction: -1 | 1) {
                 <button type="button" class="eldra-map-control-icon h-4 w-4 disabled:opacity-30" :disabled="index === 0 || saving" @click="moveMarkerStyle(index, -1)">▲</button>
                 <button type="button" class="eldra-map-control-icon h-4 w-4 disabled:opacity-30" :disabled="index === settings.markerStyles.length - 1 || saving" @click="moveMarkerStyle(index, 1)">▼</button>
               </div>
-              <!-- eslint-disable-next-line vue/no-v-html -- developer-authored catalog SVG only, never user input -->
-              <span class="h-7 w-6 shrink-0" v-html="iconSwatch(option.icon)" />
+              <!-- eslint-disable-next-line vue/no-v-html -- developer-authored catalog SVG, plus (Custom Marker Artwork pass) at most one `<image href>` built from this style's own validated fileId via buildMapPinArtworkUrl (URL-encoded, never raw user text) -->
+              <span class="h-7 w-6 shrink-0" v-html="styleSwatch(option)" />
               <input
                 type="text"
                 :value="option.label"
@@ -343,10 +399,35 @@ function moveColor(index: number, direction: -1 | 1) {
               >
                 Change Icon
               </button>
+              <button
+                type="button"
+                class="eldra-button rounded-none px-2 py-1 text-xs"
+                :disabled="saving"
+                @click="openArtworkPicker(option)"
+              >
+                Choose from Media Gallery
+              </button>
+              <button
+                v-if="option.artworkFileId"
+                type="button"
+                class="eldra-button rounded-none px-2 py-1 text-xs"
+                :disabled="saving"
+                @click="clearMarkerStyleArtwork(option)"
+              >
+                Use Built-in Icon
+              </button>
               <button type="button" class="eldra-button rounded-none px-2 py-1 text-xs" :disabled="saving" @click="toggleRetireMarkerStyle(option)">
                 {{ option.retired ? 'Restore' : 'Retire' }}
               </button>
             </div>
+
+            <p v-if="option.artworkFileId" class="mt-1.5 text-[11px] text-eldra-text-faint">
+              Using custom artwork from the Media Gallery. The built-in icon above stays as a fallback if the artwork can't be loaded.
+            </p>
+
+            <p v-if="artworkPickerForId === option.id && artworkError" class="mt-1.5 text-[11px] text-red-300">
+              {{ artworkError }}
+            </p>
 
             <div v-if="openIconPickerForId === option.id" class="mt-2 border border-eldra-accent/18 bg-eldra-well/40 p-2">
               <input
@@ -456,5 +537,14 @@ function moveColor(index: number, direction: -1 | 1) {
         </div>
       </div>
     </template>
+
+    <WorldMediaPicker
+      :open="artworkPickerForId !== null"
+      :world-id="worldId"
+      title="Choose Marker Artwork"
+      select-label="Use Image"
+      @update:open="(value) => { if (!value) artworkPickerForId = null }"
+      @select="selectArtwork"
+    />
   </section>
 </template>

@@ -348,6 +348,12 @@ describe('classifyMapOwnedAsset', () => {
     overlays?: Array<Record<string, unknown>>
     pins?: Array<Record<string, unknown>>
     mapsById?: Record<string, Record<string, unknown>>
+    // Custom Marker Artwork pass -- a World's Marker Style catalog rows
+    // and the pins that select one of those styles by id (`icon`),
+    // distinct from `pins` above (which is matched by `image`, the
+    // pin's own DIRECT artwork).
+    markerStyleSettings?: Array<Record<string, unknown>>
+    pinsByMarkerStyle?: Array<Record<string, unknown>>
   }) {
     directusServiceRequestMock.mockImplementation(async (path: string, init: any) => {
       const filter = init?.query?.filter ?? {}
@@ -362,8 +368,14 @@ describe('classifyMapOwnedAsset', () => {
       if (path === '/items/scene_layer_objects') {
         return { data: options.overlays ?? [] }
       }
+      if (path === '/items/map_pins' && filter.icon) {
+        return { data: options.pinsByMarkerStyle ?? [] }
+      }
       if (path === '/items/map_pins') {
         return { data: options.pins ?? [] }
+      }
+      if (path === '/items/world_map_pin_settings') {
+        return { data: options.markerStyleSettings ?? [] }
       }
       throw new Error(`unexpected Directus call: ${path} ${JSON.stringify(init?.query ?? {})}`)
     })
@@ -705,6 +717,84 @@ describe('classifyMapOwnedAsset', () => {
     await expect(classifyMapOwnedAsset(player, 'overlay-file')).resolves.toEqual({
       mapOwned: false,
       hidden: false
+    })
+  })
+
+  // Custom Marker Artwork pass -- a Marker Style's artwork file is never
+  // referenced directly by a pin (`map_pins.image`); it is reached
+  // indirectly through the pin's own `icon` (the Marker Style's id). See
+  // findPinOwnersByMarkerStyleArtwork's own header for the two-step
+  // lookup this exercises.
+  describe('artwork reached through a Marker Style (not a pin\'s own `image`)', () => {
+    it('a file referenced only by a Marker Style, with zero pins using that style yet, is not map-owned', async () => {
+      mockDirectus({
+        markerStyleSettings: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Banner', icon: 'flag', artworkFileId: 'artwork-file' }] }],
+        pinsByMarkerStyle: []
+      })
+      await expect(classifyMapOwnedAsset(player, 'artwork-file')).resolves.toEqual({
+        mapOwned: false,
+        hidden: false
+      })
+    })
+
+    it('a pin selecting that Marker Style, on a map the viewer CAN read, makes the artwork readable', async () => {
+      mockDirectus({
+        markerStyleSettings: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Banner', icon: 'flag', artworkFileId: 'artwork-file' }] }],
+        pinsByMarkerStyle: [{ map_id: 'visible-map' }],
+        mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+      })
+      await expect(classifyMapOwnedAsset(player, 'artwork-file')).resolves.toEqual({
+        mapOwned: true,
+        hidden: false
+      })
+    })
+
+    it('a pin selecting that Marker Style, on a HIDDEN map, does not unblock the artwork for a Player', async () => {
+      mockDirectus({
+        markerStyleSettings: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Banner', icon: 'flag', artworkFileId: 'artwork-file' }] }],
+        pinsByMarkerStyle: [{ map_id: 'gm-map' }],
+        mapsById: { 'gm-map': { id: 'gm-map', world: WORLD_ID, visibility: 'private' } }
+      })
+      checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
+      await expect(classifyMapOwnedAsset(player, 'artwork-file')).resolves.toEqual({
+        mapOwned: true,
+        hidden: true
+      })
+    })
+
+    it('the same hidden-map pin still unblocks the artwork for Owner/GM', async () => {
+      mockDirectus({
+        markerStyleSettings: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Banner', icon: 'flag', artworkFileId: 'artwork-file' }] }],
+        pinsByMarkerStyle: [{ map_id: 'gm-map' }],
+        mapsById: { 'gm-map': { id: 'gm-map', world: WORLD_ID, visibility: 'private' } }
+      })
+      await expect(classifyMapOwnedAsset(gm, 'artwork-file')).resolves.toEqual({
+        mapOwned: true,
+        hidden: false
+      })
+    })
+
+    it('a pin\'s own GM-only visibility on an otherwise-readable map still hides the artwork for a Player', async () => {
+      mockDirectus({
+        markerStyleSettings: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Banner', icon: 'flag', artworkFileId: 'artwork-file' }] }],
+        pinsByMarkerStyle: [{ map_id: 'visible-map', visibility: 'private' }],
+        mapsById: { 'visible-map': { id: 'visible-map', world: WORLD_ID, visibility: null } }
+      })
+      checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
+      await expect(classifyMapOwnedAsset(player, 'artwork-file')).resolves.toEqual({
+        mapOwned: true,
+        hidden: true
+      })
+    })
+
+    it('a Marker Style entry referencing a DIFFERENT file is ignored', async () => {
+      mockDirectus({
+        markerStyleSettings: [{ id: 'settings-1', marker_styles: [{ id: 'style-1', label: 'Banner', icon: 'flag', artworkFileId: 'some-other-file' }] }]
+      })
+      await expect(classifyMapOwnedAsset(player, 'artwork-file')).resolves.toEqual({
+        mapOwned: false,
+        hidden: false
+      })
     })
   })
 })

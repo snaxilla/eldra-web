@@ -127,6 +127,56 @@ describe('getOrGenerateThumbnail -- caching', () => {
     expect(openSource).toHaveBeenCalledTimes(2)
   })
 
+  // Custom Marker Artwork pass -- clearCachedThumbnail('fileId') must
+  // also invalidate every PRESET-QUALIFIED key for that same fileId
+  // (asset-preset-transform.ts caches fallback derivatives under
+  // `${fileId}:${presetKey}`, not the bare fileId, once more than one
+  // preset exists) -- a bare-id-only clear would leave a stale derivative
+  // of a deleted file servable forever under its preset-qualified key.
+  it('clearCachedThumbnail invalidates every preset-qualified key sharing the same fileId prefix', async () => {
+    const source = await pngBuffer(1000, 1000)
+    const openCard = vi.fn(async () => streamOf(source))
+    const openPinIcon = vi.fn(async () => streamOf(source))
+
+    await getOrGenerateThumbnail('shared-file:card', openCard, 640)
+    await getOrGenerateThumbnail('shared-file:pin-icon', openPinIcon, 128)
+
+    clearCachedThumbnail('shared-file')
+
+    await getOrGenerateThumbnail('shared-file:card', openCard, 640)
+    await getOrGenerateThumbnail('shared-file:pin-icon', openPinIcon, 128)
+
+    expect(openCard).toHaveBeenCalledTimes(2)
+    expect(openPinIcon).toHaveBeenCalledTimes(2)
+  })
+
+  // Negative case for the same change: a DIFFERENT file whose id merely
+  // starts with the same characters must never be invalidated by a
+  // bare-substring match.
+  it('clearCachedThumbnail does not match an unrelated fileId that happens to share a prefix', async () => {
+    const source = await pngBuffer(1000, 1000)
+    const openSource = vi.fn(async () => streamOf(source))
+
+    await getOrGenerateThumbnail('abc', openSource)
+    await getOrGenerateThumbnail('abc123', openSource)
+
+    clearCachedThumbnail('abc')
+
+    await getOrGenerateThumbnail('abc', openSource)
+    await getOrGenerateThumbnail('abc123', openSource)
+
+    expect(openSource).toHaveBeenCalledTimes(3) // 'abc' regenerated once; 'abc123' never did
+  })
+
+  it('maxDimension controls the generated derivative\'s own size, independent of THUMBNAIL_MAX_DIMENSION', async () => {
+    const source = await pngBuffer(1000, 1000)
+
+    const small = await getOrGenerateThumbnail('dim-small', async () => streamOf(source), 128)
+    const meta = await sharp(small).metadata()
+
+    expect(Math.max(meta.width ?? 0, meta.height ?? 0)).toBeLessThanOrEqual(128)
+  })
+
   it('different fileIds cache independently', async () => {
     const sourceA = await pngBuffer(500, 500)
     const sourceB = await pngBuffer(800, 400)

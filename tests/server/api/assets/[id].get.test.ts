@@ -238,7 +238,10 @@ describe('GET /api/assets/:id?preset=card -- Directus refuses the oversized sour
     const result = await handler(event)
 
     expect(getOrGenerateThumbnailMock).toHaveBeenCalledTimes(1)
-    expect(getOrGenerateThumbnailMock.mock.calls[0][0]).toBe('file-huge')
+    // Custom Marker Artwork pass -- preset-qualified cache key (see
+    // asset-preset-transform.ts's own comment at this call site): a bare
+    // fileId can no longer be the key now that a second preset exists.
+    expect(getOrGenerateThumbnailMock.mock.calls[0][0]).toBe('file-huge:card')
     expect(setHeaders['content-type']).toBe('image/webp')
     expect(setHeaders['cache-control']).toBe('public, max-age=31536000, immutable')
     expect(result).toBe(generatedBuffer)

@@ -36,6 +36,18 @@ export type MapPinTypeOption = MapPinOptionBase
 
 export type MapPinMarkerStyleOption = MapPinOptionBase & {
   icon: string
+  // Custom Marker Artwork pass -- an optional Directus file id for a
+  // GM-supplied image (chosen from the Media Gallery) that replaces ONLY
+  // the inner glyph a Marker Style draws; `icon` is NEVER cleared when
+  // this is set -- it stays the fallback glyph (used if this artwork
+  // fails to load, and what a GM reverts to by clearing this field) --
+  // "allow switching between built-in and media artwork without
+  // recreating the style" means toggling this one field, nothing else.
+  // Never raw markup/URL/base64 -- always a stable file id, resolved to a
+  // derivative URL at render time (map-pin-render.ts's
+  // buildMapPinArtworkUrl), the same "safe declarative reference, never
+  // inline content" posture `icon` itself already has.
+  artworkFileId?: string | null
 }
 
 export type MapPinColorOption = MapPinOptionBase & {
@@ -222,6 +234,17 @@ export function applyMapPinSettingsPatch(current: MapPinSettings, patch: MapPinS
       if (!isKnownMapPinIconKey(entry.icon)) {
         throw new MapPinSettingsValidationError(`Unknown icon '${String(entry.icon)}'`)
       }
+      // Shape only -- WHETHER this id actually belongs to this World (and
+      // is a real, readable Directus file) needs Directus access this
+      // pure module never has; that check runs in
+      // server/utils/map-pin-settings.ts's saveMapPinSettings, against
+      // the result of this function, before it is ever persisted.
+      if (entry.artworkFileId !== undefined && entry.artworkFileId !== null && typeof entry.artworkFileId !== 'string') {
+        throw new MapPinSettingsValidationError('artworkFileId must be a string, null, or omitted')
+      }
+    }).map((option) => {
+      const artworkFileId = typeof option.artworkFileId === 'string' ? option.artworkFileId.trim() : option.artworkFileId
+      return artworkFileId ? { ...option, artworkFileId } : { ...option, artworkFileId: undefined }
     })
   }
 
@@ -262,6 +285,21 @@ export function resolveMapPinMarkerIconKey(markerStyles: readonly MapPinMarkerSt
   // pre-pass, and map-pin-icon-catalog.ts's own resolveMapPinIconSvg
   // already falls back to a plain dot for anything it does not recognize.
   return style ? style.icon : id
+}
+
+// Resolves a stored Marker Style id to its custom artwork file id, if any
+// -- the artwork-aware sibling of resolveMapPinMarkerIconKey above, used
+// the SAME way (resolved upstream of the renderer, in the World Map
+// page's own pin-resolution pipeline, never inside the renderer itself).
+// A legacy/unknown value (pre-pass pin, or a retired/unrecognized style
+// id) has no style row to read artwork from, so it always resolves to
+// null -- never a false-positive artwork reference from treating the raw
+// id as anything else.
+export function resolveMapPinMarkerArtworkFileId(markerStyles: readonly MapPinMarkerStyleOption[], storedIcon: unknown): string | null {
+  const id = typeof storedIcon === 'string' ? storedIcon : ''
+  if (!id) return null
+  const style = findMapPinOption(markerStyles, id)
+  return style?.artworkFileId || null
 }
 
 // Resolves a stored Color id to its hex, falling back to treating the

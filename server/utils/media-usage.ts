@@ -401,6 +401,17 @@ type WorldUsageContext = {
   maps: ListOutcome
   sceneLayerObjects: ListOutcome
   mapPins: ListOutcome
+  // Custom Marker Artwork pass -- a World's `world_map_pin_settings` row
+  // (Map Pin Configuration pass) can now reference a file as a Marker
+  // Style's `artworkFileId`. Tracked here so (1) the Gallery shows it as
+  // in-use, and (2) the pre-delete guard blocks deleting artwork a Marker
+  // Style still references -- even one not yet applied to any pin, since
+  // deleting it out from under the catalog entry would be surprising and
+  // is cheap to prevent. This is INDEPENDENT of classifyMapOwnedAsset's
+  // own pin-reachability check (map-visibility.ts), which answers a
+  // different question (can THIS viewer see a pin using this artwork
+  // right now) for the generic asset-serving routes.
+  mapPinSettings: ListOutcome
   events: ListOutcome
   contentWorkspace: ListOutcome
   contentEntityRevisions: ListOutcome
@@ -590,6 +601,17 @@ async function loadWorldUsageContext(worldId: string): Promise<WorldUsageContext
       })
     : { ok: true as const, data: [] }
 
+  // Custom Marker Artwork pass -- one row per World, same shape as
+  // map-pin-settings.ts's own findRawRow. `marker_styles` is scanned
+  // generically below via findFileReferencesDeep (an artworkFileId leaf
+  // is a bare file id string, exactly the shape that function already
+  // recognizes), rather than parsed into typed options here -- this
+  // module only needs to know IF a reference exists, not resolve it.
+  const mapPinSettings = await safeList('/items/world_map_pin_settings', {
+    filter: { world_id: { _eq: Number(worldId) } },
+    fields: 'id,marker_styles'
+  })
+
   // `eras` (timelines) has NO `world_id` column at all -- World scoping
   // is purely a slug-prefix convention (`w${worldId}-...`), confirmed in
   // timelines/index.get.ts and [timelineId].get.ts, both of which scope
@@ -629,6 +651,7 @@ async function loadWorldUsageContext(worldId: string): Promise<WorldUsageContext
     maps,
     sceneLayerObjects,
     mapPins,
+    mapPinSettings,
     events,
     contentWorkspace,
     contentEntityRevisions,
@@ -797,6 +820,29 @@ function matchFile(
     anyFailed = true
   }
 
+  // Custom Marker Artwork pass -- not revealing: a World's Marker Styles
+  // (labels, icon keys, and now artworkFileId) are already readable by
+  // every World member via GET /map-pin-settings (world.read), so naming
+  // one here tells a caller nothing they could not already see through
+  // that route. `protected: false` matches 'map-pin'/'map-image'/
+  // 'image-overlay' above for the same reason.
+  if (ctx.mapPinSettings.ok) {
+    for (const row of ctx.mapPinSettings.data) {
+      const refs = findFileReferencesDeep(row?.marker_styles, fileId)
+      if (refs.length) {
+        places.push({
+          surface: 'map-pin-marker-style',
+          recordId: String(row.id),
+          label: 'Used by a Marker Style (World Pin Catalog)',
+          protected: false,
+          kind: 'current'
+        })
+      }
+    }
+  } else {
+    anyFailed = true
+  }
+
   if (ctx.events.ok) {
     for (const row of ctx.events.data) {
       const metaImageFileId = parseEventMetaImageFileId(row?.body)
@@ -910,6 +956,7 @@ const SURFACE_LABELS: Record<keyof WorldUsageContext, string> = {
   maps: 'Maps',
   sceneLayerObjects: 'Map image overlays',
   mapPins: 'Map pins',
+  mapPinSettings: 'Map Pin Marker Styles',
   events: 'Timeline events',
   contentWorkspace: 'Content Workspace overrides',
   contentEntityRevisions: 'Content Workspace history',

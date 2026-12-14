@@ -344,6 +344,47 @@ async function findOverlayOwnersByFile(fileId: string): Promise<Array<{ mapId: s
     .map((row: any) => ({ mapId: String(row.map_id), objectId: String(row.object_id) }))
 }
 
+// Custom Marker Artwork pass -- a Marker Style's artwork is referenced
+// INDIRECTLY: `world_map_pin_settings.marker_styles[].artworkFileId` names
+// the file, and a `map_pins` row names the STYLE (via `icon`, its stable
+// option id), never the file directly. So this is a two-step lookup:
+// resolve fileId -> every Marker Style id across the platform that uses
+// it as artwork, then resolve those style ids -> the pins that select
+// one of them. Style ids are server-generated UUIDs (map-pin-styles.ts's
+// `generateMapPinOptionId`), globally unique in practice, so this is
+// safe to do unscoped by World, exactly like findMapsByImageFile above.
+// Returns the SAME shape findPinOwnersByImageFile does, so
+// classifyMapOwnedAsset can merge both lists and treat every entry
+// identically regardless of which path found it.
+async function findPinOwnersByMarkerStyleArtwork(fileId: string): Promise<Array<{ mapId: string; visibility: unknown; accountIds: unknown }>> {
+  const settingsRes: any = await directusServiceRequest('/items/world_map_pin_settings', {
+    method: 'GET',
+    query: { fields: 'id,marker_styles', limit: 1000 }
+  })
+  const settingsRows = Array.isArray(settingsRes?.data) ? settingsRes.data : []
+
+  const styleIds = new Set<string>()
+  for (const row of settingsRows) {
+    const markerStyles = Array.isArray(row?.marker_styles) ? row.marker_styles : []
+    for (const style of markerStyles) {
+      if (style && typeof style === 'object' && String(style.artworkFileId || '') === fileId && typeof style.id === 'string') {
+        styleIds.add(style.id)
+      }
+    }
+  }
+
+  if (!styleIds.size) return []
+
+  const pinsRes: any = await directusServiceRequest('/items/map_pins', {
+    method: 'GET',
+    query: { filter: { icon: { _in: Array.from(styleIds) } }, fields: 'map_id,visibility,visibility_account_ids', limit: 200 }
+  })
+  const rows = Array.isArray(pinsRes?.data) ? pinsRes.data : []
+  return rows
+    .filter((row: any) => row?.map_id != null && row.map_id !== '')
+    .map((row: any) => ({ mapId: String(row.map_id), visibility: row.visibility, accountIds: row.visibility_account_ids }))
+}
+
 // `mapOwned` is reported separately from `hidden` because the two drive
 // different decisions at the generic asset routes: `hidden` decides
 // whether to serve the bytes at all, while `mapOwned` decides whether
@@ -369,11 +410,20 @@ export async function classifyMapOwnedAsset(
   // was served unconditionally regardless of the pin's own visibility.
   // That is exactly the "pin-only artwork" case this pass's own task
   // names explicitly, so `pinOwners` is now part of the guard too.
-  const [mapOwners, overlayOwners, pinOwners] = await Promise.all([
+  // Custom Marker Artwork pass -- `directPinOwners` (the pin's own
+  // `image` field) and `markerStylePinOwners` (reached indirectly through
+  // a Marker Style's `icon`) are both just "pins that make this file
+  // renderable" from this function's point of view, so they are merged
+  // into one `pinOwners` list below and checked identically -- see
+  // findPinOwnersByMarkerStyleArtwork's own header for why the lookup
+  // itself has to be two steps.
+  const [mapOwners, overlayOwners, directPinOwners, markerStylePinOwners] = await Promise.all([
     findMapsByImageFile(fileId),
     findOverlayOwnersByFile(fileId),
-    findPinOwnersByImageFile(fileId)
+    findPinOwnersByImageFile(fileId),
+    findPinOwnersByMarkerStyleArtwork(fileId)
   ])
+  const pinOwners = [...directPinOwners, ...markerStylePinOwners]
 
   if (mapOwners.length === 0 && overlayOwners.length === 0 && pinOwners.length === 0) {
     return { mapOwned: false, hidden: false }

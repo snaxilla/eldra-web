@@ -19,6 +19,7 @@ import AdminMapPinSettingsPanel from '~/components/admin/AdminMapPinSettingsPane
 import {
   DEFAULT_MAP_PIN_SETTINGS,
   resolveMapPinColorHex,
+  resolveMapPinMarkerArtworkFileId,
   resolveMapPinMarkerIconKey,
   resolveMapPinMarkerStyleLabel,
   resolveMapPinTypeLabel,
@@ -824,10 +825,15 @@ function isPinVisible(pin: any) {
 // HERE, once, before either consumer (the `:pins="visiblePins"` prop
 // below and pinLayerObjects, which derives from this computed) ever sees
 // them. This keeps WorldMapLeaflet.client.vue's own Pin contract
-// (`icon?: string | null; color?: string | null`) unchanged -- it still
-// only ever receives a glyph key / raw hex, never an option id -- per
-// CLAUDE.md's "Never change renderer contracts unless explicitly
-// requested".
+// (`icon?: string | null; color?: string | null`) resolved the same way
+// -- it still only ever receives a glyph key / raw hex, never an option
+// id. Custom Marker Artwork pass -- `artworkFileId` is the one
+// deliberate, EXPLICITLY-requested exception to "never change renderer
+// contracts unless explicitly requested" (CLAUDE.md): a Marker Style's
+// own custom artwork has to reach the actual map somehow, and this is
+// the single new optional field that does it, resolved here the exact
+// same way as icon/color -- the renderer still never learns about Marker
+// Styles or option ids themselves.
 const visiblePins = computed(() => {
   const settings = effectiveMapPinSettings.value
   return (pins.value || [])
@@ -836,7 +842,13 @@ const visiblePins = computed(() => {
       const resolved = {
         ...pin,
         icon: resolveMapPinMarkerIconKey(settings.markerStyles, pin.icon),
-        color: resolveMapPinColorHex(settings.pinColors, pin.color) ?? pin.color
+        color: resolveMapPinColorHex(settings.pinColors, pin.color) ?? pin.color,
+        // Custom Marker Artwork pass -- resolved HERE, alongside icon/color,
+        // for the same reason the header comment above gives for those two:
+        // WorldMapLeaflet.client.vue's Pin contract only grows ONE new
+        // optional field (artworkFileId), it never learns about Marker
+        // Styles or option ids itself.
+        artworkFileId: resolveMapPinMarkerArtworkFileId(settings.markerStyles, pin.icon)
       }
       if (movePinActive.value && editingPin.value?.id && String(pin.id) === String(editingPin.value.id)) {
         return { ...resolved, x: Number(editingPin.value.x), y: Number(editingPin.value.y) }
@@ -870,6 +882,10 @@ const pinLayerObjects = computed<LayerObject[]>(() => {
     style: {
       color: pin.color || null,
       icon: pin.icon || 'marker',
+      // Custom Marker Artwork pass -- this Scene-Graph pins layer (not
+      // the `:pins` prop directly) is the renderer's actual live input;
+      // see WorldMapLeaflet.client.vue's own resolvedPins header for why.
+      artworkFileId: pin.artworkFileId || null,
     },
     createdAt: String(pin.createdAt || pin.created_at || pin.date_created || ''),
     updatedAt: String(pin.updatedAt || pin.updated_at || pin.date_updated || ''),

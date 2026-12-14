@@ -17,6 +17,7 @@
 // task's own AUTHORIZATION section) -- see
 // server/api/worlds/[id]/map-pin-settings.get.ts/.patch.ts.
 import { directusServiceRequest } from './directus'
+import { verifyFilesBelongToWorld } from './media-usage'
 import {
   DEFAULT_MAP_PIN_SETTINGS,
   MapPinSettingsValidationError,
@@ -71,7 +72,13 @@ function normalizeMarkerStyleRow(value: unknown): MapPinMarkerStyleOption | null
   const label = row?.label
   const icon = row?.icon
   if (typeof id !== 'string' || !id || typeof label !== 'string' || typeof icon !== 'string' || !icon) return null
-  return { id, label, icon, retired: row?.retired === true }
+  // Custom Marker Artwork pass -- `artworkFileId` is optional; anything
+  // other than a non-empty string (missing, null, a stray non-string
+  // value from hand-edited Directus data) degrades to "no artwork, use
+  // the built-in icon" rather than dropping the whole entry -- the icon
+  // field alone is always enough to render this style.
+  const artworkFileId = typeof row?.artworkFileId === 'string' && row.artworkFileId ? row.artworkFileId : undefined
+  return { id, label, icon, artworkFileId, retired: row?.retired === true }
 }
 
 function normalizeColorRow(value: unknown): MapPinColorOption | null {
@@ -205,6 +212,38 @@ export async function saveMapPinSettings(worldId: string | number, patch: MapPin
       throw createError({ statusCode: 400, statusMessage: error.message })
     }
     throw error
+  }
+
+  // Custom Marker Artwork pass -- "Validate selected media server-side
+  // using existing World/media access rules" (task SCOPE). The pure
+  // applyMapPinSettingsPatch above only checked SHAPE (a string, null, or
+  // omitted); only here, with Directus access, can "does this id actually
+  // belong to THIS World's Media Gallery" be answered -- the same
+  // check/helper content-presentation-assets.ts's own `loadFile` and
+  // media-usage.ts's own pre-delete guard already use for exactly this
+  // question, reused rather than re-implemented. Only runs when
+  // markerStyles were actually part of this patch, and only for the
+  // distinct non-empty ids present -- never for an untouched save of
+  // pinTypes/pinColors alone.
+  if (patch.markerStyles !== undefined) {
+    const artworkFileIds = Array.from(
+      new Set(
+        next.markerStyles
+          .map((style) => style.artworkFileId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0)
+      )
+    )
+
+    if (artworkFileIds.length) {
+      const verified = await verifyFilesBelongToWorld(String(worldId), artworkFileIds)
+      const unverified = artworkFileIds.filter((id) => !verified.has(id))
+      if (unverified.length) {
+        throw createError({
+          statusCode: 400,
+          statusMessage: `Selected media does not belong to this World: ${unverified.join(', ')}`
+        })
+      }
+    }
   }
 
   const now = new Date().toISOString()

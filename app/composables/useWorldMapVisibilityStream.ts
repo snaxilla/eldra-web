@@ -19,8 +19,11 @@
 // already lives, per this codebase's own convention for this particular
 // page.
 export type MapVisibilityStreamEvent =
-  // A real broadcast just arrived for this World.
-  | { reason: 'broadcast'; scope: 'map' | 'layer-objects' | 'pins' }
+  // A real broadcast just arrived for this World. 'pin-settings' (Map Pin
+  // Configuration pass) is a sibling to 'pins' -- see
+  // server/utils/map-realtime-bridge.ts's own header for why it is kept
+  // separate rather than folded in.
+  | { reason: 'broadcast'; scope: 'map' | 'layer-objects' | 'pins' | 'pin-settings' }
   // The connection just opened (first connect OR a reconnect after a
   // drop -- EventSource's own 'open' fires for both) or the tab just
   // regained focus after being hidden. Either way, broadcasts may have
@@ -42,7 +45,7 @@ export function useWorldMapVisibilityStream(
     try {
       const payload = JSON.parse(event.data)
       const scope = payload?.scope
-      if (scope === 'map' || scope === 'layer-objects' || scope === 'pins') {
+      if (scope === 'map' || scope === 'layer-objects' || scope === 'pins' || scope === 'pin-settings') {
         onEvent({ reason: 'broadcast', scope })
       }
     } catch {

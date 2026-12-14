@@ -42,7 +42,8 @@ const SCRIPTS = [
   'alter-map-pins-audience.mjs',
   'add-eldra-accounts-recovery-fields.mjs',
   'create-eldra-local-sessions-schema.mjs',
-  'create-password-reset-tokens-schema.mjs'
+  'create-password-reset-tokens-schema.mjs',
+  'create-world-map-pin-settings-schema.mjs'
 ]
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url))

@@ -4,6 +4,7 @@
 // These imports stay ahead of it instead of adding to that count.
 import AdminContentStudioPanel from '~/components/admin/studio/AdminContentStudioPanel.vue'
 import AdminWorldPropertiesPanel from '~/components/admin/AdminWorldPropertiesPanel.vue'
+import AdminMapPinSettingsPanel from '~/components/admin/AdminMapPinSettingsPanel.vue'
 import {
   usePendingWorldSearchSelection,
   useWorldSearchSelectionToken,
@@ -1299,6 +1300,13 @@ async function refreshAdmin() {
         class="mt-6 grid gap-6"
       >
         <AdminWorldPropertiesPanel ref="worldPropertiesPanelRef" :world-id="worldId" />
+      </section>
+
+      <section
+        v-else-if="activePanel === 'map-pins'"
+        class="mt-6 grid gap-6"
+      >
+        <AdminMapPinSettingsPanel :world-id="worldId" />
       </section>
 
       <section

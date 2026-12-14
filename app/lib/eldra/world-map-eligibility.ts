@@ -24,3 +24,14 @@ export function canEditWorldMaps(capabilities: unknown): boolean {
 export function canManageMapVisibility(capabilities: unknown): boolean {
   return Array.isArray(capabilities) && capabilities.includes('world.character.edit_any')
 }
+
+// Map Pin Configuration pass. Gates the Map Pin Settings catalog (Pin
+// Types, Marker Styles, pin color palette) -- Owner/GM only, mirroring
+// `world.settings.edit`'s existing use for the GM theme
+// (presentation-settings.patch.ts). Deliberately NOT canEditWorldMaps:
+// a Worldbuilder can edit pins (world.map.edit) but must not redefine the
+// shared catalog every pin in the World draws from -- same "narrower than
+// the general map-edit capability" shape as canManageMapVisibility above.
+export function canManageMapPinSettings(capabilities: unknown): boolean {
+  return Array.isArray(capabilities) && capabilities.includes('world.settings.edit')
+}

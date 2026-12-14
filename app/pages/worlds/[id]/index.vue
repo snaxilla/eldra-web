@@ -10,6 +10,20 @@ import {
   isSearchSelectionStillCurrent,
   type ResolvedWorldSearchEntity
 } from '~/composables/useWorldSearchSelection'
+// Map Pin Configuration pass -- placed here, ahead of definePageMeta(),
+// rather than alongside the rest of this file's map-related imports below
+// (which are all already past it) -- same reasoning as this file's own
+// header comment just above: a genuinely NEW import should not add to the
+// pre-existing "imports after definePageMeta" debt count.
+import AdminMapPinSettingsPanel from '~/components/admin/AdminMapPinSettingsPanel.vue'
+import {
+  DEFAULT_MAP_PIN_SETTINGS,
+  resolveMapPinColorHex,
+  resolveMapPinMarkerIconKey,
+  resolveMapPinMarkerStyleLabel,
+  resolveMapPinTypeLabel,
+  type MapPinSettings
+} from '~/lib/eldra/map-pin-styles'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -24,7 +38,7 @@ import MapPinEditor from '~/components/world/map/MapPinEditor.vue'
 import MapBuildBanner from '~/components/world/map/MapBuildBanner.vue'
 import MapRoadEditor from '~/components/world/map/MapRoadEditor.vue'
 import MapEmptyState from '~/components/world/map/MapEmptyState.vue'
-import { canEditWorldMaps, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
+import { canEditWorldMaps, canManageMapPinSettings, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
 import { useWorldMapVisibilityStream, type MapVisibilityStreamEvent } from '~/composables/useWorldMapVisibilityStream'
 import { resolveMapVisibilityRefetchPlan } from '~/lib/eldra/map-visibility-refetch'
 import type { Audience, AudienceMember } from '~/lib/eldra/audience'
@@ -214,6 +228,78 @@ async function loadWorldMembersForAudience() {
 }
 
 await loadWorldMembersForAudience()
+
+// Map Pin Configuration pass -- the World's editable Pin Types, Marker
+// Styles, and pin color palette. Gated by `world.read` server-side (every
+// World member, including a Player, needs this to resolve a pin's
+// icon/color/label -- see map-pin-settings.get.ts's own header), so unlike
+// worldMembersForAudience above this is ALWAYS fetched, not gated behind
+// canManageVisibility. A fetch failure falls back to
+// DEFAULT_MAP_PIN_SETTINGS for RENDERING only -- it is never written back,
+// so it can never "save fallback defaults over" a World's real
+// customization (task SCOPE).
+const mapPinSettings = ref<MapPinSettings | undefined>(undefined)
+const mapPinSettingsPending = ref(false)
+const mapPinSettingsError = ref('')
+
+async function loadMapPinSettings() {
+  mapPinSettingsPending.value = true
+  mapPinSettingsError.value = ''
+  try {
+    mapPinSettings.value = await $fetch<MapPinSettings>(`/api/worlds/${worldId.value}/map-pin-settings`)
+  } catch (error) {
+    const data = (error as { data?: { statusMessage?: string; message?: string } } | null)?.data
+    mapPinSettingsError.value =
+      data?.statusMessage || data?.message || (error as Error)?.message || 'Failed to load Map Pin Settings.'
+    // Deliberately does NOT reset mapPinSettings.value here, mirroring
+    // loadMaps()'s own reasoning -- a transient refetch failure must never
+    // blank out an already-loaded, already-working catalog.
+  } finally {
+    mapPinSettingsPending.value = false
+  }
+}
+
+await loadMapPinSettings()
+
+const effectiveMapPinSettings = computed(() => mapPinSettings.value ?? DEFAULT_MAP_PIN_SETTINGS)
+
+// Owner/GM only (world.settings.edit) -- gates both the "Add Type…"
+// affordance inside MapPinEditor and the standalone "Pin Settings" Build
+// Tool entry point below.
+const canManagePinSettings = computed(() => canManageMapPinSettings(world.value?.capabilities))
+const showPinSettingsPanel = ref(false)
+
+// AdminMapPinSettingsPanel.vue is self-contained (its own fetch/save), so
+// this page's own mapPinSettings ref -- which visiblePins/iconLabel/
+// pinTypeLabel all read from -- would otherwise go stale behind the
+// modal. Refetching on close means the GM's own already-open map picks up
+// every edit the moment they're done, with no manual page refresh.
+watch(showPinSettingsPanel, (open) => {
+  if (!open) void loadMapPinSettings()
+})
+
+const addingPinType = ref(false)
+const addPinTypeError = ref('')
+
+async function addPinType(label: string) {
+  addingPinType.value = true
+  addPinTypeError.value = ''
+  try {
+    const patch = {
+      pinTypes: [...effectiveMapPinSettings.value.pinTypes, { label }]
+    }
+    mapPinSettings.value = await $fetch<MapPinSettings>(`/api/worlds/${worldId.value}/map-pin-settings`, {
+      method: 'PATCH',
+      body: patch
+    })
+  } catch (error) {
+    const data = (error as { data?: { statusMessage?: string; message?: string } } | null)?.data
+    addPinTypeError.value =
+      data?.statusMessage || data?.message || (error as Error)?.message || 'Failed to add Type.'
+  } finally {
+    addingPinType.value = false
+  }
+}
 
 const activeMap = computed(() => {
   const list = maps.value || []
@@ -733,14 +819,29 @@ function isPinVisible(pin: any) {
 // copy. Because this feeds pinLayerObjects -> the 'pins' scene layer,
 // connected Road endpoints already re-resolve through the existing
 // Transportation Node renderer with no renderer changes required.
+// Map Pin Configuration pass -- resolves each pin's stored Marker Style/
+// Color option id into the renderer's expected glyph-key/raw-hex fields
+// HERE, once, before either consumer (the `:pins="visiblePins"` prop
+// below and pinLayerObjects, which derives from this computed) ever sees
+// them. This keeps WorldMapLeaflet.client.vue's own Pin contract
+// (`icon?: string | null; color?: string | null`) unchanged -- it still
+// only ever receives a glyph key / raw hex, never an option id -- per
+// CLAUDE.md's "Never change renderer contracts unless explicitly
+// requested".
 const visiblePins = computed(() => {
+  const settings = effectiveMapPinSettings.value
   return (pins.value || [])
     .filter(isPinVisible)
     .map((pin) => {
-      if (movePinActive.value && editingPin.value?.id && String(pin.id) === String(editingPin.value.id)) {
-        return { ...pin, x: Number(editingPin.value.x), y: Number(editingPin.value.y) }
+      const resolved = {
+        ...pin,
+        icon: resolveMapPinMarkerIconKey(settings.markerStyles, pin.icon),
+        color: resolveMapPinColorHex(settings.pinColors, pin.color) ?? pin.color
       }
-      return pin
+      if (movePinActive.value && editingPin.value?.id && String(pin.id) === String(editingPin.value.id)) {
+        return { ...resolved, x: Number(editingPin.value.x), y: Number(editingPin.value.y) }
+      }
+      return resolved
     })
 })
 
@@ -983,15 +1084,30 @@ watch(
 // `mapImageUrl`, which cannot change for a map whose id didn't change, so
 // the renderer is never remounted by this handler.
 async function handleMapVisibilityStreamEvent(streamEvent: MapVisibilityStreamEvent) {
+  // Map Pin Configuration pass -- 'pin-settings' is a World-scoped catalog
+  // (Pin Types/Marker Styles/Colors), unlike 'map'/'layer-objects'/'pins'
+  // which are all scoped to the ACTIVE map. Deliberately handled here,
+  // independent of the mapId-based plan below, rather than folded into
+  // resolveMapVisibilityRefetchPlan: that function's own "skip refetching
+  // when the active map just changed" short-circuit would otherwise
+  // incorrectly skip a catalog refresh too, even though which map is
+  // active has nothing to do with this World's own pin catalog.
+  if (streamEvent.reason === 'catch-up' || streamEvent.scope === 'pin-settings') {
+    await loadMapPinSettings()
+  }
+
   const idBefore = activeMap.value?.id ? String(activeMap.value.id) : ''
   await loadMaps()
   const idAfter = activeMap.value?.id ? String(activeMap.value.id) : ''
+
+  const mapScopedEventScope =
+    streamEvent.reason === 'broadcast' && streamEvent.scope !== 'pin-settings' ? streamEvent.scope : undefined
 
   const plan = resolveMapVisibilityRefetchPlan({
     mapIdBefore: idBefore,
     mapIdAfter: idAfter,
     reason: streamEvent.reason,
-    scope: streamEvent.reason === 'broadcast' ? streamEvent.scope : undefined
+    scope: mapScopedEventScope
   })
   if (!plan) return
 
@@ -1062,21 +1178,6 @@ const movePinActive = ref(false)
 const pinMoveOriginalPosition = ref<{ x: number; y: number } | null>(null)
 
 const showLayerPanel = ref(false)
-
-const ICON_OPTIONS = [
-  { label: 'Marker', value: 'marker', symbol: '●' },
-  { label: 'City', value: 'city', symbol: '▦' },
-  { label: 'Castle', value: 'castle', symbol: '♜' },
-  { label: 'Tower', value: 'tower', symbol: '▮' },
-  { label: 'Dungeon', value: 'dungeon', symbol: '⛓' },
-  { label: 'Temple', value: 'temple', symbol: '⛪' },
-  { label: 'Camp', value: 'camp', symbol: '△' },
-  { label: 'Harbor', value: 'harbor', symbol: '⚓' },
-  { label: 'Ruins', value: 'ruins', symbol: '◫' },
-  { label: 'Quest', value: 'quest', symbol: '★' },
-  { label: 'Skull', value: 'skull', symbol: '☠' },
-  { label: 'Book', value: 'book', symbol: '☰' },
-]
 
 const MAP_RELEVANT_ENTITY_TYPES = new Set([
   'location',
@@ -1602,9 +1703,24 @@ const mapOptions = computed(() => {
     .sort((a, b) => a.title.localeCompare(b.title))
 })
 
+// Map Pin Configuration pass -- resolves through the World's own Marker
+// Style catalog instead of the old hardcoded ICON_OPTIONS list. Only ever
+// called with a pin's OWN stored icon id (never the unrelated Entity
+// Location-block `locationType` field formatLocationType below also
+// handles), so there is no domain collision in redefining this.
 function iconLabel(icon: string | null | undefined) {
-  const match = ICON_OPTIONS.find((opt) => opt.value === icon)
-  return match?.label || 'Marker'
+  return resolveMapPinMarkerStyleLabel(effectiveMapPinSettings.value.markerStyles, icon)
+}
+
+// Map Pin Configuration pass -- resolves a pin's stored Type id through
+// the World's own Pin Types catalog. Deliberately a SEPARATE function from
+// formatLocationType below: that one is also called with the Entity
+// Location block's own free-text `locationType` field
+// (pinLocationMetaLines), which has nothing to do with this catalog --
+// conflating the two would make an entity's location type resolve (or
+// fail to resolve) against pin Type ids it was never one of.
+function pinTypeLabel(value: unknown) {
+  return resolveMapPinTypeLabel(effectiveMapPinSettings.value.pinTypes, value)
 }
 
 function formatLocationType(value: any) {
@@ -1663,7 +1779,7 @@ const selectedPinContextEntity = computed(() => {
   const pin = selectedPin.value
   if (!pin) return null
 
-  const displayType = formatLocationType(pin.pinType) || 'Location'
+  const displayType = pinTypeLabel(pin.pinType) || 'Location'
   const tags = [
     iconLabel(pin.icon),
     pin.hasLinkedEntity ? 'Linked Article' : '',
@@ -1874,6 +1990,25 @@ watch(pendingSearchSelection, async (selection) => {
         />
         <span>{{ currentImageOverlayObject ? 'Edit Overlay' : 'Add Overlay' }}</span>
       </button>
+
+      <!-- Map Pin Configuration pass -- the GM-reachable entry point to
+           AdminMapPinSettingsPanel.vue called out in CLAUDE.md's Game
+           Admin section: reachable here without platform-admin status,
+           since /worlds/:id/admin is gated by a platform-admin
+           middleware a World GM may not satisfy. Owner/GM only
+           (world.settings.edit). -->
+      <button
+        v-if="mode === 'build' && canManagePinSettings"
+        type="button"
+        class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        @click="showPinSettingsPanel = true"
+      >
+        <UIcon
+          name="i-lucide-map-pin"
+          class="eldra-map-control-icon h-4 w-4"
+        />
+        <span>Pin Settings</span>
+      </button>
     </div>
 
 
@@ -1892,7 +2027,7 @@ watch(pendingSearchSelection, async (selection) => {
     <MapSelectedPinCard
       :open="Boolean(selectedPin && mode === 'build' && activeBuildTool !== 'image-overlay' && !showPinEditor)"
       :selected-pin="selectedPin"
-      :format-location-type="formatLocationType"
+      :format-location-type="pinTypeLabel"
       :icon-label="iconLabel"
       @edit="editPin(selectedPin)"
       @delete="deletePin(selectedPin.id)"
@@ -1929,6 +2064,12 @@ watch(pendingSearchSelection, async (selection) => {
       :world-members="worldMembersForAudience"
       :world-members-pending="worldMembersForAudiencePending"
       :world-members-error="worldMembersForAudienceError"
+      :map-pin-settings="mapPinSettings"
+      :map-pin-settings-pending="mapPinSettingsPending"
+      :map-pin-settings-error="mapPinSettingsError"
+      :can-manage-pin-settings="canManagePinSettings"
+      :adding-pin-type="addingPinType"
+      :add-pin-type-error="addPinTypeError"
       @close="closePinEditor"
       @save="savePin"
       @create-article="createArticleFromPin"
@@ -1937,6 +2078,8 @@ watch(pendingSearchSelection, async (selection) => {
       @confirm-move="confirmMovePin"
       @cancel-move="cancelMovePin"
       @set-audience="(value) => editingPin?.id && setPinAudience(editingPin.id, value)"
+      @add-pin-type="addPinType"
+      @select-added-pin-type="(id) => { if (editingPin) editingPin.pinType = id }"
     />
 
     <MapImageOverlayEditor
@@ -1952,6 +2095,18 @@ watch(pendingSearchSelection, async (selection) => {
       @remove="removeImageOverlay"
       @set-visibility="(value) => editingImageOverlay?.objectId && setObjectVisibility(editingImageOverlay.objectId, value)"
     />
+
+    <UModal
+      v-if="canManagePinSettings"
+      v-model:open="showPinSettingsPanel"
+      title="Map Pin Settings"
+      description="Manage this World's Pin Types, Marker Styles, and pin color palette."
+      :ui="{ content: 'max-w-3xl' }"
+    >
+      <template #body>
+        <AdminMapPinSettingsPanel :world-id="worldId" />
+      </template>
+    </UModal>
 
   </div>
 </template>

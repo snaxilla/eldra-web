@@ -32,7 +32,16 @@
 // tells already-connected clients, scoped to the right World, that SOME
 // visibility-relevant write just happened for one of three cause areas.
 
-export type MapVisibilityChangeScope = 'map' | 'layer-objects' | 'pins'
+// Map Pin Configuration pass -- 'pin-settings' is intentionally a SIBLING
+// scope, not folded into 'pins': 'pins' means "the pin ROWS for the
+// active map changed" (map-scoped), while 'pin-settings' means "this
+// World's shared Pin Types/Marker Styles/Colors catalog changed"
+// (World-scoped, independent of which map is active). Conflating them
+// would make the client's map-scoped refetch-planning logic
+// (resolveMapVisibilityRefetchPlan) -- which deliberately skips refetching
+// when the active map just changed, since a map change already triggers
+// its own fetch -- incorrectly skip a catalog refresh too.
+export type MapVisibilityChangeScope = 'map' | 'layer-objects' | 'pins' | 'pin-settings'
 
 type MapRealtimeClient = {
   id: string

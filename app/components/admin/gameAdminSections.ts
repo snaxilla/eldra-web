@@ -37,6 +37,7 @@ export type GameAdminPanelKey =
   | 'health'
   | 'setup'
   | 'properties'
+  | 'map-pins'
 
 // PROCESS 2.0 -- GAME ADMIN IA & PLAYER OPERATIONS: this exact order and
 // these exact labels, agreed before implementation (this task's own
@@ -61,5 +62,9 @@ export const GAME_ADMIN_SECTIONS: readonly (AdminRailSection & { key: GameAdminP
   // section above, which edits WORLD CONTENT (party, inventory, content
   // packs, etc.) rather than the World record itself.
   { key: 'properties', label: 'World Properties', icon: 'i-lucide-settings' },
+  // Map Pin Configuration pass -- same grouping logic as World Properties
+  // above: a World-level settings section (`world.settings.edit`), not
+  // World content.
+  { key: 'map-pins', label: 'Map Pins', icon: 'i-lucide-map-pin' },
   { key: 'setup', label: 'Page Setup', icon: 'i-lucide-sliders-horizontal' }
 ] as const

@@ -2,6 +2,16 @@
 import MapPinEditorHeader from '~/components/world/map/MapPinEditorHeader.vue'
 import AudienceMemberPicker from '~/components/AudienceMemberPicker.vue'
 import type { Audience, AudienceMember } from '~/lib/eldra/audience'
+import {
+  DEFAULT_MAP_PIN_SETTINGS,
+  activeMapPinOptions,
+  findDuplicateLabel,
+  findMapPinOption,
+  isBlankMapPinOptionLabel,
+  resolveMapPinTypeLabel,
+  type MapPinSettings
+} from '~/lib/eldra/map-pin-styles'
+import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
 
 const props = defineProps<{
   open: boolean
@@ -42,6 +52,24 @@ const props = defineProps<{
   // itself -- a roster load failure only ever empties `worldMembers`.
   worldMembersPending?: boolean
   worldMembersError?: string
+  // Map Pin Configuration pass -- the World's editable Pin Types, Marker
+  // Styles, and pin color palette (fetched by the parent page, same
+  // loading/error-separation pattern as worldMembers above). Absent/still
+  // loading falls back to DEFAULT_MAP_PIN_SETTINGS below so the editor
+  // never blocks on this fetch or silently empties a pin's own stored
+  // values while it's in flight.
+  mapPinSettings?: MapPinSettings
+  mapPinSettingsPending?: boolean
+  mapPinSettingsError?: string
+  // Owner/GM only (world.settings.edit -- see
+  // canManageMapPinSettings's own header) -- gates the "Add Type…"
+  // affordance. A Worldbuilder can still edit a pin's Type from the
+  // existing options, just not add a new one.
+  canManagePinSettings?: boolean
+  // True while the parent is persisting a newly-added Type; keeps the
+  // inline form open (not the whole editor) and its Save button disabled.
+  addingPinType?: boolean
+  addPinTypeError?: string
 }>()
 
 const emit = defineEmits<{
@@ -53,6 +81,16 @@ const emit = defineEmits<{
   (e: 'confirm-move'): void
   (e: 'cancel-move'): void
   (e: 'set-audience', value: Audience): void
+  // Both carry a single string payload, so @typescript-eslint/
+  // unified-signatures requires one merged overload -- 'add-pin-type's
+  // payload is the trimmed, validated-client-side LABEL (id generation is
+  // server-side, see map-pin-styles.ts's reconcileList: "it is not this
+  // function's job to let a client invent its own identity for a stable
+  // option"); 'select-added-pin-type's payload is the resulting option ID,
+  // fired once the just-added Type round-trips back through
+  // mapPinSettings with a real server-assigned id, for the parent to
+  // apply to its own editingPin ref (the prop's actual owner).
+  (e: 'add-pin-type' | 'select-added-pin-type', value: string): void
 }>()
 
 // No separate Save step, mirroring the old visibility toggle's own
@@ -69,49 +107,116 @@ const specificPlayerAccountIds = computed<string[]>(() =>
   props.audience?.mode === 'specific-players' ? [...props.audience.accountIds] : []
 )
 
-const PIN_TYPE_OPTIONS = [
-  { label: 'Location', value: 'location' },
-  { label: 'Village', value: 'village' },
-  { label: 'Town', value: 'town' },
-  { label: 'City', value: 'city' },
-  { label: 'Capital', value: 'capital' },
-  { label: 'Fortress', value: 'fortress' },
-  { label: 'Outpost', value: 'outpost' },
-  { label: 'Region', value: 'region' },
-  { label: 'Wilderness', value: 'wilderness' },
-  { label: 'Dungeon', value: 'dungeon' },
-  { label: 'Ruin', value: 'ruin' },
-  { label: 'Cave', value: 'cave' },
-  { label: 'Temple', value: 'temple' },
-  { label: 'Landmark', value: 'landmark' },
-  { label: 'District', value: 'district' },
-  { label: 'Building', value: 'building' },
-  { label: 'Shop', value: 'shop' },
-  { label: 'Tavern', value: 'tavern' },
-  { label: 'Guildhall', value: 'guildhall' },
-  { label: 'Residence', value: 'residence' },
-  { label: 'Point of Interest', value: 'point_of_interest' }
-]
+// Map Pin Configuration pass -- the World's own editable catalog replaces
+// the old hardcoded PIN_TYPE_OPTIONS/PIN_COLORS/ICON_OPTIONS consts.
+// Falling back to DEFAULT_MAP_PIN_SETTINGS (rather than an empty list)
+// while mapPinSettings hasn't loaded yet means the editor always has a
+// usable, non-empty option set -- "Loading or settings-fetch failure must
+// not erase stored pin values or save fallback defaults over them" (task
+// SCOPE) is about not WRITING a fallback over real settings, not about
+// leaving the picker list empty while loading.
+const settings = computed<MapPinSettings>(() => props.mapPinSettings ?? DEFAULT_MAP_PIN_SETTINGS)
 
-const PIN_COLORS = [
-  '#3b82f6', '#10b981', '#f59e0b', '#ef4444',
-  '#8b5cf6', '#ec4899', '#06b6d4', '#f97316',
-]
+// Each list is "every active option, PLUS the pin's own current value if
+// it isn't one of those" -- covers a retired option (still rendered, just
+// not offered to NEW pins) and a legacy/custom value with no catalog
+// entry at all (task SCOPE: "Existing custom/unknown values must remain
+// visible and survive unrelated edits").
+const pinTypeOptions = computed(() => {
+  const active = activeMapPinOptions(settings.value.pinTypes)
+  const currentId = typeof props.editingPin?.pinType === 'string' ? props.editingPin.pinType : ''
+  if (!currentId || active.some((option) => option.id === currentId)) return active
+  const existing = findMapPinOption(settings.value.pinTypes, currentId)
+  return [...active, existing ?? { id: currentId, label: resolveMapPinTypeLabel(settings.value.pinTypes, currentId) }]
+})
 
-const ICON_OPTIONS = [
-  { label: 'Marker', value: 'marker', symbol: '●' },
-  { label: 'City', value: 'city', symbol: '▦' },
-  { label: 'Castle', value: 'castle', symbol: '♜' },
-  { label: 'Tower', value: 'tower', symbol: '▮' },
-  { label: 'Dungeon', value: 'dungeon', symbol: '⛓' },
-  { label: 'Temple', value: 'temple', symbol: '⛪' },
-  { label: 'Camp', value: 'camp', symbol: '△' },
-  { label: 'Harbor', value: 'harbor', symbol: '⚓' },
-  { label: 'Ruins', value: 'ruins', symbol: '◫' },
-  { label: 'Quest', value: 'quest', symbol: '★' },
-  { label: 'Skull', value: 'skull', symbol: '☠' },
-  { label: 'Book', value: 'book', symbol: '☰' },
-]
+const markerStyleOptions = computed(() => {
+  const active = activeMapPinOptions(settings.value.markerStyles)
+  const currentId = typeof props.editingPin?.icon === 'string' ? props.editingPin.icon : ''
+  if (!currentId || active.some((option) => option.id === currentId)) return active
+  const existing = findMapPinOption(settings.value.markerStyles, currentId)
+  // A legacy pin's `icon` column always WAS the glyph key directly (no
+  // separate style id pre-pass) -- treat the raw value as both id and
+  // icon key, same fallback resolveMapPinMarkerIconKey documents.
+  return [...active, existing ?? { id: currentId, label: currentId, icon: currentId }]
+})
+
+const colorOptions = computed(() => {
+  const active = activeMapPinOptions(settings.value.pinColors)
+  const currentId = typeof props.editingPin?.color === 'string' ? props.editingPin.color : ''
+  if (!currentId || active.some((option) => option.id === currentId)) return active
+  const existing = findMapPinOption(settings.value.pinColors, currentId)
+  return [...active, existing ?? { id: currentId, label: currentId, hex: currentId }]
+})
+
+// Live combined preview -- same rendering path as the map itself
+// (WorldMapLeaflet.client.vue's makePinHtml also calls buildMapPinSvgMarkup).
+const livePreviewMarkup = computed(() => buildMapPinSvgMarkup(props.editingPin?.color, props.editingPin?.icon))
+
+function markerSwatchMarkup(icon: string): string {
+  return buildMapPinSvgMarkup(props.editingPin?.color, icon)
+}
+
+// "Add Type…" inline form. Opening/canceling never touches editingPin --
+// the pin draft is untouched until a new Type is actually created and
+// selected below.
+const addingTypeFormOpen = ref(false)
+const newTypeLabel = ref('')
+const addTypeLocalError = ref('')
+let pendingNewTypeLabel: string | null = null
+
+function openAddTypeForm() {
+  addingTypeFormOpen.value = true
+  newTypeLabel.value = ''
+  addTypeLocalError.value = ''
+}
+
+function cancelAddType() {
+  addingTypeFormOpen.value = false
+  newTypeLabel.value = ''
+  addTypeLocalError.value = ''
+  pendingNewTypeLabel = null
+}
+
+function submitAddType() {
+  const label = newTypeLabel.value.trim()
+  if (isBlankMapPinOptionLabel(label)) {
+    addTypeLocalError.value = 'Name cannot be blank.'
+    return
+  }
+  if (findDuplicateLabel(label, settings.value.pinTypes.map((option) => option.label))) {
+    addTypeLocalError.value = 'A Type with this name already exists.'
+    return
+  }
+
+  addTypeLocalError.value = ''
+  pendingNewTypeLabel = label
+  emit('add-pin-type', label)
+}
+
+// Once the parent's mapPinSettings prop reflects the newly-created Type
+// (round-tripped through the server, which is what actually assigns its
+// id), tell the PARENT to select it on the pin and close the form --
+// "Adding a Type ... selects it immediately" (task SCOPE). Emits rather
+// than mutating `editingPin.pinType` directly here: `editingPin` is a
+// prop, and the parent (which owns the underlying ref) is the only
+// legitimate place to assign to it -- the pre-existing direct-mutation
+// sites elsewhere in this file (`editingPin.color = opt.id` etc.) are
+// their own already-tracked debt, not a license to add another one.
+watch(
+  () => props.mapPinSettings?.pinTypes,
+  (list) => {
+    if (!pendingNewTypeLabel || !list) return
+    const key = pendingNewTypeLabel.trim().toLowerCase()
+    const created = list.find((option) => option.label.trim().toLowerCase() === key)
+    if (created) {
+      emit('select-added-pin-type', created.id)
+      pendingNewTypeLabel = null
+      addingTypeFormOpen.value = false
+      newTypeLabel.value = ''
+    }
+  }
+)
 </script>
 
 <template>
@@ -141,6 +246,10 @@ const ICON_OPTIONS = [
               {{ createEntitySuccess }}
             </div>
 
+            <div v-if="mapPinSettingsError" class="rounded-none border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+              Couldn't load this World's custom pin Types/styles/colors ({{ mapPinSettingsError }}) -- showing the built-in defaults instead. This pin's own saved values are unaffected.
+            </div>
+
             <div>
               <label class="mb-1.5 block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Title</label>
               <input
@@ -152,31 +261,81 @@ const ICON_OPTIONS = [
             </div>
 
               <div>
-                <label class="mb-1.5 block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Type</label>
+                <div class="mb-1.5 flex items-center justify-between gap-3">
+                  <label class="block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Type</label>
+                  <button
+                    v-if="canManagePinSettings && !addingTypeFormOpen"
+                    type="button"
+                    class="text-xs font-medium text-eldra-accent-text hover:underline"
+                    @click="openAddTypeForm"
+                  >
+                    + Add Type…
+                  </button>
+                </div>
                 <select
                   v-model="editingPin.pinType"
                   class="eldra-input w-full rounded-none px-4 py-2.5 text-sm text-eldra-accent-text"
                 >
                   <option
-                    v-for="opt in PIN_TYPE_OPTIONS"
-                    :key="opt.value"
-                    :value="opt.value"
+                    v-for="opt in pinTypeOptions"
+                    :key="opt.id"
+                    :value="opt.id"
                     class="bg-[#090909] text-eldra-accent-text"
                   >
                     {{ opt.label }}
                   </option>
                 </select>
+
+                <div
+                  v-if="addingTypeFormOpen"
+                  class="mt-2 space-y-2 border border-eldra-accent/22 bg-eldra-panel/50 p-3"
+                >
+                  <label class="block text-xs uppercase tracking-[0.2em] text-eldra-text-faint">New Type Name</label>
+                  <input
+                    v-model="newTypeLabel"
+                    type="text"
+                    placeholder="e.g. Shrine"
+                    class="eldra-input w-full rounded-none px-3 py-2 text-sm placeholder-[#756a57]"
+                    :disabled="addingPinType"
+                    @keydown.enter.prevent="submitAddType"
+                  >
+                  <p v-if="addTypeLocalError || addPinTypeError" class="text-xs text-red-300">
+                    {{ addTypeLocalError || addPinTypeError }}
+                  </p>
+                  <p class="text-xs text-eldra-text-faint">
+                    This adds a new Type for this World -- it does not save this pin.
+                  </p>
+                  <div class="flex gap-2">
+                    <button
+                      type="button"
+                      class="eldra-button flex-1 rounded-none py-1.5 text-xs"
+                      :disabled="addingPinType"
+                      @click="cancelAddType"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      class="eldra-button flex-1 rounded-none py-1.5 text-xs font-medium disabled:opacity-50"
+                      :disabled="addingPinType || !newTypeLabel.trim()"
+                      @click="submitAddType"
+                    >
+                      {{ addingPinType ? 'Adding…' : 'Add Type' }}
+                    </button>
+                  </div>
+                </div>
               </div>
             <div>
               <label class="mb-1.5 block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Color</label>
               <div class="flex flex-wrap gap-2">
                 <button
-                  v-for="c in PIN_COLORS"
-                  :key="c"
+                  v-for="opt in colorOptions"
+                  :key="opt.id"
                   type="button"
+                  :title="opt.label"
                   class="h-7 w-7 rounded-full border-2 transition"
-                  :style="{ background: c, borderColor: editingPin.color === c ? 'white' : 'transparent' }"
-                  @click="editingPin.color = c"
+                  :style="{ background: opt.hex, borderColor: editingPin.color === opt.id ? 'white' : 'transparent' }"
+                  @click="editingPin.color = opt.id"
                 />
               </div>
             </div>
@@ -185,19 +344,26 @@ const ICON_OPTIONS = [
               <label class="mb-1.5 block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Marker Style</label>
               <div class="grid grid-cols-2 gap-2">
                 <button
-                  v-for="opt in ICON_OPTIONS"
-                  :key="opt.value"
+                  v-for="opt in markerStyleOptions"
+                  :key="opt.id"
                   type="button"
-                  class="rounded-none border px-3 py-2 text-left transition"
-                  :class="editingPin.icon === opt.value
+                  class="flex items-center gap-2 rounded-none border px-3 py-2 text-left transition"
+                  :class="editingPin.icon === opt.id
                     ? 'border-eldra-accent/48 bg-eldra-accent/14 text-eldra-text-strong'
                     : 'border-eldra-accent/22 bg-eldra-panel/72 text-eldra-text-soft hover:bg-eldra-accent/10'"
-                  @click="editingPin.icon = opt.value"
+                  @click="editingPin.icon = opt.id"
                 >
-                  <div class="text-lg leading-none">{{ opt.symbol }}</div>
-                  <div class="mt-1 text-xs">{{ opt.label }}</div>
+                  <!-- eslint-disable-next-line vue/no-v-html -- developer-authored catalog SVG only, never user input (see map-pin-icon-catalog.ts's own header) -->
+                  <span class="h-6 w-5 shrink-0" v-html="markerSwatchMarkup(opt.icon)" />
+                  <span class="text-xs">{{ opt.label }}</span>
                 </button>
               </div>
+            </div>
+
+            <div class="flex items-center gap-3 border-t border-eldra-accent/18 pt-3">
+              <!-- eslint-disable-next-line vue/no-v-html -- developer-authored catalog SVG only, never user input -->
+              <div class="h-12 w-9 shrink-0" v-html="livePreviewMarkup" />
+              <p class="text-xs text-eldra-text-faint">Live preview of this pin's color and marker style, as it will appear on the map.</p>
             </div>
 
             <div>

@@ -116,6 +116,15 @@ describe('map-realtime-bridge', () => {
     broken()
   })
 
+  it('delivers a pin-settings scope -- Map Pin Configuration pass, a sibling scope to pins (World-scoped catalog, not map-scoped rows)', () => {
+    const client = register({ worldId: '5' })
+
+    broadcastMapVisibilityChanged('5', 'pin-settings')
+
+    expect(client.sends).toHaveLength(1)
+    expect(client.sends[0]).toMatchObject({ scope: 'pin-settings' })
+  })
+
   it('reports connected client count via mapRealtimeBridgeStatus', () => {
     register({ worldId: '5' })
     register({ worldId: '5' })

@@ -21,6 +21,7 @@ import {
   setResponseStatus
 } from 'h3'
 import { isLayerReadable, requireMapReadAccess } from '../../../../../../utils/map-visibility'
+import { fetchPresetAsset, THUMBNAIL_PRESETS } from '../../../../../../utils/asset-preset-transform'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -59,6 +60,54 @@ export default defineEventHandler(async (event) => {
 
   if (!baseUrl || !token) {
     throw createError({ statusCode: 500, statusMessage: 'Missing Directus configuration' })
+  }
+
+  // Map Card Thumbnail pass -- same `?preset=card` mechanism as the
+  // generic `/api/assets/[id].get.ts` (Directus on-the-fly transform
+  // first, falling back to media-thumbnails.ts's own bounded sharp
+  // generator only for the verified oversized-source case -- see that
+  // module's own header), reused via fetchPresetAsset rather than
+  // duplicated here. Kept entirely BEHIND this route's own
+  // requireMapReadAccess/isLayerReadable checks above, which already ran
+  // -- never the generic route's weaker "any resolved Principal" posture.
+  // A caller with no/unrecognized preset falls through to the existing,
+  // byte-for-byte-unchanged code below.
+  const presetKey = String(getQuery(event).preset || '')
+  const preset = THUMBNAIL_PRESETS[presetKey]
+
+  if (preset) {
+    // `?preset=card` serves different bytes than the plain original for
+    // the same file id, so the validator must include the preset --
+    // same reasoning as the generic route's own mapOwnedEtag.
+    const presetEtag = `"${fileId}-${presetKey}"`
+
+    // This response always varies by Principal (same as the plain-asset
+    // path below), so a match is served as a revalidation hit without
+    // ever re-fetching or re-generating anything.
+    if (getHeader(event, 'if-none-match') === presetEtag) {
+      setHeader(event, 'cache-control', 'private, no-cache, must-revalidate')
+      setHeader(event, 'etag', presetEtag)
+      setResponseStatus(event, 304)
+      return null
+    }
+
+    const authHeaders = { Authorization: `Bearer ${token}`, Accept: '*/*' }
+    const result = await fetchPresetAsset({ baseUrl, authHeaders, fileId, presetKey })
+
+    setHeader(event, 'cache-control', 'private, no-cache, must-revalidate')
+    setHeader(event, 'etag', presetEtag)
+
+    if (result.kind === 'transform') {
+      const contentType = result.response.headers.get('content-type')
+      const contentLength = result.response.headers.get('content-length')
+      if (contentType) setHeader(event, 'content-type', contentType)
+      if (contentLength) setHeader(event, 'content-length', Number(contentLength))
+      return result.response.body
+    }
+
+    setHeader(event, 'content-type', result.contentType)
+    setHeader(event, 'content-length', result.buffer.length)
+    return result.buffer
   }
 
   const ifNoneMatch = getHeader(event, 'if-none-match')

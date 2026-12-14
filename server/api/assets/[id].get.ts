@@ -51,55 +51,10 @@ import {
   setResponseStatus
 } from 'h3'
 import {
-  getOrGenerateThumbnail,
-  THUMBNAIL_CONTENT_TYPE,
-  THUMBNAIL_MAX_DIMENSION,
-  THUMBNAIL_QUALITY,
-  ThumbnailGenerationOverloadedError,
-  toNodeReadable
-} from '../../utils/media-thumbnails'
+  fetchPresetAsset,
+  THUMBNAIL_PRESETS
+} from '../../utils/asset-preset-transform'
 import { classifyMapOwnedAsset } from '../../utils/map-visibility'
-
-// A small, fixed, named set -- per instruction ("keep card requests
-// limited to a small supported set of sizes/formats") -- never an
-// arbitrary caller-supplied width/height. Today there is exactly one:
-// the gallery/picker card size. A second preset (e.g. a larger "detail"
-// size) would be a one-line addition here, not a redesign.
-const PRESETS: Record<string, { width: number; height: number }> = {
-  card: { width: THUMBNAIL_MAX_DIMENSION, height: THUMBNAIL_MAX_DIMENSION }
-}
-
-// Verified against Directus 11.12.0's own source
-// (@directus/api/dist/services/assets.js, AssetsService.getAsset):
-// `IllegalAssetTransformationError` has exactly ONE throw site in that
-// file, always with the literal `{ invalidTransformations: ['width',
-// 'height'] }`, guarding exactly `!width || !height ||
-// width > ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION ||
-// height > ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION`. Confirmed empirically
-// too, against a disposable instance: `storage_asset_transform: 'none'`,
-// `'presets'` with no matching preset, an invalid `fit`/`format`/
-// `quality`/negative-`width` query all respond with a DIFFERENT code
-// (`INVALID_QUERY`) -- never this one. So today, this code is never
-// shared with another transformation-policy failure. Checked anyway
-// (review instruction: require verified oversized-source evidence
-// through the actual response, not the bare code alone) by also
-// requiring `invalidTransformations` to actually name a dimension field
-// -- defense in depth against a future Directus version ever reusing
-// this same code for an unrelated field (e.g. an invalid `fit`), which
-// this additional check would then correctly NOT treat as "oversized."
-function isIllegalAssetTransformation(body: unknown): boolean {
-  if (!body || typeof body !== 'object') return false
-  const errors = (body as { errors?: unknown }).errors
-  if (!Array.isArray(errors)) return false
-  return errors.some((entry) => {
-    if (!entry || typeof entry !== 'object') return false
-    const extensions = (entry as { extensions?: unknown }).extensions
-    if (!extensions || typeof extensions !== 'object') return false
-    const { code, invalidTransformations } = extensions as { code?: unknown; invalidTransformations?: unknown }
-    if (code !== 'ILLEGAL_ASSET_TRANSFORMATION') return false
-    return Array.isArray(invalidTransformations) && invalidTransformations.some((field) => field === 'width' || field === 'height')
-  })
-}
 
 // `mapOwnedEtag`, when given, replaces BOTH of Directus's own caching
 // headers with a revalidate-before-reuse policy -- see the call site's
@@ -176,7 +131,7 @@ export default defineEventHandler(async (event) => {
   const authHeaders = { Authorization: `Bearer ${token}`, Accept: '*/*' }
 
   const presetKey = String(getQuery(event).preset || '')
-  const preset = PRESETS[presetKey]
+  const preset = THUMBNAIL_PRESETS[presetKey]
 
   // A map/overlay-used file must revalidate before reuse, so hiding the
   // map (or hiding the last visible pin/article that was keeping a
@@ -202,79 +157,34 @@ export default defineEventHandler(async (event) => {
   }
 
   if (preset) {
-    const transformUrl =
-      `${baseUrl}/assets/${encodedId}?width=${preset.width}&height=${preset.height}` +
-      `&fit=inside&format=webp&quality=${THUMBNAIL_QUALITY}`
+    // Shared Directus-transform-then-sharp-fallback policy -- see
+    // media-thumbnails.ts's own header; kept in one place rather than
+    // duplicated here and in the map-scoped twin route.
+    const result = await fetchPresetAsset({ baseUrl, authHeaders, fileId: id, presetKey })
 
-    const transformRes = await fetch(transformUrl, { headers: authHeaders })
-
-    if (transformRes.ok) {
-      forwardDirectusHeaders(event, transformRes, mapOwnedEtag)
-      return transformRes.body
+    if (result.kind === 'transform') {
+      forwardDirectusHeaders(event, result.response, mapOwnedEtag)
+      return result.response.body
     }
 
-    const rawBody = await transformRes.text()
-    let parsedBody: unknown
-    try {
-      parsedBody = JSON.parse(rawBody)
-    } catch {
-      parsedBody = null
+    setHeader(event, 'content-type', result.contentType)
+    setHeader(event, 'content-length', result.buffer.length)
+    if (mapOwnedEtag) {
+      // Map/overlay-used file: the BYTES are still immutable, but
+      // the authorization to see them is not, so this derivative
+      // revalidates like every other map-owned response rather than
+      // being cached for a year.
+      setHeader(event, 'cache-control', 'private, no-cache, must-revalidate')
+      setHeader(event, 'etag', mapOwnedEtag)
+    } else {
+      // Content-addressed in effect: this exact fileId's bytes never
+      // change in place (confirmed -- no PATCH/replace-in-place path
+      // exists for Directus files anywhere in this codebase), so this
+      // is safe to cache indefinitely, matching map-tiles.ts's own
+      // convention for its own immutable derivative output.
+      setHeader(event, 'cache-control', 'public, max-age=31536000, immutable')
     }
-
-    if (transformRes.status === 400 && isIllegalAssetTransformation(parsedBody)) {
-      // Fallback path -- the source exceeds Directus's own transform
-      // size ceiling (media-thumbnails.ts's own header explains why this
-      // is handled here rather than by raising that ceiling).
-      try {
-        const buffer = await getOrGenerateThumbnail(id, async () => {
-          const originalRes = await fetch(`${baseUrl}/assets/${encodedId}`, { headers: authHeaders })
-          if (!originalRes.ok) {
-            const text = await originalRes.text()
-            throw createError({ statusCode: originalRes.status, statusMessage: text || `Failed to load asset ${id}` })
-          }
-          return toNodeReadable(originalRes.body)
-        })
-
-        setHeader(event, 'content-type', THUMBNAIL_CONTENT_TYPE)
-        setHeader(event, 'content-length', buffer.length)
-        if (mapOwnedEtag) {
-          // Map/overlay-used file: the BYTES are still immutable, but
-          // the authorization to see them is not, so this derivative
-          // revalidates like every other map-owned response rather than
-          // being cached for a year.
-          setHeader(event, 'cache-control', 'private, no-cache, must-revalidate')
-          setHeader(event, 'etag', mapOwnedEtag)
-        } else {
-          // Content-addressed in effect: this exact fileId's bytes never
-          // change in place (confirmed -- no PATCH/replace-in-place path
-          // exists for Directus files anywhere in this codebase), so this
-          // is safe to cache indefinitely, matching map-tiles.ts's own
-          // convention for its own immutable derivative output.
-          setHeader(event, 'cache-control', 'public, max-age=31536000, immutable')
-        }
-        return buffer
-      } catch (error) {
-        if (error instanceof ThumbnailGenerationOverloadedError) {
-          // Explicit overload behavior (per instruction) -- never a
-          // silent hang, never a fallback to the original.
-          throw createError({ statusCode: 503, statusMessage: error.message })
-        }
-        const typed = error as { statusCode?: number; message?: string }
-        if (typed?.statusCode) throw error
-        throw createError({
-          statusCode: 502,
-          statusMessage: `Could not generate a preview for asset ${id}: ${typed?.message || error}`
-        })
-      }
-    }
-
-    // Any other transform failure (not the oversized-image case) --
-    // propagate exactly as the non-preset path already would, never
-    // silently fall back to the original.
-    throw createError({
-      statusCode: transformRes.status,
-      statusMessage: rawBody || `Failed to load asset ${id}`
-    })
+    return result.buffer
   }
 
   const res = await fetch(`${baseUrl}/assets/${encodedId}`, { headers: authHeaders })

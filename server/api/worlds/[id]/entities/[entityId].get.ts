@@ -4,6 +4,7 @@ import { directusServiceRequest } from '../../../../utils/directus'
 import { mayReadRecord } from '../../../../utils/record-visibility'
 import { collectionSummaryDisplayType, collectionSummaryFacet, collectionSummaryMetaLines } from '../../../../utils/entity-collection-summary'
 import { filterArticleOverrideBlocks } from '../../../../utils/article-restricted-blocks'
+import { mayReadWorldArticle } from '../../../../utils/world-article-visibility'
 
 const RACE_FLUFF_FILE = '/opt/eldra/datasets/5etools-src/data/fluff-races.json'
 
@@ -252,6 +253,24 @@ export default defineEventHandler(async (event) => {
     })
   ])
 
+  const rawBlocks = Array.isArray(blocksRes?.data) ? blocksRes.data : []
+
+  // GM-only articles by default pass. Checked against the RAW blocks
+  // (before Restricted Block filtering below) and BEFORE it, so "a
+  // Restricted Block grant never opens an unreadable article" holds
+  // structurally. Same 404 (not 403) as the visibility check above, for
+  // the same reason: don't confirm existence to a reader who can't see
+  // it. `world.entity.edit` is the bypass (Owner+GM+Worldbuilder) --
+  // looser than Restricted Article Blocks' Owner/GM-only bypass, since
+  // this gate is all-or-nothing (see world-article-visibility.ts's own
+  // header for why that's safe).
+  if (!mayReadWorldArticle(principal, worldId, entity.entity_type, rawBlocks)) {
+    throw createError({
+      statusCode: 404,
+      statusMessage: 'Entity not found in this world'
+    })
+  }
+
   // Restricted Article Blocks pass. This route also seeds the Page
   // Builder's own edit draft (entities/[entityId]/index.vue) -- but a
   // non-Owner/GM editor (Worldbuilder included) never gets a Restricted
@@ -264,11 +283,7 @@ export default defineEventHandler(async (event) => {
   // CURRENTLY STORED article already contains a Restricted Block -- so a
   // Worldbuilder's edit draft being filtered here can never silently
   // erase a secret they were never shown.
-  const blocks = filterArticleOverrideBlocks(
-    Array.isArray(blocksRes?.data) ? blocksRes.data : [],
-    principal,
-    worldId
-  )
+  const blocks = filterArticleOverrideBlocks(rawBlocks, principal, worldId)
   const statblock = Array.isArray(statblockRes?.data) ? (statblockRes.data[0] || null) : null
   const actions = Array.isArray(actionsRes?.data) ? actionsRes.data : []
   const monsterProfile = Array.isArray(monsterProfileRes?.data) ? (monsterProfileRes.data[0] || null) : null

@@ -1,6 +1,7 @@
 import type { Principal } from './authorization'
 import { isWorldOwnerOrGM, mayReadRecord } from './record-visibility'
 import { isPinReadable, type MapVisibilityInfo } from './map-visibility'
+import { mayReadWorldArticle } from './world-article-visibility'
 import type { StoredPinVisibility } from '../../app/lib/eldra/map-pin-audience'
 
 type ResolvedPinRecord = {
@@ -193,6 +194,14 @@ async function loadEntityPreview(entityId: number | null, principal: Principal |
   )
 
   const blocks = Array.isArray(blocksJson?.data) ? blocksJson.data : []
+
+  // GM-only articles by default pass. "A readable pin doesn't grant access
+  // to its article" -- withheld with the exact same "same effect as no
+  // linked entity" semantics as the mayReadRecord check above, independent
+  // of pin visibility (map-visibility.ts), which is untouched.
+  if (principal && !mayReadWorldArticle(principal, entity.world_id, entity.entity_type, blocks)) {
+    return null
+  }
 
   return {
     id: Number(entity.id),

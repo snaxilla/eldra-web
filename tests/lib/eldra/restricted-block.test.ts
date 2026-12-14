@@ -74,14 +74,20 @@ describe('filterRestrictedBlocksFromHtml', () => {
     expect(filterRestrictedBlocksFromHtml(html, () => false)).toBe('<p>Before.</p><p>After.</p>')
   })
 
-  it('keeps a specific-players block for an included reader but strips its audience metadata', () => {
+  it('keeps a specific-players block for an included reader but strips its audience metadata, emitting a private-knowledge marker', () => {
     const html = restrictedDiv('specific-players', 'acct-yani,acct-bob', '<p>Secret text.</p>')
     const result = filterRestrictedBlocksFromHtml(html, (audience) =>
       audience.mode === 'specific-players' && audience.accountIds.includes('acct-yani')
     )
-    expect(result).toBe('<div><p>Secret text.</p></div>')
+    expect(result).toBe(
+      '<div data-eldra-private-knowledge="true">' +
+      '<span class="eldra-private-knowledge-label">Private knowledge</span>' +
+      '<p>Secret text.</p></div>'
+    )
     expect(result).not.toContain('data-eldra-audience-account-ids')
+    expect(result).not.toContain('data-eldra-audience-mode')
     expect(result).not.toContain('acct-bob')
+    expect(result).not.toContain('acct-yani')
   })
 
   it('removes a specific-players block entirely for an excluded reader', () => {
@@ -105,12 +111,22 @@ describe('filterRestrictedBlocksFromHtml', () => {
       audience.mode === 'specific-players' && audience.accountIds.includes('acct-a')
     )
 
-    expect(result).toBe('<p>Intro.</p><div><p>For A only.</p></div><p>Middle.</p><p>Outro.</p>')
+    expect(result).toBe(
+      '<p>Intro.</p>' +
+      '<div data-eldra-private-knowledge="true">' +
+      '<span class="eldra-private-knowledge-label">Private knowledge</span>' +
+      '<p>For A only.</p></div>' +
+      '<p>Middle.</p><p>Outro.</p>'
+    )
   })
 
-  it('strips metadata from a kept block even when the predicate allows everyone', () => {
+  it('strips metadata from a kept block even when the predicate allows everyone, emitting a private-knowledge marker', () => {
     const html = restrictedDiv('gm-only', '', '<p>GM secret.</p>')
     const result = filterRestrictedBlocksFromHtml(html, () => true)
-    expect(result).toBe('<div><p>GM secret.</p></div>')
+    expect(result).toBe(
+      '<div data-eldra-private-knowledge="true">' +
+      '<span class="eldra-private-knowledge-label">Private knowledge</span>' +
+      '<p>GM secret.</p></div>'
+    )
   })
 })

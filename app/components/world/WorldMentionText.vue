@@ -157,8 +157,22 @@ function sanitizeHtml(value: string) {
     ].join('')
   })
 
+  // The Restricted Block Tiptap node is the only producer of `<div>`
+  // anywhere in this HTML (and never nests one inside another -- its
+  // schema is `content: 'paragraph+'`), so the only `<div>` that should
+  // ever reach a reader is the server's own "Private knowledge" marker
+  // (see app/lib/eldra/restricted-block.ts's PRIVATE_KNOWLEDGE_ATTR).
+  // Rewrite that one to a clean, attribute-stripped form; any other
+  // `<div>` (should never occur) is dropped defensively rather than
+  // passed through.
+  html = html.replace(/<div\b([^>]*)>/gi, (_match, attrs) => {
+    return /\sdata-eldra-private-knowledge\s*=\s*"true"/i.test(String(attrs || ''))
+      ? '<div data-eldra-private-knowledge="true" class="eldra-private-knowledge">'
+      : ''
+  })
+
   const allowedTags = new Set([
-    'p', 'br', 'hr',
+    'p', 'br', 'hr', 'div',
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
     'strong', 'b', 'em', 'i', 'u', 's', 'strike',
     'mark', 'span', 'a',

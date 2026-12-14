@@ -237,7 +237,14 @@ export function buildReadableVisibilityFilter(
     _or: [
       { visibility: { _in: ['world', 'public'] } },
       { visibility: { _null: true } },
-      { visibility: { _eq: '' } },
+      // Directus 11.12.0 rejects `_eq: ''` outright ("You can't filter
+      // for an empty string in \"_eq\". Use \"_empty\" or \"_nempty\"
+      // instead") -- confirmed against a disposable instance, not
+      // merely read in changelogs. `_empty` also matches NULL, making
+      // this clause redundant with the one above for that case, but
+      // never wrong: both resolve to the same legacy-empty, readable
+      // branch `mayReadRecord`/`classifyVisibility` already treat as one.
+      { visibility: { _empty: true } },
       {
         _and: [
           { visibility: { _eq: 'private' } },

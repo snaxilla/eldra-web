@@ -1,0 +1,33 @@
+/* "Private knowledge" callout -- the read-mode presentation for a kept
+   Restricted Block (see app/lib/eldra/restricted-block.ts). Server-side
+   filtering already decides who receives this markup at all; this file
+   only draws the box for a reader who was sent it. Recognizable without
+   relying on color alone: a dashed border (distinct shape, not just
+   tint) plus a literal text label, independent of each other. */
+.eldra-private-knowledge {
+  display: block;
+  margin: 1.25em 0;
+  padding: 0.85em 1em 0.95em;
+  border: 1px dashed rgb(var(--eldra-accent-rgb) / 0.45);
+  background: rgb(var(--eldra-accent-rgb) / 0.06);
+  border-radius: 0.25rem;
+}
+
+.eldra-private-knowledge > p:first-of-type {
+  margin-top: 0;
+}
+
+.eldra-private-knowledge > p:last-child {
+  margin-bottom: 0;
+}
+
+.eldra-private-knowledge-label {
+  display: block;
+  margin-bottom: 0.45em;
+  font-family: var(--eldra-font-display, inherit);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgb(var(--eldra-accent-rgb) / 0.85);
+}

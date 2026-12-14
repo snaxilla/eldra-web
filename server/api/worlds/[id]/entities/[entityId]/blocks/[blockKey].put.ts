@@ -1,6 +1,7 @@
 import { requireCapability } from '../../../../../../utils/authorization'
 import { isWorldOwnerOrGM } from '../../../../../../utils/record-visibility'
 import { articleContainsRestrictedBlock } from '../../../../../../utils/article-restricted-blocks'
+import { worldArticleAudienceFromStored, worldArticleAudienceToStored } from '../../../../../../../app/lib/eldra/world-article-audience'
 
 function baseUrl() {
   return (process.env.DIRECTUS_URL || process.env.NUXT_PUBLIC_DIRECTUS_URL || '').replace(/\/$/, '')
@@ -119,6 +120,36 @@ export default defineEventHandler(async (event) => {
         statusCode: 403,
         statusMessage: 'Only the World Owner or GM can add a restricted block to an article'
       })
+    }
+  }
+
+  // GM-only articles by default pass -- write-side half. This PUT replaces
+  // the entire `data` object, never merges it, so a save that omits
+  // `data.audience` entirely (an ordinary prose edit from a client that
+  // hasn't loaded the audience control) must not silently erase a GM's
+  // earlier deliberate reveal: preserve the existing stored value in that
+  // case. When the incoming body DOES include an `audience` key, treat
+  // that as a deliberate attempt to set it -- an actual change away from
+  // the current value is refused for anyone but Owner/GM (reusing
+  // canManageArticleAudience's own gate, world-article-audience-
+  // eligibility.ts), while resending the unchanged current value (the
+  // client's normal save path once it has loaded the control) is always
+  // allowed, same as any other unchanged field.
+  if (blockKey === 'article_override') {
+    const existingAudienceStored = worldArticleAudienceToStored(worldArticleAudienceFromStored(existing?.data?.audience))
+
+    if (data && typeof data === 'object' && Object.prototype.hasOwnProperty.call(data, 'audience')) {
+      const incomingAudienceStored = worldArticleAudienceToStored(worldArticleAudienceFromStored(data.audience))
+      const changed = JSON.stringify(existingAudienceStored) !== JSON.stringify(incomingAudienceStored)
+
+      if (changed && !isWorldOwnerOrGM(principal, worldId)) {
+        throw createError({
+          statusCode: 403,
+          statusMessage: "Only the World Owner or GM can change an article's visibility"
+        })
+      }
+    } else if (existing?.data && Object.prototype.hasOwnProperty.call(existing.data, 'audience')) {
+      data.audience = existing.data.audience
     }
   }
 

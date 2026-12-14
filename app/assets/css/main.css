@@ -24,6 +24,7 @@
 @import "./themes/fantasy.css";
 
 @import "./eldra-fieldguide.css";
+@import "./eldra-restricted-content.css";
 
 @import "./themes/surfaces.css";
 @import "./themes/nuxt-ui.css";

@@ -8,6 +8,7 @@ import { resolveDerivedImageUrl } from '../../../../app/lib/content-presentation
 import { collectionSummaryDisplayType, collectionSummaryFacet, collectionSummaryMetaLines } from '../../../utils/entity-collection-summary'
 import { buildClassArticleMarkdownFromBlocks, buildSpeciesArticleMarkdownFromBlocks } from '../../../../app/lib/world-entity-collection/catalogue-article-markdown'
 import { filterArticleOverrideBlocks } from '../../../utils/article-restricted-blocks'
+import { mayReadWorldArticle } from '../../../utils/world-article-visibility'
 
 // Narrow structural type for the inline visibility filter below -- confirmed
 // (by direct typecheck experiment, see record-visibility.ts's own header)
@@ -448,8 +449,24 @@ export default defineEventHandler(async (event) => {
     blocksByEntityId.set(catalogueRow.id, catalogueRow.blocks)
   }
 
+  // GM-only articles by default pass. A row the reader cannot even see is
+  // EXCLUDED from the list entirely (not merely block-filtered) -- this is
+  // what keeps a GM-only Location out of the Locations page. Checked
+  // against the full `article_override` block (never block-filtered by
+  // filterArticleOverrideBlocks below, which only strips Restricted Block
+  // metadata -- the whole-article `data.audience` field it never touches
+  // is still intact there) and BEFORE Restricted Block filtering runs, so
+  // a Restricted Block grant alone can never surface an otherwise-
+  // unreadable article. Catalogue rows are untouched: they have no
+  // backing `entities` row/entity_type gate under this policy (see
+  // world-article-audience.ts's denylist) and are never passed through
+  // this filter.
+  const visibleLegacyRows = legacyRows.filter((row: { id: string | number; entity_type: unknown }) =>
+    mayReadWorldArticle(principal, worldId, row.entity_type, blocksByEntityId.get(String(row.id)) || [])
+  )
+
   const rows = [
-    ...legacyRows.map((row: any) => ({ ...row, __source: 'legacy' as const })),
+    ...visibleLegacyRows.map((row: Record<string, unknown>) => ({ ...row, __source: 'legacy' as const })),
     ...catalogueRows.map(({ blocks: _blocks, ...row }) => row)
   ]
 

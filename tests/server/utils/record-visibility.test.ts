@@ -216,6 +216,10 @@ function evaluateFilter(filter: Record<string, any> | null, row: DbRow): boolean
     if ('_eq' in cond) return value === cond._eq
     if ('_in' in cond) return cond._in.includes(value)
     if ('_null' in cond) return cond._null ? value === null : value !== null
+    if ('_empty' in cond) {
+      const isEmpty = value === null || value === ''
+      return cond._empty ? isEmpty : !isEmpty
+    }
     throw new Error(`evaluateFilter: unsupported condition ${JSON.stringify(cond)}`)
   })
 }

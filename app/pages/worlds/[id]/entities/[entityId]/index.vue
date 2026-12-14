@@ -6,6 +6,11 @@
 import { canEditWorldEntities } from '~/components/world/worldEntityDirectEditEligibility'
 import { canEditWorldSettings } from '~/lib/eldra/world-settings-eligibility'
 import { canManageArticleAudience } from '~/lib/eldra/world-article-audience-eligibility'
+import {
+  isWorldArticleEligibleEntityType,
+  worldArticleAudienceFromStored,
+  worldArticleAudienceToStored
+} from '~/lib/eldra/world-article-audience'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 import {
@@ -79,6 +84,19 @@ const ARTICLE_THEME_OPTIONS = [
 const articleThemeDraft = ref('codex')
 const articleSidebarEnabledDraft = ref(false)
 const articleSidebarItemsDraft = ref<any[]>([])
+
+// GM-only articles by default pass. A plain-data draft, not the Audience
+// union type directly -- mirrors articleThemeDraft's own plain-string
+// shape, normalized through worldArticleAudienceFromStored/ToStored at
+// the read/write boundary rather than kept as a typed union in reactive
+// state.
+const articleAudienceDraft = ref<{ mode: string; accountIds?: string[] }>({ mode: 'gm-only' })
+
+const ARTICLE_AUDIENCE_OPTIONS = [
+  { value: 'gm-only', label: 'GM Only', description: 'Hidden from every Player until revealed.' },
+  { value: 'world', label: 'Visible to Players', description: 'Readable by every World member.' },
+  { value: 'specific-players', label: 'Specific Players', description: 'Readable only by the players you choose.' }
+]
 
 const ARTICLE_SIDEBAR_TYPE_OPTIONS = [
   { label: 'People', value: 'people' },
@@ -641,6 +659,15 @@ const articleOverrideSidebarEnabled = computed(() =>
 const articleOverrideSidebarItems = computed(() =>
   normalizeArticleSidebarItems(articleOverrideBlock.value?.data?.sidebarItems)
 )
+// GM-only articles by default pass. `entity.value?.entity_type` gates
+// whether the whole-article Audience control applies at all -- catalogue/
+// rules-compendium entries and character sheets never show or send this
+// field (see world-article-audience.ts's denylist for why).
+const isWorldArticleEligible = computed(() => isWorldArticleEligibleEntityType(entity.value?.entity_type))
+const articleOverrideAudience = computed(() =>
+  worldArticleAudienceFromStored(articleOverrideBlock.value?.data?.audience)
+)
+const canManageWorldArticleAudience = computed(() => canManageArticleAudience(world.value?.capabilities))
 const activeArticleSidebarEnabled = computed(() =>
   authoringActive.value ? articleSidebarEnabledDraft.value : articleOverrideSidebarEnabled.value
 )
@@ -797,6 +824,13 @@ const generatedArticleMarkdown = computed(() => {
 
 const articleMarkdown = computed(() => articleOverrideMarkdown.value || generatedArticleMarkdown.value || '')
 
+function cloneAudienceForDraft(audience: { mode: string; accountIds?: readonly string[] }) {
+  return {
+    mode: audience.mode,
+    accountIds: 'accountIds' in audience && audience.accountIds ? [...audience.accountIds] : undefined
+  }
+}
+
 watch(
   () => [
     entityId.value,
@@ -804,7 +838,8 @@ watch(
     generatedArticleMarkdown.value,
     articleOverrideTheme.value,
     articleOverrideSidebarEnabled.value,
-    JSON.stringify(articleOverrideSidebarItems.value)
+    JSON.stringify(articleOverrideSidebarItems.value),
+    JSON.stringify(articleOverrideAudience.value)
   ],
   () => {
     articleDraft.value = articleMarkdown.value || ''
@@ -813,6 +848,7 @@ watch(
     articleSidebarItemsDraft.value = articleOverrideSidebarItems.value.length
       ? articleOverrideSidebarItems.value.map((item: any) => ({ ...item }))
       : []
+    articleAudienceDraft.value = cloneAudienceForDraft(articleOverrideAudience.value)
     articleSaveError.value = ''
     articleSaveSuccess.value = ''
   },
@@ -834,7 +870,14 @@ async function saveArticleOverride() {
           markdown: articleDraft.value,
           theme: normalizedArticleTheme(articleThemeDraft.value),
           sidebarEnabled: Boolean(articleSidebarEnabledDraft.value),
-          sidebarItems: normalizeArticleSidebarItems(articleSidebarItemsDraft.value)
+          sidebarItems: normalizeArticleSidebarItems(articleSidebarItemsDraft.value),
+          // GM-only articles by default pass. Always resent on every save
+          // (never only when deliberately changed) -- this PUT replaces the
+          // whole `data` object, so omitting this would erase a prior
+          // reveal; the server's own write-side gate (blocks/[blockKey].
+          // put.ts) still refuses an actual CHANGE from a non-Owner/GM,
+          // but allows resending the unchanged current value.
+          audience: worldArticleAudienceToStored(worldArticleAudienceFromStored(articleAudienceDraft.value))
         }
       }
     })
@@ -853,8 +896,24 @@ function resetArticleDraft() {
   articleThemeDraft.value = 'codex'
   articleSidebarEnabledDraft.value = false
   articleSidebarItemsDraft.value = []
+  articleAudienceDraft.value = { mode: 'gm-only' }
   articleSaveError.value = ''
   articleSaveSuccess.value = 'Draft reset. Save to keep it.'
+}
+
+function setArticleAudienceMode(mode: string) {
+  if (!canManageWorldArticleAudience.value) return
+  articleAudienceDraft.value = mode === 'specific-players'
+    ? { mode, accountIds: [...(articleAudienceDraft.value.accountIds || [])] }
+    : { mode }
+}
+
+function toggleArticleAudienceMember(accountId: string, checked: boolean) {
+  if (!canManageWorldArticleAudience.value) return
+  const current = new Set(articleAudienceDraft.value.accountIds || [])
+  if (checked) current.add(accountId)
+  else current.delete(accountId)
+  articleAudienceDraft.value = { mode: 'specific-players', accountIds: Array.from(current) }
 }
 
 
@@ -1219,9 +1278,15 @@ const articleSidebarSavedJson = computed(() =>
   JSON.stringify(articleOverrideSidebarItems.value)
 )
 
+const articleAudienceDirty = computed(() =>
+  JSON.stringify(worldArticleAudienceToStored(worldArticleAudienceFromStored(articleAudienceDraft.value))) !==
+  JSON.stringify(worldArticleAudienceToStored(articleOverrideAudience.value))
+)
+
 const articleDirty = computed(() =>
   String(articleDraft.value || '').trim() !== articleBaselineMarkdown.value ||
   normalizedArticleTheme(articleThemeDraft.value) !== articleOverrideTheme.value ||
+  articleAudienceDirty.value ||
   Boolean(articleSidebarEnabledDraft.value) !== Boolean(articleOverrideSidebarEnabled.value) ||
   articleSidebarDraftJson.value !== articleSidebarSavedJson.value
 )
@@ -1746,6 +1811,44 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
             >
               {{ option.label }}
             </button>
+          </div>
+        </div>
+
+        <div
+          v-if="authoringActive && isWorldArticleEligible && canManageWorldArticleAudience"
+          class="mt-3 flex flex-wrap items-center gap-2 border-t border-[rgba(201,164,90,0.16)] pt-3"
+        >
+          <span class="text-[10px] uppercase tracking-[0.24em] text-[#9f9278]">Article Visibility</span>
+          <button
+            v-for="option in ARTICLE_AUDIENCE_OPTIONS"
+            :key="option.value"
+            type="button"
+            class="article-theme-button"
+            :class="articleAudienceDraft.mode === option.value ? 'article-theme-button-active' : ''"
+            :title="option.description"
+            @click="setArticleAudienceMode(option.value)"
+          >
+            {{ option.label }}
+          </button>
+
+          <div
+            v-if="articleAudienceDraft.mode === 'specific-players'"
+            class="flex w-full flex-wrap items-center gap-2 rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.54)] px-3 py-1.5"
+          >
+            <label
+              v-for="member in worldMembersForArticleAudience"
+              :key="member.accountId"
+              class="flex items-center gap-1 text-xs text-[#f5e7bd]"
+            >
+              <input
+                type="checkbox"
+                :checked="(articleAudienceDraft.accountIds || []).includes(member.accountId)"
+                @change="toggleArticleAudienceMember(member.accountId, ($event.target as HTMLInputElement).checked)"
+              >
+              {{ member.displayName }}
+            </label>
+
+            <span v-if="!worldMembersForArticleAudience?.length" class="text-xs text-[#9f9278]">No other world members yet.</span>
           </div>
         </div>
 

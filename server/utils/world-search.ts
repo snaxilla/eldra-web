@@ -14,6 +14,7 @@
 import { directusServiceRequest } from './directus'
 import type { Principal } from './authorization'
 import { buildReadableVisibilityFilter, mayReadRecord } from './record-visibility'
+import { mayReadWorldArticle } from './world-article-visibility'
 import { buildMapReadableVisibilityFilter } from './map-visibility'
 import { getCatalogueBackedEntityRows, getCatalogueBackedEnemyRows } from './catalogue-entity-bridge'
 import { buildCollectionTextFields, resolveLegacyOrFluffImageUrl } from '../api/worlds/[id]/entities.get'
@@ -434,9 +435,48 @@ async function searchLegacyEntities(worldId: string | number, principal: Princip
     .filter((result) => result.tokenTierTruncated)
     .map((result) => classifyEntityType(result.entityType))
 
+  const readableRows = rows.filter((row) =>
+    mayReadRecord(principal, { worldId: row.world_id, visibility: row.visibility, ownerAccountId: row.owner_account_id })
+  )
+
+  // GM-only articles by default pass. A targeted, batched lookup -- this
+  // source has no other reason to fetch `block_instances` at all (unlike
+  // entities.get.ts/entities/[entityId].get.ts, which already fetch blocks
+  // for other reasons) -- scoped to the bounded `readableRows` candidate
+  // set (never unbounded) and to `article_override` only (the one block
+  // key that can ever carry `data.audience`).
+  const readableEntityIds = readableRows.map((row) => row.id).filter(Boolean)
+  const articleAudienceByEntityId = new Map<string, unknown>()
+
+  if (readableEntityIds.length) {
+    let articleBlocks: Array<{ entity_id: unknown; data?: { audience?: unknown } }> = []
+
+    try {
+      const articleBlocksRes = await directusServiceRequest('/items/block_instances', {
+        method: 'GET',
+        query: {
+          filter: { entity_id: { _in: readableEntityIds }, block_key: { _eq: 'article_override' } },
+          limit: -1,
+          fields: 'entity_id,data'
+        }
+      })
+      articleBlocks = Array.isArray((articleBlocksRes as { data?: unknown })?.data)
+        ? (articleBlocksRes as { data: Array<{ entity_id: unknown; data?: { audience?: unknown } }> }).data
+        : []
+    } catch {
+      articleBlocks = []
+    }
+
+    for (const block of articleBlocks) {
+      articleAudienceByEntityId.set(String(block.entity_id), block.data?.audience)
+    }
+  }
+
   const candidates: RankedSearchCandidate[] = []
-  for (const row of rows) {
-    if (!mayReadRecord(principal, { worldId: row.world_id, visibility: row.visibility, ownerAccountId: row.owner_account_id })) continue
+  for (const row of readableRows) {
+    if (!mayReadWorldArticle(principal, row.world_id, row.entity_type, [
+      { block_key: 'article_override', data: { audience: articleAudienceByEntityId.get(String(row.id)) } }
+    ])) continue
 
     const rank = matchRank(q, row.title)
     if (rank === null) continue

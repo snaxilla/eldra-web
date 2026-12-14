@@ -86,6 +86,10 @@ function matchesClause(row: any, field: string, cond: Record<string, any>): bool
       case '_eq': return value === opValue
       case '_in': return (opValue as any[]).includes(value)
       case '_null': return opValue ? (value === null || value === undefined) : !(value === null || value === undefined)
+      case '_empty': {
+        const isEmpty = value === null || value === undefined || value === ''
+        return opValue ? isEmpty : !isEmpty
+      }
       case '_starts_with': return String(value ?? '').startsWith(opValue)
       case '_istarts_with': return String(value ?? '').toLowerCase().startsWith(String(opValue).toLowerCase())
       case '_iends_with': return String(value ?? '').toLowerCase().endsWith(String(opValue).toLowerCase())
@@ -140,7 +144,7 @@ function simulateDirectusQuery(allRows: any[], query: any): any[] {
   return typeof limit === 'number' && limit >= 0 ? matched.slice(0, limit) : matched
 }
 
-function installFixtures(fixtures: { entities?: any[]; maps?: any[]; eras?: any[]; events?: any[] }) {
+function installFixtures(fixtures: { entities?: any[]; maps?: any[]; eras?: any[]; events?: any[]; block_instances?: any[] }) {
   directusServiceRequestMock.mockImplementation(async (path: string, config: any) => {
     const collection = path.replace('/items/', '')
     const rows = (fixtures as Record<string, any[]>)[collection] || []
@@ -203,7 +207,18 @@ describe('searchWorld -- visibility filtering (DB-level filter + mayReadRecord r
     const nullVisibility = legacyRow({ id: '5', title: 'Nullborn Relic', visibility: null })
     const emptyVisibility = legacyRow({ id: '6', title: 'Nullborn Charm', visibility: '' })
 
-    installFixtures({ entities: [nullVisibility, emptyVisibility] })
+    // GM-only articles by default pass: this row's entity type (the
+    // default, 'location') is world-article-eligible, so a Player also
+    // needs an explicit 'world' reveal on top of mayReadRecord's own
+    // visibility policy -- this test is about THAT policy, not the new
+    // gate, so both rows are given one.
+    installFixtures({
+      entities: [nullVisibility, emptyVisibility],
+      block_instances: [
+        { entity_id: '5', block_key: 'article_override', data: { audience: { mode: 'world' } } },
+        { entity_id: '6', block_key: 'article_override', data: { audience: { mode: 'world' } } }
+      ]
+    })
     const player = principal(PLAYER_ACCOUNT_ID, { [WORLD_ID]: PLAYER_CAPS })
     const result = await searchWorld(WORLD_ID, player, 'nullborn')
 
@@ -355,7 +370,14 @@ describe('searchWorld -- bounded, ranked results', () => {
 
     const exactMatch = legacyRow({ id: 'the-real-one', title: 'Zyn', visibility: 'world' })
 
-    installFixtures({ entities: [...inaccessibleRows, exactMatch] })
+    // GM-only articles by default pass: `exactMatch`'s entity type (the
+    // default, 'location') needs an explicit 'world' reveal to be
+    // readable at all now -- this test is about the row-cap/ranking
+    // regression, not the new gate.
+    installFixtures({
+      entities: [...inaccessibleRows, exactMatch],
+      block_instances: [{ entity_id: 'the-real-one', block_key: 'article_override', data: { audience: { mode: 'world' } } }]
+    })
     const player = principal(PLAYER_ACCOUNT_ID, { [WORLD_ID]: PLAYER_CAPS })
     const result = await searchWorld(WORLD_ID, player, 'zyn')
 

@@ -42,9 +42,14 @@ describe('filterRestrictedBlocksForPrincipal', () => {
     expect(result).toBe('<p>Everyone reads this.</p>')
   })
 
-  it('keeps the block (metadata stripped) for the included player', () => {
+  it('keeps the block (metadata stripped) for the included player, as a private-knowledge marker', () => {
     const result = filterRestrictedBlocksForPrincipal(html, playerA, WORLD_ID)
-    expect(result).toBe('<p>Everyone reads this.</p><div><p>Only A reads this.</p></div>')
+    expect(result).toBe(
+      '<p>Everyone reads this.</p>' +
+      '<div data-eldra-private-knowledge="true">' +
+      '<span class="eldra-private-knowledge-label">Private knowledge</span>' +
+      '<p>Only A reads this.</p></div>'
+    )
   })
 
   it('removes the block entirely for an excluded player', () => {
@@ -112,6 +117,6 @@ describe('articleContainsRestrictedBlock', () => {
     expect(articleContainsRestrictedBlock('')).toBe(false)
     expect(articleContainsRestrictedBlock(undefined)).toBe(false)
     expect(articleContainsRestrictedBlock(null)).toBe(false)
-    expect(articleContainsRestrictedBlock(42 as any)).toBe(false)
+    expect(articleContainsRestrictedBlock(42)).toBe(false)
   })
 })

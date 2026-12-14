@@ -31,6 +31,16 @@ export const RESTRICTED_BLOCK_ATTR = 'data-eldra-restricted-block'
 export const RESTRICTED_BLOCK_MODE_ATTR = 'data-eldra-audience-mode'
 export const RESTRICTED_BLOCK_ACCOUNT_IDS_ATTR = 'data-eldra-audience-account-ids'
 
+// Presentation-only marker emitted in place of a *kept* Restricted Block
+// for a reader who IS in its audience. Carries no audience metadata at
+// all (no mode, no account ids, no count) -- just enough for the client
+// renderer to draw a "Private knowledge" callout. A reader outside the
+// audience never sees this marker either: their copy is the block's
+// `isAllowed` branch returning `''` (see filterRestrictedBlocksFromHtml
+// below), omitted entirely with no trace.
+export const PRIVATE_KNOWLEDGE_ATTR = 'data-eldra-private-knowledge'
+export const PRIVATE_KNOWLEDGE_LABEL = 'Private knowledge'
+
 // Only the two modes the Restricted Block UI ever offers -- 'inherit'
 // and 'world' would be meaningless on a block whose entire purpose is to
 // hide content from the ordinary (already-unrestricted) article flow.
@@ -99,6 +109,11 @@ export function filterRestrictedBlocksFromHtml(
 
     if (!isAllowed(audience)) return ''
 
-    return `<div>${inner}</div>`
+    return (
+      `<div ${PRIVATE_KNOWLEDGE_ATTR}="true">` +
+      `<span class="eldra-private-knowledge-label">${PRIVATE_KNOWLEDGE_LABEL}</span>` +
+      inner +
+      `</div>`
+    )
   })
 }

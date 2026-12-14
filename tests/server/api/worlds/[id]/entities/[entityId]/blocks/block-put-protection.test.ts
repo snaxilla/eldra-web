@@ -186,3 +186,89 @@ describe('generic block PUT -- article_override containing a restricted block is
     expect(writes().length).toBeGreaterThan(0)
   })
 })
+
+// GM-only articles by default pass -- write-side half. Only Owner/GM may
+// change the stored whole-article `data.audience`; resending the current
+// value unchanged is always allowed; omitting it entirely preserves the
+// existing stored value instead of silently erasing it (this PUT
+// replaces the whole `data` object, never merges it).
+describe('generic block PUT -- whole-article audience change is Owner/GM-only', () => {
+  function eventAs(worldCaps: string[], body: unknown): H3Event {
+    return {
+      context: {
+        principal: {
+          accountId: 'principal-1',
+          platformCapabilities: new Set(),
+          worldCapabilities: new Map([[String(WORLD_ID), new Set(worldCaps)]]),
+          accountLookupKeys: []
+        },
+        params: { id: String(WORLD_ID), entityId: String(ENTITY_ID), blockKey: 'article_override' }
+      },
+      node: { req: {}, res: { statusCode: 200 } },
+      _requestBody: body
+    } as unknown as H3Event
+  }
+
+  let bodies: any[] = []
+
+  function stubExisting(existingData: Record<string, unknown> | null) {
+    bodies = []
+    vi.stubGlobal('fetch', async (url: string, init: { method?: string; body?: string } = {}) => {
+      const method = init.method ?? 'GET'
+      calls.push({ url, method })
+      if (init.body) bodies.push(JSON.parse(init.body))
+      if (url.includes(`/items/entities/${ENTITY_ID}`)) return fakeResponse({ data: { id: ENTITY_ID, world_id: WORLD_ID } })
+      if (url.includes('/items/block_instances') && method === 'GET') {
+        return fakeResponse({ data: existingData === null ? [] : [{ id: 9, data: existingData }] })
+      }
+      return fakeResponse({ data: { id: 9 } })
+    })
+  }
+
+  function lastWrittenAudience() {
+    return bodies.at(-1)?.data?.audience
+  }
+
+  it('a Worldbuilder resending the unchanged current audience is allowed', async () => {
+    stubExisting({ markdown: 'hi', audience: { mode: 'gm-only' } })
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], { data: { markdown: 'hi', audience: { mode: 'gm-only' } } }) as any))
+      .resolves.toBeDefined()
+    expect(writes().length).toBeGreaterThan(0)
+    expect(lastWrittenAudience()).toEqual({ mode: 'gm-only' })
+  })
+
+  it('a Worldbuilder cannot change gm-only to world', async () => {
+    stubExisting({ markdown: 'hi', audience: { mode: 'gm-only' } })
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], { data: { markdown: 'hi', audience: { mode: 'world' } } }) as any))
+      .rejects.toMatchObject({ statusCode: 403 })
+    expect(writes()).toHaveLength(0)
+  })
+
+  it('Owner/GM may change gm-only to world', async () => {
+    stubExisting({ markdown: 'hi', audience: { mode: 'gm-only' } })
+    await expect(handler(eventAs(['world.read', 'world.entity.edit', 'world.character.edit_any'], { data: { markdown: 'hi', audience: { mode: 'world' } } }) as any))
+      .resolves.toBeDefined()
+    expect(lastWrittenAudience()).toEqual({ mode: 'world' })
+  })
+
+  it('omitting the audience key entirely preserves the existing stored value instead of erasing it', async () => {
+    stubExisting({ markdown: 'hi', audience: { mode: 'world' } })
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], { data: { markdown: 'updated prose' } }) as any))
+      .resolves.toBeDefined()
+    expect(lastWrittenAudience()).toEqual({ mode: 'world' })
+  })
+
+  it('a brand-new article_override block with no prior stored value may set any audience (nothing to protect yet, still Owner/GM-gated on an actual change)', async () => {
+    stubExisting(null)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], { data: { markdown: 'hi', audience: { mode: 'gm-only' } } }) as any))
+      .resolves.toBeDefined()
+    expect(lastWrittenAudience()).toEqual({ mode: 'gm-only' })
+  })
+
+  it('a Worldbuilder cannot set a non-default audience on a brand-new block', async () => {
+    stubExisting(null)
+    await expect(handler(eventAs(['world.read', 'world.entity.edit'], { data: { markdown: 'hi', audience: { mode: 'world' } } }) as any))
+      .rejects.toMatchObject({ statusCode: 403 })
+    expect(writes()).toHaveLength(0)
+  })
+})

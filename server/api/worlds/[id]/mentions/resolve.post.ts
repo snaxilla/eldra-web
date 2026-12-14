@@ -3,6 +3,7 @@ import { requireCapability } from '../../../../utils/authorization'
 import type { Principal } from '../../../../utils/authorization'
 import { mayReadRecord } from '../../../../utils/record-visibility'
 import { filterRestrictedBlocksForPrincipal } from '../../../../utils/article-restricted-blocks'
+import { mayReadWorldArticle } from '../../../../utils/world-article-visibility'
 
 function cleanText(value: any) {
   return String(value ?? '')
@@ -478,7 +479,19 @@ export default defineEventHandler(async (event) => {
       ownerAccountId: entity.owner_account_id
     })
 
-    if (!entity || !entityReadable) {
+    // GM-only articles by default pass. Checked before Restricted Block
+    // filtering (summaryFromEntity, below) runs -- "a Restricted Block
+    // grant never opens an unreadable article." Same "not found" treatment
+    // as the entityReadable check above, for the same leak-avoidance
+    // reason.
+    const articleReadable = entityReadable && mayReadWorldArticle(
+      principal,
+      worldId,
+      entity.entity_type,
+      blocksByEntityId.get(String(entity.id)) || []
+    )
+
+    if (!entity || !entityReadable || !articleReadable) {
       const unresolved = {
         resolved: false,
         label: mention,

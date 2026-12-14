@@ -140,13 +140,39 @@ describe('GET /api/worlds/:id/entities -- per-record visibility', () => {
     expect(result.find((r) => r.id === 3)).toBeUndefined()
   })
 
-  it('a world-visible (or legacy/null) record is readable by any member, including Observer', async () => {
+  it('a world-visible (or legacy/null) record is readable by any member, including Observer, once its article is explicitly revealed', async () => {
+    // GM-only articles by default pass: this entity type (location) is
+    // world-article-eligible, so an Observer additionally needs the
+    // article's own `data.audience` to be an explicit 'world' reveal --
+    // record-visibility alone ('world'/legacy-null) is no longer
+    // sufficient on its own. See the companion "is GM-only until
+    // explicitly revealed" test below for the new-default case.
     const observer = principal({ [WORLD_ID]: ['world.read'] })
     directusServiceRequestMock
       .mockResolvedValueOnce({ data: [entityRow({ id: 4, visibility: null })] })
-      .mockResolvedValueOnce({ data: [] })
+      .mockResolvedValueOnce({ data: [{ entity_id: 4, block_key: 'article_override', data: { audience: { mode: 'world' } } }] })
 
     const result: any[] = await handler(event(observer))
     expect(result.find((r) => r.id === 4)).toBeDefined()
+  })
+
+  it('a world-visible location with no explicit article reveal is GM-only by default, excluded for an ordinary member', async () => {
+    const observer = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [entityRow({ id: 4, visibility: null })] })
+      .mockResolvedValueOnce({ data: [] }) // no article_override block at all -- never explicitly revealed
+
+    const result: any[] = await handler(event(observer))
+    expect(result.find((r) => r.id === 4)).toBeUndefined()
+  })
+
+  it('a Worldbuilder (world.entity.edit) also does not bypass the GM-only default -- only Owner/GM do', async () => {
+    const worldbuilder = principal({ [WORLD_ID]: ['world.read', 'world.entity.edit', 'world.entity.create'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: [entityRow({ id: 4, visibility: null })] })
+      .mockResolvedValueOnce({ data: [] }) // no article_override block at all -- never explicitly revealed
+
+    const result: any[] = await handler(event(worldbuilder))
+    expect(result.find((r) => r.id === 4)).toBeUndefined()
   })
 })

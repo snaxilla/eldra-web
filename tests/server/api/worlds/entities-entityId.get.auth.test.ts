@@ -77,14 +77,44 @@ describe('GET /api/worlds/:id/entities/:entityId -- authorization boundary', () 
     const p = principal({ [WORLD_ID]: ['world.read'] })
     directusServiceRequestMock
       .mockResolvedValueOnce({ data: entityRowFor(WORLD_ID) }) // the entity itself
-      .mockResolvedValueOnce({ data: [] }) // block_instances
+      // GM-only articles by default pass: this entity type (location) is
+      // world-article-eligible, so an ordinary member additionally needs
+      // an explicit 'world' reveal to read it at all -- otherwise this
+      // route now 404s before `blocks` is ever shaped, same as any other
+      // unreadable article (see the companion GM-only-default test below).
+      .mockResolvedValueOnce({ data: [{ entity_id: Number(ENTITY_ID), block_key: 'article_override', data: { audience: { mode: 'world' } } }] }) // block_instances
       .mockResolvedValueOnce({ data: [] }) // entity_statblocks
       .mockResolvedValueOnce({ data: [] }) // entity_actions
       .mockResolvedValueOnce({ data: [] }) // monster_profiles
 
     const result = await handler(event(p, WORLD_ID))
     expect(result.title).toBe('A Location')
-    expect(result.blocks).toEqual([])
+    expect(result.blocks).toEqual([{ entity_id: Number(ENTITY_ID), block_key: 'article_override', data: { audience: { mode: 'world' } } }])
+  })
+
+  // GM-only articles by default pass: companion case for the test above --
+  // an ordinary member reading the SAME entity with no explicit reveal at
+  // all (no article_override block) gets a 404, matching the existing
+  // "unreadable record" convention (never a 403, so existence isn't leaked).
+  it('an ordinary member cannot read a world-article-eligible entity with no explicit reveal: 404', async () => {
+    const p = principal({ [WORLD_ID]: ['world.read'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: entityRowFor(WORLD_ID) }) // the entity itself
+      .mockResolvedValueOnce({ data: [] }) // block_instances -- no article_override at all
+
+    await expect(handler(event(p, WORLD_ID))).rejects.toMatchObject({ statusCode: 404 })
+  })
+
+  // Close-out pass: the whole-article bypass is Owner/GM only, not
+  // every world.entity.edit holder -- a Worldbuilder gets the same 404 an
+  // ordinary member would for an unrevealed article.
+  it('a Worldbuilder (world.entity.edit, not Owner/GM) also cannot read an unrevealed article: 404', async () => {
+    const worldbuilder = principal({ [WORLD_ID]: ['world.read', 'world.entity.edit'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: entityRowFor(WORLD_ID) }) // the entity itself
+      .mockResolvedValueOnce({ data: [] }) // block_instances -- no article_override at all
+
+    await expect(handler(event(worldbuilder, WORLD_ID))).rejects.toMatchObject({ statusCode: 404 })
   })
 
   // Context-details pass: a homebrew/legacy item opened through Search

@@ -19,6 +19,7 @@ import AdminMapPinSettingsPanel from '~/components/admin/AdminMapPinSettingsPane
 import {
   DEFAULT_MAP_PIN_SETTINGS,
   resolveMapPinColorHex,
+  resolveMapPinMarkerArtworkAdjustment,
   resolveMapPinMarkerArtworkFileId,
   resolveMapPinMarkerIconKey,
   resolveMapPinMarkerStyleLabel,
@@ -848,7 +849,14 @@ const visiblePins = computed(() => {
         // WorldMapLeaflet.client.vue's Pin contract only grows ONE new
         // optional field (artworkFileId), it never learns about Marker
         // Styles or option ids itself.
-        artworkFileId: resolveMapPinMarkerArtworkFileId(settings.markerStyles, pin.icon)
+        artworkFileId: resolveMapPinMarkerArtworkFileId(settings.markerStyles, pin.icon),
+        // Custom Pin Artwork Sizing pass -- resolved HERE, same reasoning
+        // as artworkFileId's own comment above: a pin's own override
+        // (pin.artworkAdjustment) wins over its style's shared default,
+        // which wins over the plain baseline -- see
+        // resolveMapPinMarkerArtworkAdjustment's own header for why this
+        // is the one place that precedence is expressed.
+        artworkAdjustment: resolveMapPinMarkerArtworkAdjustment(settings.markerStyles, pin.icon, pin.artworkAdjustment)
       }
       if (movePinActive.value && editingPin.value?.id && String(pin.id) === String(editingPin.value.id)) {
         return { ...resolved, x: Number(editingPin.value.x), y: Number(editingPin.value.y) }
@@ -886,6 +894,7 @@ const pinLayerObjects = computed<LayerObject[]>(() => {
       // the `:pins` prop directly) is the renderer's actual live input;
       // see WorldMapLeaflet.client.vue's own resolvedPins header for why.
       artworkFileId: pin.artworkFileId || null,
+      artworkAdjustment: pin.artworkAdjustment || null,
     },
     createdAt: String(pin.createdAt || pin.created_at || pin.date_created || ''),
     updatedAt: String(pin.updatedAt || pin.updated_at || pin.date_updated || ''),
@@ -1395,6 +1404,14 @@ function openNewPinEditor(coords: { x: number; y: number }) {
     inheritFromEntity: true,
     visibility: null,
     visibilityAccountIds: null,
+    // Custom Pin Artwork Sizing pass -- a brand-new pin never has an
+    // override; `_draftKey` is a non-persisted identity marker (see
+    // MapPinEditor.vue's own header) letting that component tell "the
+    // style changed on THIS SAME draft" apart from "a different pin/draft
+    // was just loaded into the editor" -- a fresh random value every time
+    // a draft is (re)opened is exactly what makes that distinction work.
+    artworkAdjustment: null,
+    _draftKey: Math.random().toString(36).slice(2),
   }
 
   showPinEditor.value = true
@@ -1456,6 +1473,8 @@ function editPin(pin: any) {
     inheritFromEntity: pin.inheritFromEntity !== false,
     visibility: pin.visibility ?? null,
     visibilityAccountIds: pin.visibilityAccountIds ?? null,
+    artworkAdjustment: pin.artworkAdjustment ?? null,
+    _draftKey: Math.random().toString(36).slice(2),
   }
 
   showPinEditor.value = true
@@ -1544,6 +1563,7 @@ async function savePin() {
     summary: editingPin.value.summary?.trim() ? editingPin.value.summary.trim() : null,
     image: editingPin.value.image || null,
     inheritFromEntity: editingPin.value.inheritFromEntity === true,
+    artworkAdjustment: editingPin.value.artworkAdjustment || null,
   }
 
   try {
@@ -2096,6 +2116,7 @@ watch(pendingSearchSelection, async (selection) => {
       @set-audience="(value) => editingPin?.id && setPinAudience(editingPin.id, value)"
       @add-pin-type="addPinType"
       @select-added-pin-type="(id) => { if (editingPin) editingPin.pinType = id }"
+      @set-artwork-adjustment="(value) => { if (editingPin) editingPin.artworkAdjustment = value }"
     />
 
     <MapImageOverlayEditor

@@ -48,6 +48,95 @@ export type MapPinMarkerStyleOption = MapPinOptionBase & {
   // buildMapPinArtworkUrl), the same "safe declarative reference, never
   // inline content" posture `icon` itself already has.
   artworkFileId?: string | null
+  // Custom Pin Artwork Sizing pass -- this style's own SHARED default
+  // zoom/position/trim for `artworkFileId`. Optional/omittable so every
+  // pre-existing style row (saved before this pass existed) normalizes to
+  // DEFAULT_ARTWORK_ADJUSTMENT at read time -- see
+  // resolveMapPinMarkerArtworkAdjustment below -- and so an existing pin
+  // referencing this style renders byte-identically to before until a GM
+  // actually touches these controls. Pins inheriting this style (i.e. with
+  // no per-pin `artworkAdjustment` override of their own) pick up any
+  // future change here live -- see that resolver's own header for the
+  // override-vs-inherit precedence.
+  artworkAdjustment?: MapPinArtworkAdjustment
+}
+
+// Custom Pin Artwork Sizing pass -- ONE shape, used both for a Marker
+// Style's own shared default (always present after normalization, never
+// optional at that point) and for a pin's OWN override (optional; a
+// MISSING/null value there means "inherit the style's shared default,"
+// a real value means "this pin's own adjustment, independent of the
+// style"). Values are always finite numbers/a boolean -- never NaN/
+// Infinity -- enforced by validateArtworkAdjustment below at every write
+// path (both the shared-style PATCH and the per-pin create/update).
+//
+// COORDINATE CONVENTION (the one place this is defined; every renderer/
+// editor/doc should point back here rather than re-describing it):
+// - `zoom` is a PERCENTAGE where 100 reproduces today's existing
+//   "contain-fit, centered" behavior exactly (the pre-this-pass default).
+//   Below 100 shrinks the artwork within the inner box; above 100
+//   magnifies it, clipped to the box (see map-pin-render.ts). Bounded to
+//   [ARTWORK_ZOOM_MIN, ARTWORK_ZOOM_MAX].
+// - `offsetX`/`offsetY` are PERCENTAGES of the inner symbol box's own
+//   width/height (NOT the map's world x/y coordinate system, and NOT raw
+//   pixels -- those stay meaningful regardless of the box's actual
+//   on-screen size at any zoom level). Positive `offsetX` shifts the
+//   artwork right; positive `offsetY` shifts it down -- ordinary
+//   screen/SVG axis convention. Bounded to
+//   [ARTWORK_OFFSET_MIN, ARTWORK_OFFSET_MAX] each.
+// - Zoom is applied FIRST, anchored on the inner box's own center;
+//   position is applied SECOND, as a plain translation on top of that --
+//   see map-pin-render.ts's buildMapPinSvgInner for the exact transform
+//   order this produces, and why the order matters (zooming around a
+//   point that has already been shifted off-center would not be the same
+//   operation as shifting a zoomed result).
+// - `trim` trims fully-transparent padding from the SOURCE artwork (by
+//   alpha channel, never by visible color) BEFORE the zoom/position fit
+//   above is computed -- see server/utils/image-alpha-trim.ts.
+export type MapPinArtworkAdjustment = {
+  zoom: number
+  offsetX: number
+  offsetY: number
+  trim: boolean
+}
+
+export const ARTWORK_ZOOM_MIN = 50
+export const ARTWORK_ZOOM_MAX = 300
+export const ARTWORK_ZOOM_DEFAULT = 100
+export const ARTWORK_OFFSET_MIN = -50
+export const ARTWORK_OFFSET_MAX = 50
+
+export const DEFAULT_ARTWORK_ADJUSTMENT: MapPinArtworkAdjustment = {
+  zoom: ARTWORK_ZOOM_DEFAULT,
+  offsetX: 0,
+  offsetY: 0,
+  trim: false
+}
+
+function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return fallback
+  return Math.min(max, Math.max(min, num))
+}
+
+// The ONE place an incoming (client- or stored-row-) supplied adjustment
+// is turned into a trusted, bounded, finite value -- used identically by
+// the shared-style write path (map-pin-settings.ts) and the per-pin write
+// path (map-pins.ts). Never throws: a malformed/out-of-range input
+// degrades to the nearest valid value (clamped) or the default (if not
+// even a finite number), the same "coerce defensively rather than reject
+// the whole save" posture the rest of this module already uses for a
+// hand-edited/legacy row -- a slider's own client-side bounds already
+// prevent an out-of-range value in ordinary use, so this is a safety net,
+// not the primary UX guard.
+export function normalizeArtworkAdjustment(value: unknown): MapPinArtworkAdjustment {
+  const row = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  return {
+    zoom: clampFinite(row.zoom, ARTWORK_ZOOM_MIN, ARTWORK_ZOOM_MAX, ARTWORK_ZOOM_DEFAULT),
+    offsetX: clampFinite(row.offsetX, ARTWORK_OFFSET_MIN, ARTWORK_OFFSET_MAX, 0),
+    offsetY: clampFinite(row.offsetY, ARTWORK_OFFSET_MIN, ARTWORK_OFFSET_MAX, 0),
+    trim: row.trim === true
+  }
 }
 
 export type MapPinColorOption = MapPinOptionBase & {
@@ -242,9 +331,29 @@ export function applyMapPinSettingsPatch(current: MapPinSettings, patch: MapPinS
       if (entry.artworkFileId !== undefined && entry.artworkFileId !== null && typeof entry.artworkFileId !== 'string') {
         throw new MapPinSettingsValidationError('artworkFileId must be a string, null, or omitted')
       }
+      if (entry.artworkAdjustment !== undefined && (typeof entry.artworkAdjustment !== 'object' || entry.artworkAdjustment === null)) {
+        throw new MapPinSettingsValidationError('artworkAdjustment must be an object or omitted')
+      }
     }).map((option) => {
       const artworkFileId = typeof option.artworkFileId === 'string' ? option.artworkFileId.trim() : option.artworkFileId
-      return artworkFileId ? { ...option, artworkFileId } : { ...option, artworkFileId: undefined }
+      const previousArtworkFileId = current.markerStyles.find((row) => row.id === option.id)?.artworkFileId ?? undefined
+      // "Switching artwork clears any existing adjustment rather than
+      // silently carrying it over to unrelated artwork" -- see
+      // MapPinArtworkAdjustment's own header. Only resets when the file id
+      // actually CHANGES (not merely re-saved unchanged), and only when the
+      // caller did not explicitly supply its own artworkAdjustment in this
+      // same patch (an explicit value in the same request wins).
+      const artworkChanged = (previousArtworkFileId || null) !== (artworkFileId || null)
+      const artworkAdjustment = option.artworkAdjustment !== undefined
+        ? normalizeArtworkAdjustment(option.artworkAdjustment)
+        : artworkChanged
+          ? undefined
+          : option.artworkAdjustment
+      return {
+        ...option,
+        artworkFileId: artworkFileId || undefined,
+        artworkAdjustment
+      }
     })
   }
 
@@ -300,6 +409,25 @@ export function resolveMapPinMarkerArtworkFileId(markerStyles: readonly MapPinMa
   if (!id) return null
   const style = findMapPinOption(markerStyles, id)
   return style?.artworkFileId || null
+}
+
+// Resolves the EFFECTIVE artwork adjustment for a pin: its own override if
+// present, else the Marker Style's shared default, else the plain default
+// -- this precedence ("pin override wins, else inherit the style, else the
+// baseline") is the one place this chain is expressed; every call site
+// (settings preview, pin editor preview, map renderer) must go through
+// this function rather than re-deriving the chain itself, so a future
+// change to the precedence only has one place to make it.
+export function resolveMapPinMarkerArtworkAdjustment(
+  markerStyles: readonly MapPinMarkerStyleOption[],
+  storedIcon: unknown,
+  pinOverride?: MapPinArtworkAdjustment | null
+): MapPinArtworkAdjustment {
+  if (pinOverride) return normalizeArtworkAdjustment(pinOverride)
+  const id = typeof storedIcon === 'string' ? storedIcon : ''
+  const style = findMapPinOption(markerStyles, id)
+  if (style?.artworkAdjustment) return normalizeArtworkAdjustment(style.artworkAdjustment)
+  return DEFAULT_ARTWORK_ADJUSTMENT
 }
 
 // Resolves a stored Color id to its hex, falling back to treating the

@@ -15,6 +15,16 @@ function normalizeString(value: any): string | null | undefined {
   return String(value)
 }
 
+// `undefined` = leave the existing override untouched; `null` explicitly
+// clears it back to inheriting the style's default; an object is passed
+// through shape-only (finite/bounded validation happens inside
+// updatePin's own normalizeArtworkAdjustment call).
+function normalizeArtworkAdjustmentInput(value: unknown): { zoom: number; offsetX: number; offsetY: number; trim: boolean } | null | undefined {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== 'object') return null
+  return value as { zoom: number; offsetX: number; offsetY: number; trim: boolean }
+}
+
 export default defineEventHandler(async (event) => {
   const pinId = String(getRouterParam(event, 'pinId') || '')
   const body = await readBody(event)
@@ -60,5 +70,6 @@ export default defineEventHandler(async (event) => {
     summary: normalizeString(body.summary),
     image: normalizeString(body.image),
     inheritFromEntity: body.inheritFromEntity !== undefined ? body.inheritFromEntity === true : undefined,
+    artworkAdjustment: normalizeArtworkAdjustmentInput(body.artworkAdjustment),
   }, principal)
 })

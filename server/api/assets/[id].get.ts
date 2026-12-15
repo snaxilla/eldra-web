@@ -132,6 +132,12 @@ export default defineEventHandler(async (event) => {
 
   const presetKey = String(getQuery(event).preset || '')
   const preset = THUMBNAIL_PRESETS[presetKey]
+  // Transparent-Padding Trim pass -- a second, independent query param;
+  // only meaningful alongside `preset` (there is no un-presetted "trim
+  // the original" mode), and folded into the cache-key/etag below so a
+  // trimmed and untrimmed derivative of the same file/preset are never
+  // conflated.
+  const trim = String(getQuery(event).trim || '') === '1'
 
   // A map/overlay-used file must revalidate before reuse, so hiding the
   // map (or hiding the last visible pin/article that was keeping a
@@ -146,7 +152,7 @@ export default defineEventHandler(async (event) => {
   // request at all. Files with no map/overlay use never reach any of
   // this and keep the headers they have always had.
   const mapOwnedEtag = mapAsset.mapOwned
-    ? (preset ? `"${id}-${presetKey}"` : `"${id}"`)
+    ? (preset ? `"${id}-${presetKey}${trim ? '-trim' : ''}"` : `"${id}"`)
     : undefined
 
   if (mapOwnedEtag && getHeader(event, 'if-none-match') === mapOwnedEtag) {
@@ -160,7 +166,7 @@ export default defineEventHandler(async (event) => {
     // Shared Directus-transform-then-sharp-fallback policy -- see
     // media-thumbnails.ts's own header; kept in one place rather than
     // duplicated here and in the map-scoped twin route.
-    const result = await fetchPresetAsset({ baseUrl, authHeaders, fileId: id, presetKey })
+    const result = await fetchPresetAsset({ baseUrl, authHeaders, fileId: id, presetKey, trim })
 
     if (result.kind === 'transform') {
       forwardDirectusHeaders(event, result.response, mapOwnedEtag)

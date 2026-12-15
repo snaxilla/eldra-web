@@ -99,6 +99,31 @@ describe('POST /api/map-pins -- authorization boundary preserved, principal forw
     )
   })
 
+  // Custom Pin Artwork Sizing pass -- shape-only here (an object passes
+  // through, anything else becomes null); finite/bounded validation
+  // happens inside createPin's own normalizeArtworkAdjustment, covered
+  // separately in tests/server/utils/map-pins*.
+  it('passes an object artworkAdjustment through to createPin', async () => {
+    const p = principal({ [WORLD_ID]: ['world.map.edit'] })
+    directusServiceRequestMock.mockResolvedValueOnce({ data: { id: MAP_ID, world: Number(WORLD_ID) } })
+
+    await handler(event(p, { mapId: MAP_ID, x: 1, y: 2, artworkAdjustment: { zoom: 150, offsetX: 0, offsetY: 0, trim: true } }))
+
+    expect(createPinMock).toHaveBeenCalledWith(
+      expect.objectContaining({ artworkAdjustment: { zoom: 150, offsetX: 0, offsetY: 0, trim: true } }),
+      p
+    )
+  })
+
+  it('normalizes a non-object artworkAdjustment (and a missing one) to null', async () => {
+    const p = principal({ [WORLD_ID]: ['world.map.edit'] })
+    directusServiceRequestMock.mockResolvedValueOnce({ data: { id: MAP_ID, world: Number(WORLD_ID) } })
+
+    await handler(event(p, { mapId: MAP_ID, x: 1, y: 2, artworkAdjustment: 'nope' }))
+
+    expect(createPinMock).toHaveBeenCalledWith(expect.objectContaining({ artworkAdjustment: null }), p)
+  })
+
   it('createPin\'s own rejection (unreadable linked entity) propagates through the route unchanged', async () => {
     const p = principal({ [WORLD_ID]: ['world.map.edit'] })
     directusServiceRequestMock.mockResolvedValueOnce({ data: { id: MAP_ID, world: Number(WORLD_ID) } })

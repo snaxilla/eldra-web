@@ -23,6 +23,7 @@
 // their own authorization checks (this function assumes the caller has
 // already decided `fileId` is readable by the current Principal) and
 // their own response headers/caching -- this only resolves the bytes.
+import { Readable } from 'node:stream'
 import { createError } from 'h3'
 import {
   getOrGenerateThumbnail,
@@ -32,6 +33,7 @@ import {
   ThumbnailGenerationOverloadedError,
   toNodeReadable
 } from './media-thumbnails'
+import { trimTransparentPadding } from './image-alpha-trim'
 
 // A small, fixed, named set -- never an arbitrary caller-supplied
 // width/height. `card` is the gallery/picker/map-card size; `pin-icon`
@@ -90,8 +92,17 @@ export async function fetchPresetAsset(params: {
   authHeaders: Record<string, string>
   fileId: string
   presetKey: string
+  // Transparent-Padding Trim pass -- when true, the Directus-native
+  // transform attempt below is skipped UNCONDITIONALLY (Directus's own
+  // transform API has no trim capability -- there is nothing to "ask
+  // first" here, unlike the oversized-source fallback above) and the
+  // sharp-based path runs directly, pre-processing the original through
+  // trimTransparentPadding before resizing. Defaults to false so every
+  // existing call site (neither of which passes this) is byte-for-byte
+  // unchanged.
+  trim?: boolean
 }): Promise<PresetAssetResult> {
-  const { baseUrl, authHeaders, fileId, presetKey } = params
+  const { baseUrl, authHeaders, fileId, presetKey, trim = false } = params
   const preset = THUMBNAIL_PRESETS[presetKey]
 
   if (!preset) {
@@ -99,6 +110,11 @@ export async function fetchPresetAsset(params: {
   }
 
   const encodedId = encodeURIComponent(fileId)
+
+  if (trim) {
+    return fetchTrimmedFallback({ baseUrl, authHeaders, fileId, encodedId, presetKey, preset })
+  }
+
   const transformUrl =
     `${baseUrl}/assets/${encodedId}?width=${preset.width}&height=${preset.height}` +
     `&fit=inside&format=webp&quality=${THUMBNAIL_QUALITY}`
@@ -116,42 +132,90 @@ export async function fetchPresetAsset(params: {
   }
 
   if (transformRes.status === 400 && isIllegalAssetTransformation(parsedBody)) {
-    try {
-      // Custom Marker Artwork pass -- preset-QUALIFIED cache key, now that
-      // a second preset ('pin-icon', 128) exists alongside 'card' (640):
-      // the bare fileId alone can no longer be the key, or a 'card'
-      // request cached first would silently serve its 640x640 bytes back
-      // to a LATER 'pin-icon' request for the same file (and vice versa)
-      // -- see getOrGenerateThumbnail's own header. `preset.width` is
-      // passed as the fallback's own target dimension so the generated
-      // bytes actually match the REQUESTED preset's size, not always
-      // 'card'’s.
-      const buffer = await getOrGenerateThumbnail(`${fileId}:${presetKey}`, async () => {
-        const originalRes = await fetch(`${baseUrl}/assets/${encodedId}`, { headers: authHeaders })
-        if (!originalRes.ok) {
-          const text = await originalRes.text()
-          throw createError({ statusCode: originalRes.status, statusMessage: text || `Failed to load asset ${fileId}` })
-        }
-        return toNodeReadable(originalRes.body)
-      }, preset.width)
-      return { kind: 'fallback', buffer, contentType: THUMBNAIL_CONTENT_TYPE }
-    } catch (error) {
-      if (error instanceof ThumbnailGenerationOverloadedError) {
-        // Explicit overload behavior -- never a silent hang, never a
-        // fallback to the original.
-        throw createError({ statusCode: 503, statusMessage: error.message })
+    // Custom Marker Artwork pass -- preset-QUALIFIED cache key, now that
+    // a second preset ('pin-icon', 128) exists alongside 'card' (640):
+    // the bare fileId alone can no longer be the key, or a 'card'
+    // request cached first would silently serve its 640x640 bytes back
+    // to a LATER 'pin-icon' request for the same file (and vice versa)
+    // -- see getOrGenerateThumbnail's own header. `preset.width` is
+    // passed as the fallback's own target dimension so the generated
+    // bytes actually match the REQUESTED preset's size, not always
+    // 'card'’s.
+    const buffer = await runThumbnailFallback(`${fileId}:${presetKey}`, preset.width, fileId, async () => {
+      const originalRes = await fetch(`${baseUrl}/assets/${encodedId}`, { headers: authHeaders })
+      if (!originalRes.ok) {
+        const text = await originalRes.text()
+        throw createError({ statusCode: originalRes.status, statusMessage: text || `Failed to load asset ${fileId}` })
       }
-      const typed = error as { statusCode?: number; message?: string }
-      if (typed?.statusCode) throw error
-      throw createError({
-        statusCode: 502,
-        statusMessage: `Could not generate a preview for asset ${fileId}: ${typed?.message || error}`
-      })
-    }
+      return toNodeReadable(originalRes.body)
+    })
+    return { kind: 'fallback', buffer, contentType: THUMBNAIL_CONTENT_TYPE }
   }
 
   // Any other transform failure (not the oversized-image case) --
   // propagate exactly as the non-preset path already would, never
   // silently fall back to the original.
   throw createError({ statusCode: transformRes.status, statusMessage: rawBody || `Failed to load asset ${fileId}` })
+}
+
+// Shared sharp-fallback invocation + error translation, used by both the
+// oversized-source fallback above and the unconditional trim path below
+// -- same failure taxonomy either way (overload -> 503, an already-typed
+// error rethrown as-is, anything else -> 502), so this is the one place
+// that mapping is expressed.
+async function runThumbnailFallback(
+  cacheKey: string,
+  maxDimension: number,
+  fileId: string,
+  openSource: () => Promise<NodeJS.ReadableStream>
+): Promise<Buffer> {
+  try {
+    return await getOrGenerateThumbnail(cacheKey, openSource, maxDimension)
+  } catch (error) {
+    if (error instanceof ThumbnailGenerationOverloadedError) {
+      // Explicit overload behavior -- never a silent hang, never a
+      // fallback to the original.
+      throw createError({ statusCode: 503, statusMessage: error.message })
+    }
+    const typed = error as { statusCode?: number; message?: string }
+    if (typed?.statusCode) throw error
+    throw createError({
+      statusCode: 502,
+      statusMessage: `Could not generate a preview for asset ${fileId}: ${typed?.message || error}`
+    })
+  }
+}
+
+// Transparent-Padding Trim pass -- fetches the ORIGINAL in full (trimming
+// needs the whole image, not a partial stream), runs
+// trimTransparentPadding against it (graceful no-op for a fully-opaque or
+// fully-transparent source -- see that module's own header), then feeds
+// the (possibly-trimmed) buffer into the SAME getOrGenerateThumbnail
+// resize/cache path the oversized-source fallback above uses, via
+// `Readable.from` so it still satisfies that function's
+// stream-producing `openSource` contract. Cache key is trim-QUALIFIED
+// (`:trim` suffix) -- a trimmed and untrimmed derivative of the same
+// fileId/preset are different bytes and must never share a cache entry
+// (see getOrGenerateThumbnail's own header on preset-qualified keys,
+// same reasoning extended one level further).
+async function fetchTrimmedFallback(params: {
+  baseUrl: string
+  authHeaders: Record<string, string>
+  fileId: string
+  encodedId: string
+  presetKey: string
+  preset: { width: number; height: number }
+}): Promise<PresetAssetResult> {
+  const { baseUrl, authHeaders, fileId, encodedId, presetKey, preset } = params
+  const buffer = await runThumbnailFallback(`${fileId}:${presetKey}:trim`, preset.width, fileId, async () => {
+    const originalRes = await fetch(`${baseUrl}/assets/${encodedId}`, { headers: authHeaders })
+    if (!originalRes.ok) {
+      const text = await originalRes.text()
+      throw createError({ statusCode: originalRes.status, statusMessage: text || `Failed to load asset ${fileId}` })
+    }
+    const originalBuffer = Buffer.from(await originalRes.arrayBuffer())
+    const trimmed = await trimTransparentPadding(originalBuffer)
+    return Readable.from(trimmed)
+  })
+  return { kind: 'fallback', buffer, contentType: THUMBNAIL_CONTENT_TYPE }
 }

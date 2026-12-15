@@ -20,10 +20,17 @@
 // than a single page-wide Save/Revert spanning three independent lists at
 // once.
 import {
+  ARTWORK_OFFSET_MAX,
+  ARTWORK_OFFSET_MIN,
+  ARTWORK_ZOOM_MAX,
+  ARTWORK_ZOOM_MIN,
+  DEFAULT_ARTWORK_ADJUSTMENT,
   findDuplicateLabel,
   isBlankMapPinOptionLabel,
   isValidHexColor,
+  normalizeArtworkAdjustment,
   normalizeHexColor,
+  type MapPinArtworkAdjustment,
   type MapPinColorOption,
   type MapPinMarkerStyleOption,
   type MapPinSettings,
@@ -159,7 +166,28 @@ function iconSwatch(icon: string): string {
 // "Change Icon" browsing grid, which never shows artwork since it is
 // choosing the FALLBACK icon, not the style's current rendering).
 function styleSwatch(option: MapPinMarkerStyleOption): string {
-  return buildMapPinSvgMarkup('#3b82f6', option.icon, { artworkFileId: option.artworkFileId })
+  return buildMapPinSvgMarkup('#3b82f6', option.icon, { artworkFileId: option.artworkFileId, artworkAdjustment: option.artworkAdjustment })
+}
+
+// Custom Pin Artwork Sizing pass -- the shared-default controls below
+// always edit/display a FULLY resolved adjustment (never a partial
+// object), so every control has a defined value to show even before a
+// GM has ever touched one.
+function effectiveAdjustment(option: MapPinMarkerStyleOption): MapPinArtworkAdjustment {
+  return option.artworkAdjustment ? normalizeArtworkAdjustment(option.artworkAdjustment) : DEFAULT_ARTWORK_ADJUSTMENT
+}
+
+function patchArtworkAdjustment(option: MapPinMarkerStyleOption, patch: Partial<MapPinArtworkAdjustment>) {
+  const next = normalizeArtworkAdjustment({ ...effectiveAdjustment(option), ...patch })
+  void save({
+    markerStyles: settings.value.markerStyles.map((o) => (o.id === option.id ? { ...o, artworkAdjustment: next } : o))
+  })
+}
+
+function resetArtworkAdjustment(option: MapPinMarkerStyleOption) {
+  void save({
+    markerStyles: settings.value.markerStyles.map((o) => (o.id === option.id ? { ...o, artworkAdjustment: undefined } : o))
+  })
 }
 
 // Raster formats this pipeline's own transform path reliably handles end
@@ -186,7 +214,18 @@ function openArtworkPicker(option: MapPinMarkerStyleOption) {
 
 function setMarkerStyleArtwork(optionId: string, artworkFileId: string | null) {
   void save({
-    markerStyles: settings.value.markerStyles.map((o) => (o.id === optionId ? { ...o, artworkFileId } : o))
+    markerStyles: settings.value.markerStyles.map((o) => (o.id === optionId
+      // Custom Pin Artwork Sizing pass -- explicitly drops any existing
+      // artworkAdjustment rather than letting the `{ ...o }` spread carry
+      // it forward unchanged: the adjustment is tied to THIS specific
+      // artwork, and the server-side "did artworkFileId actually change"
+      // detection in applyMapPinSettingsPatch only sees "omitted" (which
+      // this produces -- JSON.stringify drops an `undefined` value
+      // entirely) as license to clear it, never a spread-forwarded value
+      // of the old adjustment, which it must treat as an explicit
+      // caller-supplied value and keep as-is.
+      ? { ...o, artworkFileId, artworkAdjustment: undefined }
+      : o))
   })
 }
 
@@ -424,6 +463,96 @@ function moveColor(index: number, direction: -1 | 1) {
             <p v-if="option.artworkFileId" class="mt-1.5 text-[11px] text-eldra-text-faint">
               Using custom artwork from the Media Gallery. The built-in icon above stays as a fallback if the artwork can't be loaded.
             </p>
+
+            <!-- Custom Pin Artwork Sizing pass -- shared default controls, only meaningful once this Marker Style has custom artwork. Every pin using this style (with no override of its own) inherits a change here live. -->
+            <div v-if="option.artworkFileId" class="mt-2 flex flex-wrap items-start gap-4 border border-eldra-accent/14 bg-eldra-well/30 p-2.5">
+              <!-- eslint-disable-next-line vue/no-v-html -- same developer-authored-catalog + validated-fileId markup as styleSwatch's other use above -->
+              <span class="h-14 w-12 shrink-0" v-html="styleSwatch(option)" />
+
+              <div class="min-w-[220px] flex-1 space-y-2">
+                <label class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
+                  <span class="w-16 shrink-0">Zoom</span>
+                  <input
+                    type="range"
+                    :min="ARTWORK_ZOOM_MIN"
+                    :max="ARTWORK_ZOOM_MAX"
+                    :value="effectiveAdjustment(option).zoom"
+                    :disabled="saving"
+                    class="flex-1"
+                    @change="patchArtworkAdjustment(option, { zoom: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                  <input
+                    type="number"
+                    :min="ARTWORK_ZOOM_MIN"
+                    :max="ARTWORK_ZOOM_MAX"
+                    :value="effectiveAdjustment(option).zoom"
+                    :disabled="saving"
+                    class="eldra-input w-16 rounded-none px-1.5 py-0.5 text-xs"
+                    @change="patchArtworkAdjustment(option, { zoom: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                  <span>%</span>
+                </label>
+
+                <label class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
+                  <span class="w-16 shrink-0">Horizontal</span>
+                  <input
+                    type="range"
+                    :min="ARTWORK_OFFSET_MIN"
+                    :max="ARTWORK_OFFSET_MAX"
+                    :value="effectiveAdjustment(option).offsetX"
+                    :disabled="saving"
+                    class="flex-1"
+                    @change="patchArtworkAdjustment(option, { offsetX: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                  <input
+                    type="number"
+                    :min="ARTWORK_OFFSET_MIN"
+                    :max="ARTWORK_OFFSET_MAX"
+                    :value="effectiveAdjustment(option).offsetX"
+                    :disabled="saving"
+                    class="eldra-input w-16 rounded-none px-1.5 py-0.5 text-xs"
+                    @change="patchArtworkAdjustment(option, { offsetX: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                </label>
+
+                <label class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
+                  <span class="w-16 shrink-0">Vertical</span>
+                  <input
+                    type="range"
+                    :min="ARTWORK_OFFSET_MIN"
+                    :max="ARTWORK_OFFSET_MAX"
+                    :value="effectiveAdjustment(option).offsetY"
+                    :disabled="saving"
+                    class="flex-1"
+                    @change="patchArtworkAdjustment(option, { offsetY: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                  <input
+                    type="number"
+                    :min="ARTWORK_OFFSET_MIN"
+                    :max="ARTWORK_OFFSET_MAX"
+                    :value="effectiveAdjustment(option).offsetY"
+                    :disabled="saving"
+                    class="eldra-input w-16 rounded-none px-1.5 py-0.5 text-xs"
+                    @change="patchArtworkAdjustment(option, { offsetY: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                </label>
+
+                <div class="flex items-center justify-between gap-3">
+                  <label class="flex items-center gap-1.5 text-[11px] text-eldra-text-faint">
+                    <input
+                      type="checkbox"
+                      :checked="effectiveAdjustment(option).trim"
+                      :disabled="saving"
+                      @change="patchArtworkAdjustment(option, { trim: ($event.target as HTMLInputElement).checked })"
+                    >
+                    Trim transparent padding
+                  </label>
+                  <button type="button" class="eldra-button rounded-none px-2 py-1 text-[11px]" :disabled="saving" @click="resetArtworkAdjustment(option)">
+                    Reset
+                  </button>
+                </div>
+              </div>
+            </div>
 
             <p v-if="artworkPickerForId === option.id && artworkError" class="mt-1.5 text-[11px] text-red-300">
               {{ artworkError }}

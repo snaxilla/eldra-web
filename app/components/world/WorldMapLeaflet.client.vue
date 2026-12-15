@@ -5,6 +5,7 @@ import type { LayerObject, SceneLayer, SceneModel } from '~/lib/eldra/scene'
 import { computeCoverZoom, computeZoomFraction, pinReferenceZoom, shouldRefitOnResize } from './worldMapViewport'
 import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
+import type { MapPinArtworkAdjustment } from '~/lib/eldra/map-pin-styles'
 
 type Pin = {
   id: string
@@ -21,6 +22,11 @@ type Pin = {
   // derivative URL by buildMapPinSvgMarkup/buildMapPinArtworkUrl below --
   // this renderer still never learns about Marker Styles or option ids.
   artworkFileId?: string | null
+  // Custom Pin Artwork Sizing pass -- same posture as artworkFileId
+  // above: the one additional field this renderer contract grows, always
+  // already resolved (pin override vs. style default vs. baseline) by
+  // the time it reaches here -- see index.vue's own visiblePins comment.
+  artworkAdjustment?: MapPinArtworkAdjustment | null
 }
 
 // Rendering-quality defaults for every line-based Scene Graph object
@@ -327,6 +333,7 @@ const resolvedPins = computed<Pin[]>(() => {
           // branches below, which CLAUDE.md's own Technical Debt section
           // already documents as unreachable from the current caller.
           artworkFileId: object.style?.artworkFileId ?? null,
+          artworkAdjustment: object.style?.artworkAdjustment ?? null,
         }
       })
   }
@@ -521,7 +528,7 @@ function snapTargetToCoords(target: RoadSnapTarget) {
 // Style/Color option id into those happens upstream, in the World Map
 // page's `visiblePins` computed, not here.
 function makePinHtml(pin: Pin, selected: boolean, width: number, height: number) {
-  const markup = buildMapPinSvgMarkup(pin.color, pin.icon, { selected, artworkFileId: pin.artworkFileId })
+  const markup = buildMapPinSvgMarkup(pin.color, pin.icon, { selected, artworkFileId: pin.artworkFileId, artworkAdjustment: pin.artworkAdjustment })
 
   return `
     <div style="

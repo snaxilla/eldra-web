@@ -105,6 +105,51 @@ describe('PATCH /api/map-pins/:pinId -- authorization boundary preserved, princi
     )
   })
 
+  // Custom Pin Artwork Sizing pass -- `undefined` (field absent from the
+  // body) must stay `undefined` through to updatePin (leave the existing
+  // override untouched), never coerced to `null` (which means "clear the
+  // override") just because the body didn't mention it.
+  it('omitting artworkAdjustment from the body leaves it undefined (untouched), not null', async () => {
+    const p = principal({ [WORLD_ID]: ['world.map.edit'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: { id: PIN_ID, map_id: MAP_ID } })
+      .mockResolvedValueOnce({ data: { id: MAP_ID, world: Number(WORLD_ID) } })
+
+    await handler(event(p, { title: 'Renamed Pin' }))
+
+    expect(updatePinMock).toHaveBeenCalledWith(
+      PIN_ID,
+      expect.objectContaining({ artworkAdjustment: undefined }),
+      p
+    )
+  })
+
+  it('an explicit null artworkAdjustment clears the override', async () => {
+    const p = principal({ [WORLD_ID]: ['world.map.edit'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: { id: PIN_ID, map_id: MAP_ID } })
+      .mockResolvedValueOnce({ data: { id: MAP_ID, world: Number(WORLD_ID) } })
+
+    await handler(event(p, { artworkAdjustment: null }))
+
+    expect(updatePinMock).toHaveBeenCalledWith(PIN_ID, expect.objectContaining({ artworkAdjustment: null }), p)
+  })
+
+  it('passes an object artworkAdjustment through to updatePin', async () => {
+    const p = principal({ [WORLD_ID]: ['world.map.edit'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: { id: PIN_ID, map_id: MAP_ID } })
+      .mockResolvedValueOnce({ data: { id: MAP_ID, world: Number(WORLD_ID) } })
+
+    await handler(event(p, { artworkAdjustment: { zoom: 80, offsetX: -10, offsetY: 10, trim: false } }))
+
+    expect(updatePinMock).toHaveBeenCalledWith(
+      PIN_ID,
+      expect.objectContaining({ artworkAdjustment: { zoom: 80, offsetX: -10, offsetY: 10, trim: false } }),
+      p
+    )
+  })
+
   it('updatePin\'s own rejection (unreadable re-linked entity) propagates through the route unchanged', async () => {
     const p = principal({ [WORLD_ID]: ['world.map.edit'] })
     directusServiceRequestMock

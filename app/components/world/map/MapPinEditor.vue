@@ -3,12 +3,19 @@ import MapPinEditorHeader from '~/components/world/map/MapPinEditorHeader.vue'
 import AudienceMemberPicker from '~/components/AudienceMemberPicker.vue'
 import type { Audience, AudienceMember } from '~/lib/eldra/audience'
 import {
+  ARTWORK_OFFSET_MAX,
+  ARTWORK_OFFSET_MIN,
+  ARTWORK_ZOOM_MAX,
+  ARTWORK_ZOOM_MIN,
   DEFAULT_MAP_PIN_SETTINGS,
   activeMapPinOptions,
   findDuplicateLabel,
   findMapPinOption,
   isBlankMapPinOptionLabel,
+  normalizeArtworkAdjustment,
+  resolveMapPinMarkerArtworkAdjustment,
   resolveMapPinTypeLabel,
+  type MapPinArtworkAdjustment,
   type MapPinMarkerStyleOption,
   type MapPinSettings
 } from '~/lib/eldra/map-pin-styles'
@@ -92,6 +99,14 @@ const emit = defineEmits<{
   // mapPinSettings with a real server-assigned id, for the parent to
   // apply to its own editingPin ref (the prop's actual owner).
   (e: 'add-pin-type' | 'select-added-pin-type', value: string): void
+  // Custom Pin Artwork Sizing pass -- mirrors 'select-added-pin-type'
+  // above exactly: this component never mutates the `editingPin` prop
+  // itself (it is owned by the parent page, see index.vue's own
+  // editingPin ref), it only emits the new value for the parent's own
+  // listener to apply. `null` means "no override, inherit the style's
+  // default" -- the same value Reset to Style Default and the
+  // style-switch-clears-override watcher both emit.
+  (e: 'set-artwork-adjustment', value: MapPinArtworkAdjustment | null): void
 }>()
 
 // No separate Save step, mirroring the old visibility toggle's own
@@ -163,16 +178,85 @@ const colorOptions = computed(() => {
 // own DEFAULT_MARKER_STYLE_OPTIONS comment).
 const currentMarkerStyle = computed(() => findMapPinOption(settings.value.markerStyles, props.editingPin?.icon))
 
+// Custom Pin Artwork Sizing pass -- the EFFECTIVE adjustment for the
+// pin's current draft: its own override (editingPin.artworkAdjustment)
+// if set, else the Marker Style's own shared default -- same precedence
+// resolveMapPinMarkerArtworkAdjustment already defines for the map
+// renderer, reused here so the editor's preview never diverges from what
+// actually renders.
+const effectivePreviewAdjustment = computed<MapPinArtworkAdjustment>(() =>
+  resolveMapPinMarkerArtworkAdjustment(settings.value.markerStyles, props.editingPin?.icon, props.editingPin?.artworkAdjustment ?? null)
+)
+
 // Live combined preview -- same rendering path as the map itself
 // (WorldMapLeaflet.client.vue's makePinHtml also calls buildMapPinSvgMarkup).
 const livePreviewMarkup = computed(() => buildMapPinSvgMarkup(
   props.editingPin?.color,
   currentMarkerStyle.value?.icon ?? props.editingPin?.icon,
-  { artworkFileId: currentMarkerStyle.value?.artworkFileId }
+  { artworkFileId: currentMarkerStyle.value?.artworkFileId, artworkAdjustment: effectivePreviewAdjustment.value }
 ))
 
 function markerSwatchMarkup(option: MapPinMarkerStyleOption): string {
-  return buildMapPinSvgMarkup(props.editingPin?.color, option.icon, { artworkFileId: option.artworkFileId })
+  return buildMapPinSvgMarkup(props.editingPin?.color, option.icon, { artworkFileId: option.artworkFileId, artworkAdjustment: option.artworkAdjustment })
+}
+
+// Custom Pin Artwork Sizing pass -- "switching styles must not silently
+// apply an old style's adjustments to unrelated artwork" (task SCOPE).
+// Watches `editingPin.icon` keyed on `_draftKey` (a random marker the
+// parent page assigns fresh every time a draft is (re)opened -- see
+// index.vue's openNewPinEditor/editPin) so this only fires for a style
+// change made WITHIN the same open draft, never for the one-time jump
+// from "no draft" to "a freshly loaded pin/new pin's own initial icon" --
+// that initial assignment is not a "switch," it's the draft being born,
+// and must never clear an override that was just loaded from the server.
+let lastDraftKey: string | null = null
+let lastIcon: string | null = null
+watch(
+  () => [props.editingPin?._draftKey, props.editingPin?.icon] as const,
+  ([draftKey, icon]) => {
+    if (!draftKey) { lastDraftKey = null; lastIcon = null; return }
+    if (draftKey !== lastDraftKey) {
+      // A different draft was just loaded (or this is the first tick for
+      // a new one) -- record its starting icon, change nothing.
+      lastDraftKey = draftKey
+      lastIcon = icon ?? null
+      return
+    }
+    if (icon !== lastIcon && props.editingPin) {
+      emit('set-artwork-adjustment', null)
+      lastIcon = icon ?? null
+    }
+  },
+  { immediate: true }
+)
+
+// Per-pin override controls -- "Default to Use Style Settings," toggled
+// by whether editingPin.artworkAdjustment is set at all (null/absent =
+// inherit; a real object = this pin's own override, independent of the
+// style). Only meaningful once the current style actually has artwork to
+// adjust -- mirrors AdminMapPinSettingsPanel.vue's own
+// `v-if="option.artworkFileId"` gate on its shared-default controls.
+const hasArtworkOverride = computed(() => !!props.editingPin?.artworkAdjustment)
+
+function startArtworkOverride() {
+  if (!props.editingPin) return
+  // Starts from the style's CURRENT resolved default, not a blank
+  // baseline -- "enabling the override" should not visibly change the
+  // pin's rendering the instant it's turned on; only moving a control
+  // afterward should.
+  emit('set-artwork-adjustment', { ...resolveMapPinMarkerArtworkAdjustment(settings.value.markerStyles, props.editingPin.icon, null) })
+}
+
+function resetArtworkOverride() {
+  if (!props.editingPin) return
+  // "Reset to Style Default removes the override rather than copying
+  // today's style values" (task SCOPE) -- null, not a copy.
+  emit('set-artwork-adjustment', null)
+}
+
+function patchArtworkOverride(patch: Partial<MapPinArtworkAdjustment>) {
+  if (!props.editingPin?.artworkAdjustment) return
+  emit('set-artwork-adjustment', normalizeArtworkAdjustment({ ...props.editingPin.artworkAdjustment, ...patch }))
 }
 
 // "Add Type…" inline form. Opening/canceling never touches editingPin --
@@ -382,6 +466,120 @@ watch(
               <!-- eslint-disable-next-line vue/no-v-html -- developer-authored catalog SVG only, never user input -->
               <div class="h-12 w-9 shrink-0" v-html="livePreviewMarkup" />
               <p class="text-xs text-eldra-text-faint">Live preview of this pin's color and marker style, as it will appear on the map.</p>
+            </div>
+
+            <!-- Custom Pin Artwork Sizing pass -- per-pin override, only meaningful once the current Marker Style has custom artwork to adjust. -->
+            <div v-if="currentMarkerStyle?.artworkFileId" class="border-t border-eldra-accent/18 pt-3">
+              <div class="mb-1.5 flex items-center justify-between gap-3">
+                <label class="block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Artwork Sizing</label>
+                <button
+                  v-if="hasArtworkOverride"
+                  type="button"
+                  class="text-xs font-medium text-eldra-accent-text hover:underline"
+                  @click="resetArtworkOverride"
+                >
+                  Reset to Style Default
+                </button>
+              </div>
+
+              <div class="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+                  :class="!hasArtworkOverride
+                    ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                    : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                  @click="resetArtworkOverride"
+                >
+                  Use Style Settings
+                </button>
+                <button
+                  type="button"
+                  class="rounded-none border px-3 py-1.5 text-xs font-medium transition"
+                  :class="hasArtworkOverride
+                    ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                    : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                  @click="startArtworkOverride"
+                >
+                  Customize for This Pin
+                </button>
+              </div>
+
+              <div v-if="hasArtworkOverride && editingPin.artworkAdjustment" class="mt-3 space-y-2 border border-eldra-accent/14 bg-eldra-well/30 p-2.5">
+                <label class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
+                  <span class="w-16 shrink-0">Zoom</span>
+                  <input
+                    type="range"
+                    :min="ARTWORK_ZOOM_MIN"
+                    :max="ARTWORK_ZOOM_MAX"
+                    :value="editingPin.artworkAdjustment.zoom"
+                    class="flex-1"
+                    @change="patchArtworkOverride({ zoom: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                  <input
+                    type="number"
+                    :min="ARTWORK_ZOOM_MIN"
+                    :max="ARTWORK_ZOOM_MAX"
+                    :value="editingPin.artworkAdjustment.zoom"
+                    class="eldra-input w-16 rounded-none px-1.5 py-0.5 text-xs"
+                    @change="patchArtworkOverride({ zoom: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                  <span>%</span>
+                </label>
+
+                <label class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
+                  <span class="w-16 shrink-0">Horizontal</span>
+                  <input
+                    type="range"
+                    :min="ARTWORK_OFFSET_MIN"
+                    :max="ARTWORK_OFFSET_MAX"
+                    :value="editingPin.artworkAdjustment.offsetX"
+                    class="flex-1"
+                    @change="patchArtworkOverride({ offsetX: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                  <input
+                    type="number"
+                    :min="ARTWORK_OFFSET_MIN"
+                    :max="ARTWORK_OFFSET_MAX"
+                    :value="editingPin.artworkAdjustment.offsetX"
+                    class="eldra-input w-16 rounded-none px-1.5 py-0.5 text-xs"
+                    @change="patchArtworkOverride({ offsetX: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                </label>
+
+                <label class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
+                  <span class="w-16 shrink-0">Vertical</span>
+                  <input
+                    type="range"
+                    :min="ARTWORK_OFFSET_MIN"
+                    :max="ARTWORK_OFFSET_MAX"
+                    :value="editingPin.artworkAdjustment.offsetY"
+                    class="flex-1"
+                    @change="patchArtworkOverride({ offsetY: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                  <input
+                    type="number"
+                    :min="ARTWORK_OFFSET_MIN"
+                    :max="ARTWORK_OFFSET_MAX"
+                    :value="editingPin.artworkAdjustment.offsetY"
+                    class="eldra-input w-16 rounded-none px-1.5 py-0.5 text-xs"
+                    @change="patchArtworkOverride({ offsetY: Number(($event.target as HTMLInputElement).value) })"
+                  >
+                </label>
+
+                <label class="flex items-center gap-1.5 text-[11px] text-eldra-text-faint">
+                  <input
+                    type="checkbox"
+                    :checked="editingPin.artworkAdjustment.trim"
+                    @change="patchArtworkOverride({ trim: ($event.target as HTMLInputElement).checked })"
+                  >
+                  Trim transparent padding
+                </label>
+              </div>
+
+              <p v-else class="mt-2 text-xs text-eldra-text-faint">
+                Inheriting this Marker Style's own zoom/position/trim settings. Changing them here applies only to this pin.
+              </p>
             </div>
 
             <div>

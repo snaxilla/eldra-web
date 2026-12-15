@@ -9,6 +9,7 @@
 // user input), so it is safe to use with `v-html` wherever it's rendered.
 
 import { resolveMapPinIconSvg } from './map-pin-icon-catalog'
+import { DEFAULT_ARTWORK_ADJUSTMENT, type MapPinArtworkAdjustment } from './map-pin-styles'
 
 const DEFAULT_PIN_COLOR = '#3b82f6'
 
@@ -22,6 +23,11 @@ const DEFAULT_PIN_COLOR = '#3b82f6'
 // built-in glyph already does. Resizing the ACTUAL bytes to roughly this
 // box (not just constraining the SVG box) is the derivative's own job --
 // see buildMapPinArtworkUrl's `pin-icon` preset.
+//
+// Custom Pin Artwork Sizing pass -- this box is ALSO the fixed clip
+// boundary artwork can never draw outside of, and the fixed anchor zoom is
+// centered on -- see buildMapPinArtworkTransform below. It never changes
+// with zoom/position; only what's drawn inside it does.
 const PIN_INNER_BOX = { x: 9, y: 9, width: 16, height: 14 }
 
 // The ONE place a Marker Style's artwork file id becomes a URL -- every
@@ -32,37 +38,88 @@ const PIN_INNER_BOX = { x: 9, y: 9, width: 16, height: 14 }
 // `href="..."` attribute this is embedded into below -- Directus file ids
 // are server-generated UUIDs in practice, but this function does not rely
 // on that being true to stay safe.
-export function buildMapPinArtworkUrl(fileId: string | null | undefined): string {
+//
+// `trim` (Transparent-Padding Trim pass) requests the alpha-trimmed
+// derivative instead of the plain one -- a distinct query param, so it is
+// also a distinct cache key/URL (never silently reusing the untrimmed
+// derivative's cache entry -- see server/utils/asset-preset-transform.ts).
+export function buildMapPinArtworkUrl(fileId: string | null | undefined, trim = false): string {
   const id = String(fileId || '').trim()
-  return id ? `/api/assets/${encodeURIComponent(id)}?preset=pin-icon` : ''
+  if (!id) return ''
+  return trim
+    ? `/api/assets/${encodeURIComponent(id)}?preset=pin-icon&trim=1`
+    : `/api/assets/${encodeURIComponent(id)}?preset=pin-icon`
+}
+
+let clipPathCounter = 0
+
+// Custom Pin Artwork Sizing pass -- the one place the documented
+// coordinate convention (see MapPinArtworkAdjustment's header in
+// map-pin-styles.ts) becomes an actual SVG transform. Reasoned in terms of
+// SVG's own right-to-left transform-list application order: reading the
+// `transform` string below right-to-left, the artwork is first translated
+// so the inner box's center sits at the origin, then scaled (i.e. scaled
+// AROUND that center, not around the box's top-left corner), then
+// translated back out to the box's real center, then translated again by
+// the position offset -- "zoom around the inner box's center, then apply
+// positioning", in that order, exactly as specified.
+function buildMapPinArtworkTransform(adjustment: MapPinArtworkAdjustment): string {
+  const { x, y, width, height } = PIN_INNER_BOX
+  const cx = x + width / 2
+  const cy = y + height / 2
+  const scale = adjustment.zoom / 100
+  const dx = (adjustment.offsetX / 100) * width
+  const dy = (adjustment.offsetY / 100) * height
+  return `translate(${dx} ${dy}) translate(${cx} ${cy}) scale(${scale}) translate(${-cx} ${-cy})`
 }
 
 export function buildMapPinSvgInner(
   color: string | null | undefined,
   icon: string | null | undefined,
-  artworkFileId?: string | null
+  artworkFileId?: string | null,
+  artworkAdjustment: MapPinArtworkAdjustment = DEFAULT_ARTWORK_ADJUSTMENT
 ): string {
   const bg = color || DEFAULT_PIN_COLOR
   const fallback = resolveMapPinIconSvg(icon).replaceAll('__PIN_BG__', bg)
-  const artworkUrl = buildMapPinArtworkUrl(artworkFileId)
+  const artworkUrl = buildMapPinArtworkUrl(artworkFileId, artworkAdjustment.trim)
 
   if (!artworkUrl) return fallback
 
   const { x, y, width, height } = PIN_INNER_BOX
+  const transform = buildMapPinArtworkTransform(artworkAdjustment)
+  // Unique per call -- this markup is reused for many pins/swatches on one
+  // page at once (via v-html), so a fixed id would collide and every clip
+  // would silently resolve to whichever element defined that id last.
+  const clipId = `map-pin-artwork-clip-${(clipPathCounter += 1)}`
   // The fallback glyph is drawn first but hidden -- "the pin itself must
   // remain usable" if the artwork fails to load (deleted file, network
   // hiccup, a hidden-for-this-viewer reference): the `<image>`'s own
-  // `onerror` reveals it. Reached via DOM traversal (`previousElementSibling`),
-  // never an id -- this markup is reused for many pins/swatches on one
-  // page at once, and ids would collide.
+  // `onerror` reveals it and hides the clipped artwork group instead (the
+  // image is now nested inside the clip `<g>`, not a direct sibling of the
+  // fallback, so `this.parentElement` reaches that group).
+  //
+  // The clip rect is defined in the box's own fixed, untransformed
+  // coordinates and lives on the OUTER `<g>`, while `transform` is applied
+  // to the `<image>` itself -- so the clip boundary never moves, no matter
+  // how far zoom/position shift the artwork inside it. This is what
+  // "clip cleanly to the inner symbol boundary so artwork cannot cover the
+  // pin outline or spill onto the map" means concretely.
   return `
+    <defs>
+      <clipPath id="${clipId}">
+        <rect x="${x}" y="${y}" width="${width}" height="${height}" />
+      </clipPath>
+    </defs>
     <g style="display:none">${fallback}</g>
-    <image
-      x="${x}" y="${y}" width="${width}" height="${height}"
-      preserveAspectRatio="xMidYMid meet"
-      href="${artworkUrl}"
-      onerror="this.previousElementSibling.style.display='block';this.style.display='none'"
-    />
+    <g clip-path="url(#${clipId})">
+      <image
+        x="${x}" y="${y}" width="${width}" height="${height}"
+        preserveAspectRatio="xMidYMid meet"
+        transform="${transform}"
+        href="${artworkUrl}"
+        onerror="this.parentElement.previousElementSibling.style.display='block';this.parentElement.style.display='none'"
+      />
+    </g>
   `
 }
 
@@ -75,11 +132,11 @@ export function buildMapPinSvgInner(
 export function buildMapPinSvgMarkup(
   color: string | null | undefined,
   icon: string | null | undefined,
-  options: { selected?: boolean; artworkFileId?: string | null } = {}
+  options: { selected?: boolean; artworkFileId?: string | null; artworkAdjustment?: MapPinArtworkAdjustment | null } = {}
 ): string {
   const bg = color || DEFAULT_PIN_COLOR
   const stroke = options.selected ? '#ffffff' : 'rgba(255,255,255,0.55)'
-  const inner = buildMapPinSvgInner(bg, icon, options.artworkFileId)
+  const inner = buildMapPinSvgInner(bg, icon, options.artworkFileId, options.artworkAdjustment || DEFAULT_ARTWORK_ADJUSTMENT)
 
   return `
     <svg viewBox="0 0 34 44" xmlns="http://www.w3.org/2000/svg">

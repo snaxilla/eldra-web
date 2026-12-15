@@ -3,6 +3,7 @@ import { isWorldOwnerOrGM, mayReadRecord } from './record-visibility'
 import { isPinReadable, type MapVisibilityInfo } from './map-visibility'
 import { mayReadWorldArticle } from './world-article-visibility'
 import type { StoredPinVisibility } from '../../app/lib/eldra/map-pin-audience'
+import { normalizeArtworkAdjustment, type MapPinArtworkAdjustment } from '../../app/lib/eldra/map-pin-styles'
 
 type ResolvedPinRecord = {
   id: string
@@ -34,6 +35,16 @@ type ResolvedPinRecord = {
   // listPinsForMap, before resolvePin ever runs).
   visibility: string | null
   visibilityAccountIds: string[] | null
+  // Custom Pin Artwork Sizing pass -- this pin's OWN override of its
+  // Marker Style's shared artwork zoom/position/trim default. Null means
+  // "no override, inherit the style's current default" -- see
+  // resolveMapPinMarkerArtworkAdjustment in app/lib/eldra/map-pin-styles.ts,
+  // the one place that inherit-vs-override precedence is decided. Every
+  // pin that existed before this pass reads as null here (no
+  // `artwork_adjustment` column value yet), so it keeps inheriting
+  // whatever its style already resolves to -- no behavior change until a
+  // GM explicitly sets an override.
+  artworkAdjustment: MapPinArtworkAdjustment | null
   entity: null | {
     id: number
     title: string
@@ -313,6 +324,9 @@ async function resolvePin(item: any, principal: Principal | null): Promise<Resol
     visibilityAccountIds: Array.isArray(item?.visibility_account_ids)
       ? item.visibility_account_ids.map((id: unknown) => String(id))
       : null,
+    artworkAdjustment: item?.artwork_adjustment && typeof item.artwork_adjustment === 'object'
+      ? normalizeArtworkAdjustment(item.artwork_adjustment)
+      : null,
     entity,
     linkedMap,
     resolvedTitle,
@@ -357,6 +371,7 @@ export async function listPinsForMap(
   params.append('fields[]', 'inherit_from_entity')
   params.append('fields[]', 'visibility')
   params.append('fields[]', 'visibility_account_ids')
+  params.append('fields[]', 'artwork_adjustment')
   params.set('sort', 'sort')
   params.set('limit', '500')
 
@@ -407,6 +422,7 @@ export async function createPin(data: {
   summary?: string | null
   image?: string | null
   inheritFromEntity?: boolean
+  artworkAdjustment?: MapPinArtworkAdjustment | null
 }, principal: Principal) {
   const linkEntityId = data.entityId || null
 
@@ -432,6 +448,9 @@ export async function createPin(data: {
       summary: data.summary || null,
       image: data.image || null,
       inherit_from_entity: data.inheritFromEntity ?? true,
+      // Validated (finite, bounded) before persistence -- never a
+      // caller-supplied NaN/Infinity/out-of-range value reaches Directus.
+      artwork_adjustment: data.artworkAdjustment ? normalizeArtworkAdjustment(data.artworkAdjustment) : null,
     })
   })
 
@@ -450,6 +469,7 @@ export async function updatePin(pinId: string, data: Partial<{
   summary: string | null
   image: string | null
   inheritFromEntity: boolean
+  artworkAdjustment: MapPinArtworkAdjustment | null
 }>, principal: Principal) {
   const body: any = {}
 
@@ -464,6 +484,13 @@ export async function updatePin(pinId: string, data: Partial<{
   if (data.summary !== undefined) body.summary = data.summary
   if (data.image !== undefined) body.image = data.image
   if (data.inheritFromEntity !== undefined) body.inherit_from_entity = data.inheritFromEntity
+  // `undefined` = leave the existing override untouched (same convention
+  // as every other field here); `null` explicitly clears it (back to
+  // inheriting the style); a real object is validated (finite, bounded)
+  // before persistence -- same as createPin above.
+  if (data.artworkAdjustment !== undefined) {
+    body.artwork_adjustment = data.artworkAdjustment ? normalizeArtworkAdjustment(data.artworkAdjustment) : null
+  }
 
   // ONLY a genuinely NEW link attempt (`entityId` explicitly present and
   // non-null) is validated before persistence. `entityId === undefined`

@@ -127,6 +127,28 @@ describe('loadMapPinSettings', () => {
     expect(settings.pinColors).toEqual(DEFAULT_MAP_PIN_SETTINGS.pinColors)
   })
 
+  // Custom Pin Artwork Sizing pass -- normalizeMarkerStyleRow's own
+  // defensive-degrade posture for artworkAdjustment, same shape its
+  // existing artworkFileId coverage already has.
+  it('normalizes a stored artworkAdjustment, degrading a malformed one to absent rather than dropping the whole style', async () => {
+    createFakeDirectusStore([
+      {
+        id: 1,
+        world_id: 7,
+        pin_types: [],
+        marker_styles: [
+          { id: 'ok', label: 'OK', icon: 'sword', artworkAdjustment: { zoom: 150, offsetX: 10, offsetY: -10, trim: true } },
+          { id: 'bad', label: 'Bad', icon: 'sword', artworkAdjustment: 'not-an-object' }
+        ],
+        pin_colors: []
+      }
+    ])
+
+    const settings = await loadMapPinSettings(7)
+    expect(settings.markerStyles.find((o) => o.id === 'ok')?.artworkAdjustment).toEqual({ zoom: 150, offsetX: 10, offsetY: -10, trim: true })
+    expect(settings.markerStyles.find((o) => o.id === 'bad')?.artworkAdjustment).toBeUndefined()
+  })
+
   it('re-throws a Directus failure as a labeled 502, never as "no row"', async () => {
     directusServiceRequestMock.mockRejectedValue(Object.assign(new Error('Forbidden'), { statusCode: 403 }))
     await expect(loadMapPinSettings(7)).rejects.toMatchObject({
@@ -210,6 +232,17 @@ describe('saveMapPinSettings', () => {
       saveMapPinSettings('7', { pinTypes: [...DEFAULT_MAP_PIN_SETTINGS.pinTypes, { label: '' }] })
     ).rejects.toBeTruthy()
     expect(rows).toHaveLength(0)
+  })
+
+  it('persists and clamps a shared-default artworkAdjustment for a Marker Style', async () => {
+    createFakeDirectusStore()
+    const saved = await saveMapPinSettings('7', {
+      markerStyles: DEFAULT_MAP_PIN_SETTINGS.markerStyles.map((o) => (o.id === 'castle'
+        ? { ...o, artworkFileId: undefined, artworkAdjustment: { zoom: 9999, offsetX: 0, offsetY: 0, trim: true } }
+        : o))
+    })
+
+    expect(saved.markerStyles.find((o) => o.id === 'castle')?.artworkAdjustment).toEqual({ zoom: 300, offsetX: 0, offsetY: 0, trim: true })
   })
 })
 

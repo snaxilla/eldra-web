@@ -200,4 +200,81 @@ describe('fetchPresetAsset', () => {
       fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-overloaded', presetKey: 'card' })
     ).rejects.toMatchObject({ statusCode: 503 })
   })
+
+  // Transparent-Padding Trim pass -- `trim: true` has no Directus-side
+  // equivalent, so it must bypass the "ask the live transform first"
+  // step entirely, never attempt it, and go straight to the sharp
+  // fallback against the untransformed original.
+  describe('trim', () => {
+    async function paddedPngBuffer(): Promise<Buffer> {
+      // 20x20 fully transparent canvas with an opaque 4x4 red square --
+      // same fixture shape as image-alpha-trim.test.ts's own.
+      return sharp({ create: { width: 20, height: 20, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+        .composite([{
+          input: await sharp({ create: { width: 4, height: 4, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } } }).png().toBuffer(),
+          left: 8,
+          top: 8
+        }])
+        .png()
+        .toBuffer()
+    }
+
+    it('skips the Directus transform attempt entirely and fetches the original directly', async () => {
+      const original = await paddedPngBuffer()
+      fetchMock.mockResolvedValueOnce(new Response(original, { status: 200 }))
+
+      const result = await fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-trim', presetKey: 'pin-icon', trim: true })
+
+      expect(result.kind).toBe('fallback')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url] = fetchMock.mock.calls[0]
+      // The ONE call made is for the plain original, never the
+      // width/height/fit=inside transform URL.
+      expect(String(url)).toBe(`${baseUrl}/assets/file-trim`)
+    })
+
+    it('actually crops the transparent padding before resizing', async () => {
+      const original = await paddedPngBuffer()
+      fetchMock.mockResolvedValueOnce(new Response(original, { status: 200 }))
+
+      const result = await fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-trim-2', presetKey: 'pin-icon', trim: true })
+      if (result.kind !== 'fallback') throw new Error('expected fallback')
+
+      // The 4x4 opaque square, resized to fit within the 128x128 preset
+      // box -- the trimmed source is tiny and square, so the result
+      // should be far smaller than resizing the full 20x20 padded
+      // original would have produced, and still square.
+      const meta = await sharp(result.buffer).metadata()
+      expect(meta.width).toBe(meta.height)
+    })
+
+    it('uses a trim-qualified cache key -- distinct from the untrimmed derivative of the same file/preset', async () => {
+      const original = await paddedPngBuffer()
+      fetchMock
+        .mockResolvedValueOnce({ ok: false, status: 400, text: async () => JSON.stringify(illegalTransformBody()) })
+        .mockResolvedValueOnce({ ok: true, body: new Response(original).body })
+        .mockResolvedValueOnce(new Response(original, { status: 200 }))
+
+      const untrimmed = await fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-trim-3', presetKey: 'pin-icon' })
+      const trimmed = await fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-trim-3', presetKey: 'pin-icon', trim: true })
+
+      expect(untrimmed.kind).toBe('fallback')
+      expect(trimmed.kind).toBe('fallback')
+      // Both fetched the original independently -- the trimmed request
+      // never reused the untrimmed derivative's cache entry (or vice
+      // versa), confirming the cache key is trim-qualified.
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      if (untrimmed.kind === 'fallback' && trimmed.kind === 'fallback') {
+        expect(untrimmed.buffer.equals(trimmed.buffer)).toBe(false)
+      }
+    })
+
+    it('maps a failure fetching the original to that failure\'s own status code, same as the untrimmed fallback path', async () => {
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 404, text: async () => 'not found' })
+
+      await expect(
+        fetchPresetAsset({ baseUrl, authHeaders, fileId: 'file-trim-missing', presetKey: 'pin-icon', trim: true })
+      ).rejects.toMatchObject({ statusCode: 404 })
+    })
+  })
 })

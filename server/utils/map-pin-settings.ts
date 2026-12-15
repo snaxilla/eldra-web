@@ -22,6 +22,7 @@ import {
   DEFAULT_MAP_PIN_SETTINGS,
   MapPinSettingsValidationError,
   applyMapPinSettingsPatch,
+  normalizeArtworkAdjustment,
   type MapPinColorOption,
   type MapPinMarkerStyleOption,
   type MapPinSettings,
@@ -78,7 +79,14 @@ function normalizeMarkerStyleRow(value: unknown): MapPinMarkerStyleOption | null
   // the built-in icon" rather than dropping the whole entry -- the icon
   // field alone is always enough to render this style.
   const artworkFileId = typeof row?.artworkFileId === 'string' && row.artworkFileId ? row.artworkFileId : undefined
-  return { id, label, icon, artworkFileId, retired: row?.retired === true }
+  // Custom Pin Artwork Sizing pass -- same defensive-degrade posture as
+  // artworkFileId above: a missing/malformed artworkAdjustment degrades to
+  // "no shared default, resolvers fall back to DEFAULT_ARTWORK_ADJUSTMENT"
+  // rather than dropping the whole style row.
+  const artworkAdjustment = row?.artworkAdjustment && typeof row.artworkAdjustment === 'object'
+    ? normalizeArtworkAdjustment(row.artworkAdjustment)
+    : undefined
+  return { id, label, icon, artworkFileId, artworkAdjustment, retired: row?.retired === true }
 }
 
 function normalizeColorRow(value: unknown): MapPinColorOption | null {

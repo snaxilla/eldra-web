@@ -13,6 +13,15 @@ function normalizeString(value: any): string | null {
   return String(value)
 }
 
+// Shape-only here -- finite/bounded validation (zoom/offset ranges,
+// coercing a non-finite value to the default) happens inside
+// createPin/updatePin's own normalizeArtworkAdjustment call, the one
+// place that logic lives (shared with the Marker Style write path).
+function normalizeArtworkAdjustmentInput(value: unknown): { zoom: number; offsetX: number; offsetY: number; trim: boolean } | null {
+  if (!value || typeof value !== 'object') return null
+  return value as { zoom: number; offsetX: number; offsetY: number; trim: boolean }
+}
+
 export default defineEventHandler(async (event) => {
   const body = await readBody(event)
 
@@ -58,5 +67,6 @@ export default defineEventHandler(async (event) => {
     summary: normalizeString(body.summary),
     image: normalizeString(body.image),
     inheritFromEntity: body.inheritFromEntity !== false,
+    artworkAdjustment: normalizeArtworkAdjustmentInput(body.artworkAdjustment),
   }, principal)
 })

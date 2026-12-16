@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { renderMarkdown } from '~/utils/renderMarkdown'
 import { matchRank, tokenizeSearchText } from '~/lib/eldra/world-search'
+import { isOwnableCharacterEntityType } from '~/lib/characters/ownable-entity-types'
 definePageMeta({
   layout: 'world-workspace'
 })
@@ -6678,7 +6679,7 @@ const ownershipError = ref('')
 const ownershipLoaded = ref(false)
 
 async function loadOwnershipManagerData() {
-  if (!canManageSheet.value || entity.value?.entity_type !== 'pc') return
+  if (!canManageSheet.value || !isOwnableCharacterEntityType(entity.value?.entity_type)) return
   ownershipLoading.value = true
   ownershipError.value = ''
   try {
@@ -6699,7 +6700,7 @@ async function loadOwnershipManagerData() {
 watch(
   () => [canManageSheet.value, entity.value?.entity_type] as const,
   ([manage, entityType]) => {
-    if (manage && entityType === 'pc' && !ownershipLoaded.value) {
+    if (manage && isOwnableCharacterEntityType(entityType) && !ownershipLoaded.value) {
       loadOwnershipManagerData()
     }
   },
@@ -8101,7 +8102,7 @@ async function saveSheet() {
                 />
 
                 <CharactersSheetOwnershipManager
-                  v-if="canManageSheet && entity?.entity_type === 'pc'"
+                  v-if="canManageSheet && isOwnableCharacterEntityType(entity?.entity_type)"
                   data-sheet-ownership-manager-mobile
                   :owner-account-id="ownershipOwnerAccountId"
                   :owner-display-name="ownershipOwnerDisplayName"
@@ -8750,7 +8751,7 @@ async function saveSheet() {
           @delete-sheet-theme-preset="deleteSheetThemePreset"/>
 
         <CharactersSheetOwnershipManager
-          v-if="canManageSheet && entity?.entity_type === 'pc'"
+          v-if="canManageSheet && isOwnableCharacterEntityType(entity?.entity_type)"
           class="mt-4"
           data-sheet-ownership-manager-desktop
           :owner-account-id="ownershipOwnerAccountId"

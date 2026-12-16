@@ -369,6 +369,7 @@ import type { PresentationEntry } from '~/lib/content-presentation/types'
 import type { StoredCharacterNotes } from '~/lib/characters/character-notes'
 import { buildManualRollRequestBody, type ManualDieOption } from '~/lib/rolls/requests'
 import type { RollEventRecord, RollVisibility } from '~/lib/rolls/types'
+import { isOwnableCharacterEntityType } from '~/lib/characters/ownable-entity-types'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -716,6 +717,104 @@ const actionsCharacterResources = computed(() =>
     remaining: resource.remaining
   }))
 )
+
+// ---------------------------------------------------------------------------
+// Ownership Manager -- reachable from the Details tab (closeout pass).
+// Lifted verbatim from entities/[entityId]/sheet.vue's own identical
+// block (same component, same three owner.*.ts endpoints, same shape) --
+// the V1 page's copy stays as-is; this is the V2 counterpart for
+// catalogue-driven characters, which this page serves exclusively (a
+// character with no `catalogue_selection` block never reaches sheet-v2.vue
+// at all -- see character-sheet-resolve.ts's middleware). Gated by
+// `assembly.value.permissions.canManage` -- the SAME server-derived
+// isCharacterManager() value sheet.post.ts's `canManageSheet` already
+// reads, not the separate `canEditCharacter` (a different, World-level
+// `world.character.edit_any` client hint used elsewhere on this page) --
+// so both sheets agree on what "may manage this character's ownership"
+// means. Entity-type check widened to BOTH ownable PC aliases the
+// ownership service itself recognizes (character-ownership.ts's
+// `OWNABLE_CHARACTER_ENTITY_TYPES`), not a narrower 'pc'-only check.
+const canManageCharacterOwnership = computed(() => Boolean(assembly.value?.permissions?.canManage))
+
+function ownershipErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === 'object' && err !== null) {
+    const shaped = err as { data?: { statusMessage?: unknown; message?: unknown }; statusMessage?: unknown; message?: unknown }
+    const statusMessage = shaped.data?.statusMessage ?? shaped.statusMessage
+    if (typeof statusMessage === 'string') return statusMessage
+    const message = shaped.data?.message ?? shaped.message
+    if (typeof message === 'string') return message
+  }
+  return fallback
+}
+
+const ownershipMembers = ref<Array<{ accountId: string, displayName: string, role: string }>>([])
+const ownershipOwnerAccountId = ref<string | null>(null)
+const ownershipOwnerDisplayName = ref<string | null>(null)
+const ownershipLoading = ref(false)
+const ownershipSaving = ref(false)
+const ownershipError = ref('')
+const ownershipLoaded = ref(false)
+
+async function loadOwnershipManagerData() {
+  if (!canManageCharacterOwnership.value || !isOwnableCharacterEntityType(blueprint.value?.characterType)) return
+  ownershipLoading.value = true
+  ownershipError.value = ''
+  try {
+    const membersRes = await $fetch(`/api/worlds/${worldId.value}/members`)
+    const ownerRes = await $fetch(`/api/worlds/${worldId.value}/characters/${characterId.value}/owner`)
+    ownershipMembers.value = Array.isArray(membersRes?.members) ? membersRes.members : []
+    ownershipOwnerAccountId.value = ownerRes?.ownership?.ownerAccountId ?? null
+    ownershipOwnerDisplayName.value = ownerRes?.ownership?.ownerDisplayName ?? null
+    ownershipLoaded.value = true
+  } catch (err: unknown) {
+    ownershipError.value = ownershipErrorMessage(err, 'Failed to load ownership data.')
+  } finally {
+    ownershipLoading.value = false
+  }
+}
+
+watch(
+  () => [canManageCharacterOwnership.value, blueprint.value?.characterType] as const,
+  ([manage, characterType]) => {
+    if (manage && isOwnableCharacterEntityType(characterType) && !ownershipLoaded.value) {
+      loadOwnershipManagerData()
+    }
+  },
+  { immediate: true }
+)
+
+async function assignCharacterOwnerFromManager(accountId: string) {
+  if (ownershipSaving.value || !accountId) return
+  ownershipSaving.value = true
+  ownershipError.value = ''
+  try {
+    await $fetch(`/api/worlds/${worldId.value}/characters/${characterId.value}/owner`, {
+      method: 'PUT',
+      body: { accountId }
+    })
+    await loadOwnershipManagerData()
+  } catch (err: unknown) {
+    ownershipError.value = ownershipErrorMessage(err, 'Failed to assign owner.')
+  } finally {
+    ownershipSaving.value = false
+  }
+}
+
+async function unassignCharacterOwnerFromManager() {
+  if (ownershipSaving.value) return
+  ownershipSaving.value = true
+  ownershipError.value = ''
+  try {
+    await $fetch(`/api/worlds/${worldId.value}/characters/${characterId.value}/owner`, {
+      method: 'DELETE'
+    })
+    await loadOwnershipManagerData()
+  } catch (err: unknown) {
+    ownershipError.value = ownershipErrorMessage(err, 'Failed to unassign owner.')
+  } finally {
+    ownershipSaving.value = false
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Notes -- state and saving only; the pure module owns the shape. The one
@@ -1624,6 +1723,23 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
                 @confirm="confirmProgressionLevelUp"
                 @clear-plan="clearProgressionPlan"
                 @answer="answerProgressionChoice"
+              />
+            </section>
+
+            <section
+              v-if="canManageCharacterOwnership && isOwnableCharacterEntityType(blueprint.characterType)"
+              aria-label="Ownership"
+            >
+              <CharactersSheetOwnershipManager
+                data-sheet-ownership-manager
+                :owner-account-id="ownershipOwnerAccountId"
+                :owner-display-name="ownershipOwnerDisplayName"
+                :members="ownershipMembers"
+                :loading="ownershipLoading"
+                :saving="ownershipSaving"
+                :error="ownershipError"
+                @assign="assignCharacterOwnerFromManager"
+                @unassign="unassignCharacterOwnerFromManager"
               />
             </section>
 

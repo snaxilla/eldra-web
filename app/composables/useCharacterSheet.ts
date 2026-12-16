@@ -100,9 +100,20 @@ export type AssemblyBlueprint = {
   expendedSlots: Record<string, number>
 }
 
+// Server-derived permission hints -- assembly.get.ts's own `permissions`
+// field (character-authorization.ts's isCharacterManager/canControlCharacter),
+// the same values sheet.post.ts's `permissions` already exposes to the V1
+// Character Sheet page. Present on every non-thrown response regardless of
+// `available` (assembly.get.ts computes it after the only early-throw path).
+export type AssemblyPermissions = {
+  isOwner: boolean
+  canManage: boolean
+  canEdit: boolean
+}
+
 export type AssemblyResponse =
-  | { available: true; blueprint: AssemblyBlueprint }
-  | { available: false; reason: string; message?: string }
+  | { available: true; blueprint: AssemblyBlueprint; permissions: AssemblyPermissions }
+  | { available: false; reason: string; message?: string; permissions: AssemblyPermissions }
 
 export type CatalogueOption = {
   packageId: string

@@ -1,6 +1,7 @@
 import { updatePin } from '../../../utils/map-pins'
 import { directusServiceRequest } from '../../../utils/directus'
 import { requireCapability } from '../../../utils/authorization'
+import type { MapPinArtworkAdjustment } from '../../../../app/lib/eldra/map-pin-styles'
 
 function normalizeEntityId(value: any): number | null | undefined {
   if (value === undefined) return undefined
@@ -17,12 +18,15 @@ function normalizeString(value: any): string | null | undefined {
 
 // `undefined` = leave the existing override untouched; `null` explicitly
 // clears it back to inheriting the style's default; an object is passed
-// through shape-only (finite/bounded validation happens inside
-// updatePin's own normalizeArtworkAdjustment call).
-function normalizeArtworkAdjustmentInput(value: unknown): { zoom: number; offsetX: number; offsetY: number; trim: boolean } | null | undefined {
+// through shape-only (finite/bounded validation, and defaulting any
+// field this doesn't even check for, happens inside updatePin's own
+// normalizeArtworkAdjustment call) -- deliberately untyped as the full
+// MapPinArtworkAdjustment shape, since this function's only job is
+// undefined/null/object triage, not field validation.
+function normalizeArtworkAdjustmentInput(value: unknown): MapPinArtworkAdjustment | null | undefined {
   if (value === undefined) return undefined
   if (!value || typeof value !== 'object') return null
-  return value as { zoom: number; offsetX: number; offsetY: number; trim: boolean }
+  return value as MapPinArtworkAdjustment
 }
 
 export default defineEventHandler(async (event) => {

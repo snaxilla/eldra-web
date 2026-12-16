@@ -1,6 +1,7 @@
 import { createPin } from '../../utils/map-pins'
 import { directusServiceRequest } from '../../utils/directus'
 import { requireCapability } from '../../utils/authorization'
+import type { MapPinArtworkAdjustment } from '../../../app/lib/eldra/map-pin-styles'
 
 function normalizeEntityId(value: any): number | null {
   if (value === undefined || value === null || value === '' || value === 'null') return null
@@ -17,9 +18,9 @@ function normalizeString(value: any): string | null {
 // coercing a non-finite value to the default) happens inside
 // createPin/updatePin's own normalizeArtworkAdjustment call, the one
 // place that logic lives (shared with the Marker Style write path).
-function normalizeArtworkAdjustmentInput(value: unknown): { zoom: number; offsetX: number; offsetY: number; trim: boolean } | null {
+function normalizeArtworkAdjustmentInput(value: unknown): MapPinArtworkAdjustment | null {
   if (!value || typeof value !== 'object') return null
-  return value as { zoom: number; offsetX: number; offsetY: number; trim: boolean }
+  return value as MapPinArtworkAdjustment
 }
 
 export default defineEventHandler(async (event) => {

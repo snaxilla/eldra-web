@@ -93,11 +93,29 @@ export type MapPinMarkerStyleOption = MapPinOptionBase & {
 // - `trim` trims fully-transparent padding from the SOURCE artwork (by
 //   alpha channel, never by visible color) BEFORE the zoom/position fit
 //   above is computed -- see server/utils/image-alpha-trim.ts.
+// - `area` picks which region of the pin artwork is clipped/fit into:
+//   'box' (the pre-this-pass small rectangular glyph box, kept as the
+//   default so every pin/style saved before this field existed renders
+//   byte-identically -- "Preserve existing saved artwork framing on
+//   rollout") or 'full' (the ENTIRE interior of the pin silhouette,
+//   inset only enough to clear the border -- see map-pin-render.ts's
+//   PIN_FULL_ARTWORK_BOX/buildArtworkClipShape). Zoom/offset/frame all
+//   apply relative to whichever area is selected.
+// - `frame` is the CSS object-fit equivalent for how artwork fills its
+//   area: 'fit' (contain -- the whole image is visible, same as every
+//   pin before this field existed) or 'fill' (cover -- the image covers
+//   the area's bounds proportionally, clipping any excess). Never
+//   stretches either way.
+export type MapPinArtworkArea = 'box' | 'full'
+export type MapPinArtworkFrame = 'fit' | 'fill'
+
 export type MapPinArtworkAdjustment = {
   zoom: number
   offsetX: number
   offsetY: number
   trim: boolean
+  area: MapPinArtworkArea
+  frame: MapPinArtworkFrame
 }
 
 export const ARTWORK_ZOOM_MIN = 50
@@ -105,12 +123,16 @@ export const ARTWORK_ZOOM_MAX = 300
 export const ARTWORK_ZOOM_DEFAULT = 100
 export const ARTWORK_OFFSET_MIN = -50
 export const ARTWORK_OFFSET_MAX = 50
+export const ARTWORK_AREA_DEFAULT: MapPinArtworkArea = 'box'
+export const ARTWORK_FRAME_DEFAULT: MapPinArtworkFrame = 'fit'
 
 export const DEFAULT_ARTWORK_ADJUSTMENT: MapPinArtworkAdjustment = {
   zoom: ARTWORK_ZOOM_DEFAULT,
   offsetX: 0,
   offsetY: 0,
-  trim: false
+  trim: false,
+  area: ARTWORK_AREA_DEFAULT,
+  frame: ARTWORK_FRAME_DEFAULT
 }
 
 function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
@@ -135,7 +157,14 @@ export function normalizeArtworkAdjustment(value: unknown): MapPinArtworkAdjustm
     zoom: clampFinite(row.zoom, ARTWORK_ZOOM_MIN, ARTWORK_ZOOM_MAX, ARTWORK_ZOOM_DEFAULT),
     offsetX: clampFinite(row.offsetX, ARTWORK_OFFSET_MIN, ARTWORK_OFFSET_MAX, 0),
     offsetY: clampFinite(row.offsetY, ARTWORK_OFFSET_MIN, ARTWORK_OFFSET_MAX, 0),
-    trim: row.trim === true
+    trim: row.trim === true,
+    // Anything other than the one other recognized value degrades to the
+    // pre-this-pass default ('box'/'fit') rather than being rejected --
+    // same defensive-coerce posture as every other field here, and what
+    // keeps a hand-edited/legacy/malformed row rendering exactly as it
+    // did before these two fields existed.
+    area: row.area === 'full' ? 'full' : ARTWORK_AREA_DEFAULT,
+    frame: row.frame === 'fill' ? 'fill' : ARTWORK_FRAME_DEFAULT
   }
 }
 

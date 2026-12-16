@@ -145,7 +145,7 @@ describe('loadMapPinSettings', () => {
     ])
 
     const settings = await loadMapPinSettings(7)
-    expect(settings.markerStyles.find((o) => o.id === 'ok')?.artworkAdjustment).toEqual({ zoom: 150, offsetX: 10, offsetY: -10, trim: true })
+    expect(settings.markerStyles.find((o) => o.id === 'ok')?.artworkAdjustment).toEqual({ zoom: 150, offsetX: 10, offsetY: -10, trim: true, area: 'box', frame: 'fit' })
     expect(settings.markerStyles.find((o) => o.id === 'bad')?.artworkAdjustment).toBeUndefined()
   })
 
@@ -242,7 +242,7 @@ describe('saveMapPinSettings', () => {
         : o))
     })
 
-    expect(saved.markerStyles.find((o) => o.id === 'castle')?.artworkAdjustment).toEqual({ zoom: 300, offsetX: 0, offsetY: 0, trim: true })
+    expect(saved.markerStyles.find((o) => o.id === 'castle')?.artworkAdjustment).toEqual({ zoom: 300, offsetX: 0, offsetY: 0, trim: true, area: 'box', frame: 'fit' })
   })
 })
 

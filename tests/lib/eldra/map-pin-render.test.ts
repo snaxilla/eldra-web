@@ -99,8 +99,80 @@ describe('buildMapPinSvgInner -- Custom Pin Artwork Sizing (clip + transform)', 
   })
 
   it('still falls back to the hidden glyph wrapper when there is no artwork, regardless of adjustment', () => {
-    const inner = buildMapPinSvgInner('#3b82f6', 'castle', null, { zoom: 200, offsetX: 10, offsetY: 10, trim: true })
+    const inner = buildMapPinSvgInner('#3b82f6', 'castle', null, { zoom: 200, offsetX: 10, offsetY: 10, trim: true, area: 'full', frame: 'fill' })
     expect(inner).not.toContain('<image')
     expect(inner).not.toContain('<clipPath')
+  })
+})
+
+describe('buildMapPinSvgInner -- Full-Interior Artwork Area pass (area/frame)', () => {
+  it('defaults to the pre-existing rectangular box clip when area is omitted', () => {
+    const inner = buildMapPinSvgInner('#3b82f6', 'castle', 'file-1')
+    expect(inner).toContain('<rect x="9" y="9" width="16" height="14"')
+    expect(inner).not.toContain('<path d="M17 1.5')
+  })
+
+  it('clips to a shrunk copy of the pin silhouette for area: full, not a rectangle', () => {
+    const inner = buildMapPinSvgInner('#3b82f6', 'castle', 'file-1', { ...DEFAULT_ARTWORK_ADJUSTMENT, area: 'full' })
+    // Scope to the <clipPath> content itself -- the hidden fallback glyph
+    // (always present alongside the clip, regardless of area) legitimately
+    // contains its own unrelated <rect>.
+    const clipPathContent = inner.match(/<clipPath[^>]*>([\s\S]*?)<\/clipPath>/)?.[1] ?? ''
+    expect(clipPathContent).not.toContain('<rect')
+    expect(clipPathContent).toContain('<path d="M17 1.5')
+    // The clip path is the pin silhouette's own `d`, transformed by a
+    // scale-about-center -- never a hand-drawn second curve that could
+    // drift from the real shape.
+    expect(inner).toMatch(/<path d="M17 1\.5[^"]+" transform="translate\(17 17\) scale\(0\.87\) translate\(-17 -17\)" \/>/)
+  })
+
+  it('uses a larger fit/clip box for area: full than the legacy box', () => {
+    const boxInner = buildMapPinSvgInner('#3b82f6', 'castle', 'file-1', { ...DEFAULT_ARTWORK_ADJUSTMENT, area: 'box' })
+    const fullInner = buildMapPinSvgInner('#3b82f6', 'castle', 'file-1', { ...DEFAULT_ARTWORK_ADJUSTMENT, area: 'full' })
+    const widthOf = (markup: string) => Number(markup.match(/<image[^>]*width="([\d.]+)"/)?.[1])
+    expect(widthOf(fullInner)).toBeGreaterThan(widthOf(boxInner))
+  })
+
+  it('uses "meet" (contain) for frame: fit and "slice" (cover) for frame: fill', () => {
+    const fit = buildMapPinSvgInner('#3b82f6', 'castle', 'file-1', { ...DEFAULT_ARTWORK_ADJUSTMENT, frame: 'fit' })
+    const fill = buildMapPinSvgInner('#3b82f6', 'castle', 'file-1', { ...DEFAULT_ARTWORK_ADJUSTMENT, frame: 'fill' })
+    expect(fit).toContain('preserveAspectRatio="xMidYMid meet"')
+    expect(fill).toContain('preserveAspectRatio="xMidYMid slice"')
+  })
+
+  it('never stretches -- preserveAspectRatio is always one of the two non-stretching keywords', () => {
+    for (const frame of ['fit', 'fill'] as const) {
+      for (const area of ['box', 'full'] as const) {
+        const inner = buildMapPinSvgInner('#3b82f6', 'castle', 'file-1', { ...DEFAULT_ARTWORK_ADJUSTMENT, area, frame })
+        expect(inner).toMatch(/preserveAspectRatio="xMidYMid (meet|slice)"/)
+      }
+    }
+  })
+})
+
+describe('buildMapPinSvgMarkup -- render order (background -> artwork -> border)', () => {
+  it('draws the background fill before the artwork/glyph, and the border stroke after it', () => {
+    const markup = buildMapPinSvgMarkup('#10b981', 'castle', { artworkFileId: 'file-1', artworkAdjustment: { ...DEFAULT_ARTWORK_ADJUSTMENT, area: 'full' } })
+    const backgroundIndex = markup.indexOf('fill="#10b981"')
+    const imageIndex = markup.indexOf('<image')
+    const borderIndex = markup.indexOf('stroke="rgba(255,255,255,0.55)"')
+    expect(backgroundIndex).toBeGreaterThan(-1)
+    expect(imageIndex).toBeGreaterThan(-1)
+    expect(borderIndex).toBeGreaterThan(-1)
+    expect(backgroundIndex).toBeLessThan(imageIndex)
+    expect(imageIndex).toBeLessThan(borderIndex)
+  })
+
+  it('draws the silhouette as exactly one fill-only background path and one stroke-only border path, with no artwork', () => {
+    const markup = buildMapPinSvgMarkup('#10b981', 'castle')
+    // The silhouette `d` is reused for both -- match on it directly
+    // rather than on `fill="#10b981"` alone, since some built-in glyphs
+    // (e.g. 'castle') also legitimately use the pin color for their own
+    // internal cutout, independent of the outer silhouette.
+    const silhouetteOccurrences = markup.match(/d="M17 1\.5C8\.44[^"]+Z"/g)
+    expect(silhouetteOccurrences).toHaveLength(2)
+    expect(markup).toContain('fill="#10b981"')
+    expect(markup).toContain('fill="none"')
+    expect(markup).toContain('stroke="rgba(255,255,255,0.55)"')
   })
 })

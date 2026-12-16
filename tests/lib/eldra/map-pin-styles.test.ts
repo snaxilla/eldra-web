@@ -284,8 +284,8 @@ describe('resolveMapPinTypeLabel -- legacy/unknown fallback', () => {
 
 describe('normalizeArtworkAdjustment -- Custom Pin Artwork Sizing pass', () => {
   it('passes through a well-formed adjustment unchanged', () => {
-    expect(normalizeArtworkAdjustment({ zoom: 150, offsetX: 10, offsetY: -20, trim: true }))
-      .toEqual({ zoom: 150, offsetX: 10, offsetY: -20, trim: true })
+    expect(normalizeArtworkAdjustment({ zoom: 150, offsetX: 10, offsetY: -20, trim: true, area: 'full', frame: 'fill' }))
+      .toEqual({ zoom: 150, offsetX: 10, offsetY: -20, trim: true, area: 'full', frame: 'fill' })
   })
 
   it('defaults a missing/non-object value entirely', () => {
@@ -296,19 +296,37 @@ describe('normalizeArtworkAdjustment -- Custom Pin Artwork Sizing pass', () => {
 
   it('clamps zoom/offsets to their documented bounded ranges', () => {
     expect(normalizeArtworkAdjustment({ zoom: 9999, offsetX: 9999, offsetY: -9999, trim: false }))
-      .toEqual({ zoom: ARTWORK_ZOOM_MAX, offsetX: ARTWORK_OFFSET_MAX, offsetY: ARTWORK_OFFSET_MIN, trim: false })
+      .toEqual({ zoom: ARTWORK_ZOOM_MAX, offsetX: ARTWORK_OFFSET_MAX, offsetY: ARTWORK_OFFSET_MIN, trim: false, area: 'box', frame: 'fit' })
     expect(normalizeArtworkAdjustment({ zoom: -50, offsetX: -9999, offsetY: 9999, trim: false }))
-      .toEqual({ zoom: ARTWORK_ZOOM_MIN, offsetX: ARTWORK_OFFSET_MIN, offsetY: ARTWORK_OFFSET_MAX, trim: false })
+      .toEqual({ zoom: ARTWORK_ZOOM_MIN, offsetX: ARTWORK_OFFSET_MIN, offsetY: ARTWORK_OFFSET_MAX, trim: false, area: 'box', frame: 'fit' })
   })
 
   it('coerces a non-finite numeric field to its own default rather than persisting NaN/Infinity', () => {
     expect(normalizeArtworkAdjustment({ zoom: Number.NaN, offsetX: Number.POSITIVE_INFINITY, offsetY: 'oops', trim: true }))
-      .toEqual({ zoom: DEFAULT_ARTWORK_ADJUSTMENT.zoom, offsetX: DEFAULT_ARTWORK_ADJUSTMENT.offsetX, offsetY: DEFAULT_ARTWORK_ADJUSTMENT.offsetY, trim: true })
+      .toEqual({ zoom: DEFAULT_ARTWORK_ADJUSTMENT.zoom, offsetX: DEFAULT_ARTWORK_ADJUSTMENT.offsetX, offsetY: DEFAULT_ARTWORK_ADJUSTMENT.offsetY, trim: true, area: 'box', frame: 'fit' })
   })
 
   it('treats anything other than a literal true as trim: false', () => {
     expect(normalizeArtworkAdjustment({ trim: 'yes' }).trim).toBe(false)
     expect(normalizeArtworkAdjustment({ trim: 1 }).trim).toBe(false)
+  })
+
+  // Full-Interior Artwork Area pass -- "Preserve existing saved artwork
+  // framing on rollout": anything other than the one other recognized
+  // value for each field (including a legacy/pre-this-pass row that has
+  // neither field at all) must degrade to the pre-existing default
+  // behavior, never to the new one.
+  it('defaults area/frame to the pre-existing box/fit behavior when absent or unrecognized', () => {
+    expect(normalizeArtworkAdjustment({}).area).toBe('box')
+    expect(normalizeArtworkAdjustment({}).frame).toBe('fit')
+    expect(normalizeArtworkAdjustment({ area: 'nope', frame: 'nope' })).toEqual(
+      expect.objectContaining({ area: 'box', frame: 'fit' })
+    )
+  })
+
+  it('accepts the new full/fill values', () => {
+    expect(normalizeArtworkAdjustment({ area: 'full' }).area).toBe('full')
+    expect(normalizeArtworkAdjustment({ frame: 'fill' }).frame).toBe('fill')
   })
 })
 
@@ -319,7 +337,7 @@ describe('applyMapPinSettingsPatch -- Marker Style artworkAdjustment', () => {
     const next = applyMapPinSettingsPatch(current, {
       markerStyles: withArtwork.map((o) => (o.id === 'castle' ? { ...o, artworkAdjustment: { zoom: 200, offsetX: 5, offsetY: -5, trim: true } } : o))
     })
-    expect(findMapPinOption(next.markerStyles, 'castle')?.artworkAdjustment).toEqual({ zoom: 200, offsetX: 5, offsetY: -5, trim: true })
+    expect(findMapPinOption(next.markerStyles, 'castle')?.artworkAdjustment).toEqual({ zoom: 200, offsetX: 5, offsetY: -5, trim: true, area: 'box', frame: 'fit' })
   })
 
   it('rejects a non-object artworkAdjustment', () => {
@@ -363,7 +381,7 @@ describe('applyMapPinSettingsPatch -- Marker Style artworkAdjustment', () => {
     const resaved = applyMapPinSettingsPatch(withArtwork, {
       markerStyles: withArtwork.markerStyles.map((o) => (o.id === 'castle' ? { ...o, label: 'Keep' } : o))
     })
-    expect(findMapPinOption(resaved.markerStyles, 'castle')?.artworkAdjustment).toEqual({ zoom: 180, offsetX: 0, offsetY: 0, trim: false })
+    expect(findMapPinOption(resaved.markerStyles, 'castle')?.artworkAdjustment).toEqual({ zoom: 180, offsetX: 0, offsetY: 0, trim: false, area: 'box', frame: 'fit' })
   })
 })
 
@@ -376,7 +394,7 @@ describe('resolveMapPinMarkerArtworkAdjustment -- override/inherit/default prece
     const styles = DEFAULT_MAP_PIN_SETTINGS.markerStyles.map((o) => (o.id === 'castle'
       ? { ...o, artworkAdjustment: { zoom: 150, offsetX: 10, offsetY: 10, trim: true } }
       : o))
-    expect(resolveMapPinMarkerArtworkAdjustment(styles, 'castle', null)).toEqual({ zoom: 150, offsetX: 10, offsetY: 10, trim: true })
+    expect(resolveMapPinMarkerArtworkAdjustment(styles, 'castle', null)).toEqual({ zoom: 150, offsetX: 10, offsetY: 10, trim: true, area: 'box', frame: 'fit' })
   })
 
   it('a pin\'s own override wins over the style\'s shared default', () => {
@@ -384,14 +402,22 @@ describe('resolveMapPinMarkerArtworkAdjustment -- override/inherit/default prece
       ? { ...o, artworkAdjustment: { zoom: 150, offsetX: 10, offsetY: 10, trim: true } }
       : o))
     expect(resolveMapPinMarkerArtworkAdjustment(styles, 'castle', { zoom: 80, offsetX: -5, offsetY: -5, trim: false }))
-      .toEqual({ zoom: 80, offsetX: -5, offsetY: -5, trim: false })
+      .toEqual({ zoom: 80, offsetX: -5, offsetY: -5, trim: false, area: 'box', frame: 'fit' })
   })
 
   it('removing a pin\'s override (null) restores live inheritance from the style\'s CURRENT default', () => {
     const styles = DEFAULT_MAP_PIN_SETTINGS.markerStyles.map((o) => (o.id === 'castle'
       ? { ...o, artworkAdjustment: { zoom: 300, offsetX: 0, offsetY: 0, trim: false } }
       : o))
-    expect(resolveMapPinMarkerArtworkAdjustment(styles, 'castle', null)).toEqual({ zoom: 300, offsetX: 0, offsetY: 0, trim: false })
+    expect(resolveMapPinMarkerArtworkAdjustment(styles, 'castle', null)).toEqual({ zoom: 300, offsetX: 0, offsetY: 0, trim: false, area: 'box', frame: 'fit' })
+  })
+
+  it('a pin override can select the full-interior area/fill frame independently of the style default', () => {
+    const styles = DEFAULT_MAP_PIN_SETTINGS.markerStyles.map((o) => (o.id === 'castle'
+      ? { ...o, artworkAdjustment: { zoom: 100, offsetX: 0, offsetY: 0, trim: false, area: 'box', frame: 'fit' } }
+      : o))
+    expect(resolveMapPinMarkerArtworkAdjustment(styles, 'castle', { zoom: 100, offsetX: 0, offsetY: 0, trim: false, area: 'full', frame: 'fill' }))
+      .toEqual({ zoom: 100, offsetX: 0, offsetY: 0, trim: false, area: 'full', frame: 'fill' })
   })
 })
 

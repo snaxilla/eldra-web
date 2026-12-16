@@ -470,6 +470,62 @@ function moveColor(index: number, direction: -1 | 1) {
               <span class="h-14 w-12 shrink-0" v-html="styleSwatch(option)" />
 
               <div class="min-w-[220px] flex-1 space-y-2">
+                <div class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
+                  <span class="w-16 shrink-0">Area</span>
+                  <div class="flex gap-1.5">
+                    <button
+                      type="button"
+                      class="rounded-none border px-2 py-1 text-[11px] font-medium transition"
+                      :class="effectiveAdjustment(option).area === 'box'
+                        ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                        : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                      :disabled="saving"
+                      @click="patchArtworkAdjustment(option, { area: 'box' })"
+                    >
+                      Icon Box
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-none border px-2 py-1 text-[11px] font-medium transition"
+                      :class="effectiveAdjustment(option).area === 'full'
+                        ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                        : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                      :disabled="saving"
+                      @click="patchArtworkAdjustment(option, { area: 'full' })"
+                    >
+                      Full Interior
+                    </button>
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
+                  <span class="w-16 shrink-0">Frame</span>
+                  <div class="flex gap-1.5">
+                    <button
+                      type="button"
+                      class="rounded-none border px-2 py-1 text-[11px] font-medium transition"
+                      :class="effectiveAdjustment(option).frame === 'fit'
+                        ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                        : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                      :disabled="saving"
+                      @click="patchArtworkAdjustment(option, { frame: 'fit' })"
+                    >
+                      Fit
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-none border px-2 py-1 text-[11px] font-medium transition"
+                      :class="effectiveAdjustment(option).frame === 'fill'
+                        ? 'border-eldra-accent/45 bg-eldra-accent/16 text-eldra-text-strong'
+                        : 'border-eldra-accent/18 bg-eldra-panel/50 text-eldra-text-faint hover:bg-eldra-accent/8'"
+                      :disabled="saving"
+                      @click="patchArtworkAdjustment(option, { frame: 'fill' })"
+                    >
+                      Fill
+                    </button>
+                  </div>
+                </div>
+
                 <label class="flex items-center gap-2 text-[11px] text-eldra-text-faint">
                   <span class="w-16 shrink-0">Zoom</span>
                   <input

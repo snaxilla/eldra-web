@@ -12,14 +12,14 @@
 // response. All resolution logic lives there and is tested against it
 // directly.
 //
-// AUTHORIZATION: `world.character.edit_any`, exactly as every other write
-// route in this family requires, and for the reason recorded there --
-// entity ownership is not tracked yet, so `edit_own` cannot be checked
-// against real ownership and the conservative capability is the honest
-// one. One check covers this request even though it mutates a DIFFERENT
-// character (the target) than the one named in the URL (the attacker) --
-// the permission model is World-scoped, not per-character, so no second
-// check is meaningful to add. No new capability is invented here.
+// AUTHORIZATION: the shared character-control policy
+// (character-authorization.ts) -- Owner/GM retains unconditional control; a
+// Player holding world.character.edit_own may act as a PC they own. One
+// check covers this request even though it mutates a DIFFERENT character
+// (the target) than the one named in the URL (the attacker) -- attacking and
+// damaging a target is not "editing that target's sheet," matching ordinary
+// tabletop semantics, so no ownership check against the TARGET is meaningful
+// to add.
 //
 // Only the ATTACKER's scope (the URL's `:characterId`) is pre-checked here,
 // matching every sibling route's own "check the URL's own subject first"
@@ -30,9 +30,8 @@
 // own re-check rather than duplicating it.
 
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
-import { requireCapability } from '../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import { resolveCombatAction } from '../../../../../utils/character-combat'
-import { dxFetch } from '../../../../../utils/entity-factory'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -43,19 +42,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
-
-  // Scope check before the write -- worldId arrives from the URL and is not
-  // self-authorizing (ownership-and-permissions.md §9.4).
-  const entityRes: any = await dxFetch(`/items/entities/${characterId}?fields=id,world_id`)
-  const entity = entityRes?.data || null
-
-  if (!entity || String(entity.world_id) !== String(worldId)) {
-    throw createError({ statusCode: 404, statusMessage: 'Attacking character not found in this world' })
-  }
+  await requireCharacterControlById(principal, worldId, characterId)
 
   const body = await readBody(event)
   const actionId = typeof body?.actionId === 'string' ? body.actionId.trim() : ''

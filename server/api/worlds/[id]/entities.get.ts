@@ -515,6 +515,8 @@ export default defineEventHandler(async (event) => {
         entityType: row.entity_type,
         status: row.status,
         visibility: row.visibility,
+        owner_account_id: row.owner_account_id ?? null,
+        ownerAccountId: row.owner_account_id ?? null,
         summary,
         // Rail-only rich content -- never read by the compact card or its
         // search haystack's short-teaser path (see the comment above

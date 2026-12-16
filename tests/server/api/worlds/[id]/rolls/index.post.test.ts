@@ -29,6 +29,18 @@ vi.mock('../../../../../../server/utils/roll-events', () => ({
   createActionDamageRollEvent: createActionDamageRollEventMock
 }))
 
+// Character-based roll authorization (ownership-and-permissions.md Phase
+// 4) is a REAL, separately-tested dependency
+// (tests/integration/character-ownership-authorization.integration.test.ts
+// proves it end-to-end against a real Directus instance) -- mocked here as
+// an always-passing no-op so this file keeps testing only what it always
+// tested: the route's own request-shape validation/rejection behavior,
+// unaffected by the orthogonal "does this account control this character"
+// check that now also runs for every body carrying an `actorCharacterId`.
+vi.mock('../../../../../../server/utils/character-authorization', () => ({
+  requireCharacterControlById: vi.fn(async () => ({}))
+}))
+
 // h3's real readBody needs a live Node request stream this test has no
 // interest in constructing -- same shim as
 // tests/server/api/worlds/index.post.test.ts.

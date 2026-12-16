@@ -6,14 +6,13 @@
 // by a different capability check later. Read-only: no write happens on
 // this path, ever.
 //
-// AUTHORIZATION: `world.character.edit_any`, matching combat.post.ts/
-// cast.post.ts's own precedent -- gated the same as every other
-// character-mutating admin surface (Game Admin only for this phase; see
-// this task's own explicit "do NOT expose Level Manager to players yet").
-// Preview itself does not mutate anything, but is gated identically to
+// AUTHORIZATION: the shared character-control policy
+// (character-authorization.ts), gated identically to .../progression/confirm
+// -- preview itself does not mutate anything, but is gated the same as
 // confirm rather than splitting hairs over which sub-operation actually
 // writes, mirroring cast.post.ts's own identical reasoning for its
-// stateless independent-damage-roll request.
+// stateless independent-damage-roll request. A Player may now preview a
+// level-up for a PC they own, not only Owner/GM.
 //
 // REQUEST SHAPE: `{ targetLevel, answers? }`. `answers` (Character
 // Progression Phase 1B) is a map of TENTATIVE choice selections -- see
@@ -25,9 +24,8 @@
 // server-derived; the client cannot submit a plan.
 
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
-import { requireCapability } from '../../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../../utils/character-authorization'
 import { planProgression, statusForProgressionFailure } from '../../../../../../utils/character-progression-plan'
-import { dxFetch } from '../../../../../../utils/entity-factory'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -38,20 +36,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
-
-  // Scope check before the read -- worldId arrives from the URL and is not
-  // self-authorizing (ownership-and-permissions.md §9.4), matching
-  // combat.post.ts/cast.post.ts's own identical check.
-  const entityRes: any = await dxFetch(`/items/entities/${characterId}?fields=id,world_id`)
-  const entity = entityRes?.data || null
-
-  if (!entity || String(entity.world_id) !== String(worldId)) {
-    throw createError({ statusCode: 404, statusMessage: 'Character not found in this world' })
-  }
+  await requireCharacterControlById(principal, worldId, characterId)
 
   const body: any = await readBody(event).catch(() => ({}))
   const targetLevel = body?.targetLevel

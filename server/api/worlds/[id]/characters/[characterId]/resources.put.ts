@@ -18,13 +18,12 @@
 // against those modules.
 
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
-import { requireCapability } from '../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import { getDerivedCharacter } from '../../../../../utils/character-derived'
 import {
   expendResourceAuthoritatively,
   restoreResourceAuthoritatively
 } from '../../../../../utils/character-resources'
-import { dxFetch } from '../../../../../utils/entity-factory'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -35,19 +34,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
-
-  // Scope check before the write -- mirrors every sibling route in this
-  // family (worldId arrives from the URL, not self-authorizing).
-  const entityRes: any = await dxFetch(`/items/entities/${characterId}?fields=id,world_id`)
-  const entity = entityRes?.data || null
-
-  if (!entity || String(entity.world_id) !== String(worldId)) {
-    throw createError({ statusCode: 404, statusMessage: 'Character not found in this world' })
-  }
+  await requireCharacterControlById(principal, worldId, characterId)
 
   const body = await readBody(event)
   const resourceId = typeof body?.resourceId === 'string' ? body.resourceId.trim() : ''

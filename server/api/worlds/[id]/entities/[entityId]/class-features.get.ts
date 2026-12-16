@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { directusServiceRequest } from '../../../../../utils/directus'
+import { requireCharacterReadById } from '../../../../../utils/character-authorization'
 
 const CLASS_DIR = '/opt/eldra/datasets/5etools-src/data/class'
 
@@ -151,6 +152,9 @@ export default defineEventHandler(async (event) => {
   if (!worldId || !entityId) {
     throw createError({ statusCode: 400, statusMessage: 'Missing world or entity id' })
   }
+
+  const principal = event.context.principal ?? null
+  await requireCharacterReadById(principal, worldId, entityId)
 
   const entityRes = await directusServiceRequest(`/items/entities/${entityId}`, {
     method: 'GET',

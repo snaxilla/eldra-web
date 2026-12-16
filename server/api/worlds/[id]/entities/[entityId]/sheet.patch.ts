@@ -1,5 +1,5 @@
 import { updateCharacterSheetForEntity } from '../../../../../utils/character-sheets'
-import { requireCapability } from '../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -14,12 +14,10 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  // No entity ownership tracking exists yet -- temporarily conservative
-  // (world.character.edit_any, not edit_own) per the Beta Zero audit.
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
+  // Shared character-control policy -- Owner/GM retains unconditional
+  // control; a Player holding world.character.edit_own may edit a PC they
+  // own. NPCs and unassigned PCs remain Owner/GM-only.
+  await requireCharacterControlById(principal, worldId, entityId)
 
   return await updateCharacterSheetForEntity(worldId, entityId, body)
 })

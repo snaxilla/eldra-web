@@ -1,5 +1,7 @@
 import { createEntityRecord, uploadImageToDirectus, dxFetch } from '../../../../utils/entity-factory'
 import { requireCapability } from '../../../../utils/authorization'
+import { isCharacterManager } from '../../../../utils/character-authorization'
+import { isOwnableCharacterEntityType } from '../../../../utils/character-ownership'
 
 function clampCreateCharacterLevel(value: any) {
   const parsed = Number(value)
@@ -60,12 +62,22 @@ export default defineEventHandler(async (event) => {
   const imagePart = parts.find((p) => p.name === 'image' && p.type && String(p.type).startsWith('image/'))
   const imageId = imagePart ? await uploadImageToDirectus(imagePart, worldId) : null
 
+  // Ownership on creation: a Player (holds world.character.create but is
+  // not this World's Owner/GM) creating a PC automatically owns it. Never
+  // read from the request -- there is no owner field accepted here, by
+  // design, so there is nothing a client can forge. Owner/GM-created PCs
+  // stay unassigned, matching existing behavior unchanged.
+  const ownerAccountId = !isCharacterManager(principal, worldId) && isOwnableCharacterEntityType(characterType)
+    ? principal.accountId
+    : null
+
   const created = await createEntityRecord({
     worldId,
     title,
     summary: summary || null,
     imageId,
-    entityType: characterType
+    entityType: characterType,
+    extra: ownerAccountId ? { owner_account_id: ownerAccountId } : {}
   })
 
   if (created?.id) {

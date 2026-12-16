@@ -1,13 +1,21 @@
 // PUT /api/worlds/:id/characters/:characterId/owner -- assign or reassign
 // a Player Character's owner to a real, active Eldra Account.
 //
-// AUTHORIZATION: `platform.character.manage`, platform-scoped -- a
-// Platform Admin may reassign regardless of the current owner or their
-// own World role (this task's own AUTHORIZATION BOUNDARY section). See
-// server/utils/authorization.ts's own comment on this capability for why
-// it is not `world.character.edit_any`.
+// AUTHORIZATION, now TWO alternative capabilities, matching
+// .../index.delete.ts's own established dual-capability pattern exactly:
+//   - `platform.character.manage` (platform-scoped) -- a Platform Admin
+//     may reassign regardless of the current owner or their own World
+//     role, unchanged from before this task.
+//   - `world.character.edit_any` (world-scoped) -- this World's own
+//     Owner/GM may now also assign/transfer ownership of an eligible PC
+//     within their own World, without needing any platform grant. The
+//     underlying service (assignCharacterOwner) is reused completely
+//     unchanged -- it already independently re-verifies the target
+//     Account is a current member of THIS World via `membershipExists`,
+//     regardless of which capability let the caller in.
+// Either is sufficient; neither is required in addition to the other.
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
-import { requireCapability } from '../../../../../utils/authorization'
+import { can, requireCapability } from '../../../../../utils/authorization'
 import { assignCharacterOwner } from '../../../../../utils/character-ownership'
 
 export default defineEventHandler(async (event) => {
@@ -22,7 +30,14 @@ export default defineEventHandler(async (event) => {
   if (!principal) {
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
-  requireCapability(principal, 'platform.character.manage', { kind: 'platform' })
+
+  const authorized =
+    can(principal, 'platform.character.manage', { kind: 'platform' }) ||
+    can(principal, 'world.character.edit_any', { kind: 'world', worldId })
+
+  if (!authorized) {
+    requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId }) // always throws -- reuses its 403 message shape
+  }
 
   const body = await readBody(event).catch(() => ({}))
   const accountId = typeof body?.accountId === 'string' ? body.accountId.trim() : ''

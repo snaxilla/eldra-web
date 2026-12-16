@@ -3,10 +3,11 @@
 // FUTURE LEVEL-UP WIZARD CONTRACT requirement (see plan.post.ts's own header
 // for the full "same domain, future player gate" reasoning).
 //
-// AUTHORIZATION: `world.character.edit_any` -- this route DOES mutate
-// (persists the character's new class level via
-// server/utils/character-progression.ts), matching combat.post.ts/
-// cast.post.ts's own capability choice exactly.
+// AUTHORIZATION: the shared character-control policy
+// (character-authorization.ts) -- this route DOES mutate (persists the
+// character's new class level via server/utils/character-progression.ts).
+// Owner/GM retains unconditional control; a Player holding
+// world.character.edit_own may level up a PC they own.
 //
 // REQUEST SHAPE: `{ targetLevel, fingerprint, answers? }`. `fingerprint` is
 // the STALE-PLAN PROTECTION this task's own "do not blindly trust a
@@ -36,9 +37,8 @@
 // choices). Everything else is re-derived.
 
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
-import { requireCapability } from '../../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../../utils/character-authorization'
 import { confirmProgression, statusForProgressionFailure } from '../../../../../../utils/character-progression-plan'
-import { dxFetch } from '../../../../../../utils/entity-factory'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -49,20 +49,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
-
-  // Scope check before the write -- worldId arrives from the URL and is not
-  // self-authorizing (ownership-and-permissions.md §9.4), matching
-  // combat.post.ts/cast.post.ts's own identical check.
-  const entityRes: any = await dxFetch(`/items/entities/${characterId}?fields=id,world_id`)
-  const entity = entityRes?.data || null
-
-  if (!entity || String(entity.world_id) !== String(worldId)) {
-    throw createError({ statusCode: 404, statusMessage: 'Character not found in this world' })
-  }
+  await requireCharacterControlById(principal, worldId, characterId)
 
   const body: any = await readBody(event).catch(() => ({}))
   const targetLevel = body?.targetLevel

@@ -82,7 +82,15 @@ describe('GET /api/worlds/:id/characters/:characterId/assembly', () => {
     const result = await handler(fakeEvent('5', '42'))
 
     expect(assembleCharacterMock).toHaveBeenCalledWith('5', '42')
-    expect(result).toEqual({ available: true, blueprint })
+    expect(result).toEqual({
+      available: true,
+      blueprint,
+      // AUTHORIZED owns the mocked record (OWNER_ACCOUNT_ID) but holds
+      // only `world.read` -- no `world.character.edit_own` -- so it can
+      // see but not edit, matching every other reader until that
+      // capability is actually granted.
+      permissions: { isOwner: true, canManage: false, canEdit: false }
+    })
   })
 
   it('translates character-not-found into a 404', async () => {
@@ -103,7 +111,8 @@ describe('GET /api/worlds/:id/characters/:characterId/assembly', () => {
     expect(result).toEqual({
       available: false,
       reason: 'no-catalogue-selection',
-      message: 'This character has no recorded choices.'
+      message: 'This character has no recorded choices.',
+      permissions: { isOwner: true, canManage: false, canEdit: false }
     })
   })
 
@@ -154,7 +163,11 @@ describe('GET /api/worlds/:id/characters/:characterId/assembly -- read-visibilit
     assembleCharacterMock.mockResolvedValue({ available: true, blueprint: {} })
 
     const result = await handler(fakeEvent('5', '42'))
-    expect(result).toEqual({ available: true, blueprint: {} })
+    expect(result).toEqual({
+      available: true,
+      blueprint: {},
+      permissions: { isOwner: true, canManage: false, canEdit: false }
+    })
     expect(assembleCharacterMock).toHaveBeenCalledWith('5', '42')
   })
 
@@ -171,7 +184,11 @@ describe('GET /api/worlds/:id/characters/:characterId/assembly -- read-visibilit
 
     assembleCharacterMock.mockResolvedValue({ available: true, blueprint: {} })
     const gm = principal({ '5': ['world.read', 'world.character.edit_any'] }, 'acct-gm')
-    await expect(handler(fakeEvent('5', '42', gm))).resolves.toEqual({ available: true, blueprint: {} })
+    await expect(handler(fakeEvent('5', '42', gm))).resolves.toEqual({
+      available: true,
+      blueprint: {},
+      permissions: { isOwner: false, canManage: true, canEdit: true }
+    })
   })
 
   it('no visibility record resolvable (character genuinely absent): 404, matching the pre-existing not-found shape', async () => {

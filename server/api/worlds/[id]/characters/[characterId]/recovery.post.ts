@@ -16,16 +16,14 @@
 // response. All persistence and mutation logic lives there and is tested
 // against it directly.
 //
-// AUTHORIZATION: `world.character.edit_any`, exactly as every other write
-// route in this family requires, and for the reason recorded there --
-// entity ownership is not tracked yet, so `edit_own` cannot be checked
-// against real ownership and the conservative capability is the honest
-// one. No new capability is invented here.
+// AUTHORIZATION: the shared character-control policy
+// (character-authorization.ts) -- Owner/GM retains unconditional control; a
+// Player holding world.character.edit_own may apply recovery actions to a
+// PC they own.
 
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
-import { requireCapability } from '../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import { applyRecoveryAction, type RecoveryAction } from '../../../../../utils/character-recovery'
-import { dxFetch } from '../../../../../utils/entity-factory'
 
 // Header Cleanup 1 correction: this array is a hand-maintained duplicate of
 // RecoveryAction['type'] from character-recovery.ts, NOT derived from it --
@@ -66,19 +64,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
-
-  // Scope check before the write -- worldId arrives from the URL and is not
-  // self-authorizing (ownership-and-permissions.md §9.4).
-  const entityRes: any = await dxFetch(`/items/entities/${characterId}?fields=id,world_id`)
-  const entity = entityRes?.data || null
-
-  if (!entity || String(entity.world_id) !== String(worldId)) {
-    throw createError({ statusCode: 404, statusMessage: 'Character not found in this world' })
-  }
+  await requireCharacterControlById(principal, worldId, characterId)
 
   const body = await readBody(event)
   const action = parseAction(body)
@@ -90,7 +76,7 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  const result = await applyRecoveryAction(worldId, characterId, action, principal.accountId)
+  const result = await applyRecoveryAction(worldId, characterId, action, principal!.accountId)
 
   if (!result.ok) {
     const statusCode =

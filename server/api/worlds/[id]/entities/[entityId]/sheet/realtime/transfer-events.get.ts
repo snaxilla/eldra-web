@@ -3,6 +3,7 @@ import {
   inventoryTransferRealtimeBridgeStatus,
   registerInventoryTransferRealtimeClient
 } from '../../../../../../../utils/inventory-transfer-realtime-bridge'
+import { requireCharacterReadById } from '../../../../../../../utils/character-authorization'
 
 function sseEvent(eventName: string, payload: any) {
   return `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`
@@ -12,6 +13,10 @@ export default defineEventHandler(async (event) => {
   const params = event.context.params || {}
   const worldId = String(params.id || '')
   const entityId = String(params.entityId || '')
+
+  const principal = event.context.principal ?? null
+  await requireCharacterReadById(principal, worldId, entityId)
+
   const sheet = await loadActiveCharacterSheet(worldId, entityId)
   const res = event.node.res
 

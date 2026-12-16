@@ -269,7 +269,15 @@ describe('POST /api/worlds/:id/characters/create-v2', () => {
 
     const result = await handler(fakeEvent('5', playerPrincipal(), body))
 
-    expect(createEntityRecordMock).toHaveBeenCalledWith({ worldId: '5', title: 'Aria', entityType: 'pc' })
+    expect(createEntityRecordMock).toHaveBeenCalledWith({
+      worldId: '5',
+      title: 'Aria',
+      entityType: 'pc',
+      // Auto-ownership (ownership-and-permissions.md Phase 4): a
+      // Player-created PC is owned by its creator from the moment it
+      // exists -- never from a client-supplied field.
+      extra: { owner_account_id: 'player-1' }
+    })
 
     const blockCall = dxFetchMock.mock.calls.find(([path]) => path === '/items/block_instances')
     expect(blockCall).toBeTruthy()

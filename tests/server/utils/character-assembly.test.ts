@@ -1146,7 +1146,7 @@ describe('fetchCharacterVisibilityRecord -- entities.visibility is authoritative
 
     const record = await fetchCharacterVisibilityRecord('5', '42')
 
-    expect(record).toEqual({ worldId: '5', visibility: 'world', ownerAccountId: null })
+    expect(record).toEqual({ worldId: '5', visibility: 'world', ownerAccountId: null, entityType: '' })
     // The mock would have thrown (failing this test) had anything here
     // requested /items/character_sheets -- reaching this line proves it
     // did not.

@@ -1,19 +1,13 @@
 import { deleteNoteForSheet } from '../../../../../../../utils/character-sheet-notes'
-import { requireCapability } from '../../../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../../../utils/character-authorization'
 
 export default defineEventHandler(async (event) => {
   const params = event.context.params || {}
   const worldId = String(params.id || '')
+  const entityId = String(params.entityId || '')
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
+  await requireCharacterControlById(principal, worldId, entityId)
 
-  return await deleteNoteForSheet(
-    String(params.id || ''),
-    String(params.entityId || ''),
-    String(params.noteId || '')
-  )
+  return await deleteNoteForSheet(worldId, entityId, String(params.noteId || ''))
 })

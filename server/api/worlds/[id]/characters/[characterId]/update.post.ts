@@ -1,13 +1,13 @@
 import { dxFetch, uploadImageToDirectus } from '../../../../../utils/entity-factory'
 import { requireCapability } from '../../../../../utils/authorization'
+import { requireCharacterControl } from '../../../../../utils/character-authorization'
+import { isOwnableCharacterEntityType } from '../../../../../utils/character-ownership'
 
-// Ownership is not tracked on entities yet (no accountId on EldraEntity), so
-// `world.character.edit_own` cannot be checked against real ownership --
-// deliberately conservative until it lands. NPC-type edits still require
-// world.npc.manage; anything touching a PC (either side of a type change)
-// requires world.character.edit_any, which owner/gm always have alongside
-// npc.manage, so this is the strictly safer choice whenever a reclassification
-// is involved.
+// Reclassifying a character's type (PC <-> NPC, or either side of an
+// NPC/NPC-Sheet switch) stays Owner/GM/npc.manage-only -- a Player holding
+// only world.character.edit_own may never change what kind of character
+// their own PC is. NPC-type edits still require world.npc.manage; anything
+// touching a PC (either side of a type change) requires world.character.edit_any.
 function capabilityForCharacterMutation(existingType: string, requestedType: string) {
   const isNpcType = (type: string) => type === 'npc' || type === 'npc_sheet'
   return isNpcType(existingType) && isNpcType(requestedType) ? 'world.npc.manage' as const : 'world.character.edit_any' as const
@@ -54,7 +54,7 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  const existingJson = await dxFetch(`/items/entities/${characterId}?fields=id,world_id,image,entity_type`)
+  const existingJson = await dxFetch(`/items/entities/${characterId}?fields=id,world_id,image,entity_type,owner_account_id`)
   const existing = existingJson?.data || null
 
   if (!existing || String(existing.world_id) !== String(worldId)) {
@@ -68,11 +68,26 @@ export default defineEventHandler(async (event) => {
   if (!principal) {
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
-  requireCapability(
-    principal,
-    capabilityForCharacterMutation(String(existing.entity_type || ''), characterType),
-    { kind: 'world', worldId }
-  )
+
+  const existingType = String(existing.entity_type || '')
+  const isReclassification = existingType !== characterType
+
+  if (!isReclassification && isOwnableCharacterEntityType(existingType)) {
+    // No type change on an ownable PC -- the shared character-control
+    // policy applies: Owner/GM unconditionally, or a Player editing the
+    // name/summary/image of a PC they own.
+    requireCharacterControl(principal, {
+      worldId,
+      entityType: existingType,
+      ownerAccountId: existing.owner_account_id != null ? String(existing.owner_account_id) : null
+    })
+  } else {
+    requireCapability(
+      principal,
+      capabilityForCharacterMutation(existingType, characterType),
+      { kind: 'world', worldId }
+    )
+  }
 
   const imagePart = parts.find((p) => p.name === 'image' && p.type && String(p.type).startsWith('image/'))
   let imageId = existing?.image ? String(existing.image) : null

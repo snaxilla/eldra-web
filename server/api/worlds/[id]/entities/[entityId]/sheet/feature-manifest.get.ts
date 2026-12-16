@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { getCharacterSheetForEntity } from '../../../../../../utils/character-sheets'
+import { requireCharacterReadById } from '../../../../../../utils/character-authorization'
 
 type ManifestFeature = {
   id: string
@@ -656,6 +657,9 @@ export default defineEventHandler(async (event) => {
       statusMessage: 'Missing world or entity id'
     })
   }
+
+  const principal = event.context.principal ?? null
+  await requireCharacterReadById(principal, worldId, entityId)
 
   const sheetPayload = await getCharacterSheetForEntity(worldId, entityId).catch((error: any) => {
     console.error('[feature-manifest] failed to load character sheet payload', error)

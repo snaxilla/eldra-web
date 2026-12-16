@@ -62,6 +62,7 @@
 
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
 import { requireCapability } from '../../../../utils/authorization'
+import { isCharacterManager } from '../../../../utils/character-authorization'
 import { getWorldContentCatalogue, type ContentCatalogueEntry } from '../../../../utils/world-content-catalogue'
 import { createEntityRecord, dxFetch } from '../../../../utils/entity-factory'
 import { saveCharacterProgression } from '../../../../utils/character-progression'
@@ -708,10 +709,18 @@ export default defineEventHandler(async (event) => {
     rulesChoices.selections[key] = [bundleId]
   }
 
+  // Ownership on creation: this route always creates a 'pc', so a Player
+  // (holds world.character.create but is not this World's Owner/GM)
+  // automatically owns the character they just created. There is no owner
+  // field accepted from the request body -- nothing for a client to forge.
+  // Owner/GM-created PCs stay unassigned, matching existing behavior.
+  const ownerAccountId = !isCharacterManager(principal, worldId) ? principal.accountId : null
+
   const created = await createEntityRecord({
     worldId,
     title,
-    entityType: 'pc'
+    entityType: 'pc',
+    extra: ownerAccountId ? { owner_account_id: ownerAccountId } : {}
   })
 
   if (created?.id) {

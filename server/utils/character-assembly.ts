@@ -499,12 +499,12 @@ function resolveFeats(
 export async function fetchCharacterVisibilityRecord(
   worldId: string | number,
   characterId: string | number
-): Promise<{ worldId: string; visibility: unknown; ownerAccountId: string | null } | null> {
+): Promise<{ worldId: string; visibility: unknown; ownerAccountId: string | null; entityType: string } | null> {
   let entity: any = null
   try {
     const entityRes: any = await directusServiceRequest(`/items/entities/${characterId}`, {
       method: 'GET',
-      query: { fields: 'id,world_id,visibility,owner_account_id' }
+      query: { fields: 'id,world_id,visibility,owner_account_id,entity_type' }
     })
     entity = entityRes?.data || null
   } catch {
@@ -518,7 +518,8 @@ export async function fetchCharacterVisibilityRecord(
   return {
     worldId: String(entity.world_id),
     visibility: entity.visibility,
-    ownerAccountId: entity.owner_account_id ? String(entity.owner_account_id) : null
+    ownerAccountId: entity.owner_account_id ? String(entity.owner_account_id) : null,
+    entityType: String(entity.entity_type || '')
   }
 }
 

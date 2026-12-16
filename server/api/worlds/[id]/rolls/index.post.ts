@@ -34,6 +34,7 @@
 // shims.
 import { createError, defineEventHandler, getRouterParam, readBody, setResponseStatus } from 'h3'
 import { requireCapability } from '../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../utils/character-authorization'
 import {
   createActionAttackRollEvent,
   createActionDamageRollEvent,
@@ -141,6 +142,18 @@ export default defineEventHandler(async (event) => {
     typeof body?.encounterId === 'string' || typeof body?.encounterId === 'number' ? body.encounterId : null
   const metadata = body?.metadata && typeof body.metadata === 'object' ? body.metadata : {}
   const label = typeof body?.label === 'string' && body.label.trim() ? body.label.trim() : ''
+
+  // Character-based rolls (ownership-and-permissions.md Phase 4) -- rolling
+  // AS a character is "controlling" that character for this one action, the
+  // same shared policy every character-mutation route now applies. Owner/GM
+  // keeps today's unrestricted "roll as anyone in this World" behavior
+  // (isCharacterManager inside requireCharacterControlById); a Player may
+  // only roll as a PC they own. This also newly verifies the actor actually
+  // belongs to this World (404 otherwise) -- previously unchecked here.
+  // Ordinary actorless rolls (actorCharacterId omitted) are untouched.
+  if (actorCharacterId) {
+    await requireCharacterControlById(principal, worldId, String(actorCharacterId))
+  }
 
   if (isDerivable) {
     for (const field of FORBIDDEN_DERIVED_ROLL_FIELDS) {

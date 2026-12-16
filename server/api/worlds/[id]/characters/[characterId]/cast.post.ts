@@ -20,15 +20,13 @@
 //   HP mutation) -- every archetype this phase supports is explicitly
 //   UNTARGETED (see character-cast.ts's own header), so combat.post.ts's
 //   own request/response shape does not fit either.
-// - `/combat`'s AUTHORIZATION choice is the one thing this route DOES copy
-//   exactly: `world.character.edit_any`, because Cast can mutate this
-//   character's own persisted state (spellcasting slots) exactly like
-//   Combat and Recovery can mutate HP/hit dice -- the same "no per-entity
-//   ownership tracked yet, so the conservative capability is the honest
-//   one" reasoning applies unchanged. Used uniformly for all three request
-//   kinds below (including the stateless independent-damage roll) rather
-//   than splitting hairs over which one actually mutates something, for
-//   the same reason `/combat` uses one capability for its whole surface.
+// - AUTHORIZATION: the shared character-control policy
+//   (character-authorization.ts) -- Owner/GM retains unconditional control;
+//   a Player holding world.character.edit_own may cast as a PC they own.
+//   Used uniformly for all three request kinds below (including the
+//   stateless independent-damage roll) rather than splitting hairs over
+//   which one actually mutates something, for the same reason `/combat`
+//   uses one check for its whole surface.
 //
 // REQUEST SHAPE -- deliberately minimal (this task's own CAST REQUEST
 // SHAPE requirement): `{ actionId, intent?, castLevel?, choices?,
@@ -48,14 +46,13 @@
 // request if a caller tries, matching rolls/index.post.ts's own "reject the
 // whole request, never silently drop a field" precedent.
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
-import { requireCapability } from '../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import {
   castSpell,
   rollIndependentSpellDamage,
   statusForCastFailure,
   type CastSpellResult
 } from '../../../../../utils/character-cast'
-import { dxFetch } from '../../../../../utils/entity-factory'
 import type { RollVisibility } from '../../../../../../app/lib/rolls/types'
 
 // This task's own CAST REQUEST SHAPE requirement, restated as a literal
@@ -76,20 +73,7 @@ export default defineEventHandler(async (event): Promise<CastSpellResult> => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
-
-  // Scope check before the write -- worldId arrives from the URL and is not
-  // self-authorizing (ownership-and-permissions.md §9.4), matching
-  // combat.post.ts/recovery.post.ts's own identical check.
-  const entityRes: any = await dxFetch(`/items/entities/${characterId}?fields=id,world_id`)
-  const entity = entityRes?.data || null
-
-  if (!entity || String(entity.world_id) !== String(worldId)) {
-    throw createError({ statusCode: 404, statusMessage: 'Character not found in this world' })
-  }
+  await requireCharacterControlById(principal, worldId, characterId)
 
   const body: any = await readBody(event).catch(() => ({}))
 
@@ -165,7 +149,7 @@ export default defineEventHandler(async (event): Promise<CastSpellResult> => {
     visibility = body.visibility
   }
 
-  const rollerUserId = principal.accountId
+  const rollerUserId = principal!.accountId
 
   const input = { worldId, characterId, rollerUserId, actionId, visibility, castLevel, choices, fundingResourceId }
   const result = intent === 'damage'

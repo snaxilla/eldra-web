@@ -37,6 +37,7 @@ import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { requireCapability } from '../../../../../utils/authorization'
 import { assembleCharacter, fetchCharacterVisibilityRecord } from '../../../../../utils/character-assembly'
 import { mayReadRecord } from '../../../../../utils/record-visibility'
+import { canControlCharacter, isCharacterManager } from '../../../../../utils/character-authorization'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -71,5 +72,18 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, statusMessage: 'Character not found in this world' })
   }
 
-  return result
+  // Server-derived permission hints only -- the UI uses these to show/hide
+  // mutation controls, but every write route independently re-checks the
+  // same shared policy itself and remains the sole authority.
+  const permissions = {
+    isOwner: Boolean(visibilityRecord.ownerAccountId) && visibilityRecord.ownerAccountId === principal.accountId,
+    canManage: isCharacterManager(principal, worldId),
+    canEdit: canControlCharacter(principal, {
+      worldId,
+      entityType: visibilityRecord.entityType,
+      ownerAccountId: visibilityRecord.ownerAccountId
+    })
+  }
+
+  return { ...result, permissions }
 })

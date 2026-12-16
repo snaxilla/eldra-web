@@ -1,11 +1,11 @@
 // GET /api/worlds/:id/characters/:characterId/owner -- current ownership
-// plus history, for the Player Management drawer.
+// plus history, for the Player Management drawer and the World-scoped
+// ownership-management UI.
 //
-// AUTHORIZATION: `platform.character.manage`. Gated the same as
-// assign/unassign (owner.put.ts/owner.delete.ts), not opened more widely --
-// this is new functionality with no existing consumer that needs broader
-// access; see server/utils/authorization.ts's own comment on the
-// capability for why it is platform-scoped rather than world-scoped.
+// AUTHORIZATION: `platform.character.manage` OR `world.character.edit_any`,
+// matching owner.put.ts/owner.delete.ts's own dual-capability widening --
+// this World's own Owner/GM may now also read ownership/history for an
+// eligible PC within their own World.
 //
 // DISPLAY NAMES ARE RESOLVED HERE, NOT IN server/utils/character-ownership.ts.
 // That module is pure ownership domain data (an id is an id); "what name
@@ -14,7 +14,7 @@
 // listMembersForWorld already draws between membership rows and their
 // resolved displayName.
 import { createError, defineEventHandler, getRouterParam } from 'h3'
-import { requireCapability } from '../../../../../utils/authorization'
+import { can, requireCapability } from '../../../../../utils/authorization'
 import { getCharacterOwnership, listOwnershipHistory } from '../../../../../utils/character-ownership'
 import { resolveAccountDisplayNames } from '../../../../../utils/eldra-accounts'
 
@@ -30,7 +30,14 @@ export default defineEventHandler(async (event) => {
   if (!principal) {
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
-  requireCapability(principal, 'platform.character.manage', { kind: 'platform' })
+
+  const authorized =
+    can(principal, 'platform.character.manage', { kind: 'platform' }) ||
+    can(principal, 'world.character.edit_any', { kind: 'world', worldId })
+
+  if (!authorized) {
+    requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId }) // always throws -- reuses its 403 message shape
+  }
 
   const [ownership, history] = await Promise.all([
     getCharacterOwnership(worldId, characterId),

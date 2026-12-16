@@ -1601,6 +1601,16 @@ const mobileSheetBackgroundStyle = computed(() => {
 
 const entity = computed(() => data.value?.entity || null)
 const sheet = computed(() => data.value?.sheet || null)
+
+// Server-derived permission hints (character-authorization.ts, via
+// sheet.post.ts/sheet.get.ts's own `permissions` field) -- used only to
+// show/hide the read-only banner below. Defaults to permissive (`true`)
+// when the field is absent so an unrelated fetch hiccup never locks an
+// Owner/GM/owning Player out of their own character; the server remains
+// the sole authority on every write regardless of what this page shows.
+const canEditSheet = computed(() => data.value?.permissions?.canEdit ?? true)
+const isSheetOwner = computed(() => data.value?.permissions?.isOwner ?? false)
+const canManageSheet = computed(() => data.value?.permissions?.canManage ?? false)
 const inventory = computed(() => Array.isArray(data.value?.inventory) ? data.value.inventory : [])
 const CURRENCY_DENOMINATIONS = [
   {
@@ -6654,6 +6664,83 @@ async function levelUpOnceFromManager() {
   await saveCharacterLevelFromManager(nextLevel)
 }
 
+// Ownership Manager (character-authorization.ts Task D, part 4) -- gated by
+// `canManageSheet` (a server-derived capability flag), not `mode`, per the
+// stored "Play/Build is Map-only" guidance: entity CRUD/actions must never
+// be gated on the play/build toggle. Only loaded for 'pc' entities --
+// ownership is meaningless for NPCs.
+const ownershipMembers = ref<Array<{ accountId: string, displayName: string, role: string }>>([])
+const ownershipOwnerAccountId = ref<string | null>(null)
+const ownershipOwnerDisplayName = ref<string | null>(null)
+const ownershipLoading = ref(false)
+const ownershipSaving = ref(false)
+const ownershipError = ref('')
+const ownershipLoaded = ref(false)
+
+async function loadOwnershipManagerData() {
+  if (!canManageSheet.value || entity.value?.entity_type !== 'pc') return
+  ownershipLoading.value = true
+  ownershipError.value = ''
+  try {
+    const membersRes = await $fetch(`/api/worlds/${worldId.value}/members`)
+    const ownerRes = await $fetch(`/api/worlds/${worldId.value}/characters/${entityId.value}/owner`)
+    ownershipMembers.value = Array.isArray(membersRes?.members) ? membersRes.members : []
+    ownershipOwnerAccountId.value = ownerRes?.ownership?.ownerAccountId ?? null
+    ownershipOwnerDisplayName.value = ownerRes?.ownership?.ownerDisplayName ?? null
+    ownershipLoaded.value = true
+  } catch (err: any) {
+    ownershipError.value =
+      err?.data?.statusMessage || err?.data?.message || err?.message || 'Failed to load ownership data.'
+  } finally {
+    ownershipLoading.value = false
+  }
+}
+
+watch(
+  () => [canManageSheet.value, entity.value?.entity_type] as const,
+  ([manage, entityType]) => {
+    if (manage && entityType === 'pc' && !ownershipLoaded.value) {
+      loadOwnershipManagerData()
+    }
+  },
+  { immediate: true }
+)
+
+async function assignCharacterOwnerFromManager(accountId: string) {
+  if (ownershipSaving.value || !accountId) return
+  ownershipSaving.value = true
+  ownershipError.value = ''
+  try {
+    await $fetch(`/api/worlds/${worldId.value}/characters/${entityId.value}/owner`, {
+      method: 'PUT',
+      body: { accountId }
+    })
+    await loadOwnershipManagerData()
+  } catch (err: any) {
+    ownershipError.value =
+      err?.data?.statusMessage || err?.data?.message || err?.message || 'Failed to assign owner.'
+  } finally {
+    ownershipSaving.value = false
+  }
+}
+
+async function unassignCharacterOwnerFromManager() {
+  if (ownershipSaving.value) return
+  ownershipSaving.value = true
+  ownershipError.value = ''
+  try {
+    await $fetch(`/api/worlds/${worldId.value}/characters/${entityId.value}/owner`, {
+      method: 'DELETE'
+    })
+    await loadOwnershipManagerData()
+  } catch (err: any) {
+    ownershipError.value =
+      err?.data?.statusMessage || err?.data?.message || err?.message || 'Failed to unassign owner.'
+  } finally {
+    ownershipSaving.value = false
+  }
+}
+
 const subclassSetupChoiceRequired = computed(() => {
   const level = Number(currentLevelNumber.value || sheet.value?.level || sheetForm.level || 1)
   const hasClass = Boolean(sheet.value?.class_entity_id || sheetForm.classEntityId || sheet.value?.class_name || sheetForm.className)
@@ -7971,6 +8058,22 @@ async function saveSheet() {
         </div>
 
         <template v-else>
+          <div
+            v-if="!canEditSheet"
+            class="mb-4 flex items-center gap-2 rounded-none border border-[rgba(201,164,90,0.4)] bg-[rgba(201,164,90,0.1)] px-4 py-2.5 text-sm text-[#e4d5a8]"
+          >
+            <span class="i-lucide-eye shrink-0" />
+            <span>Viewing only -- you do not have permission to edit this character.</span>
+          </div>
+
+          <div
+            v-else-if="isSheetOwner"
+            class="mb-4 flex items-center gap-2 rounded-none border border-[rgba(201,164,90,0.24)] bg-[rgba(201,164,90,0.06)] px-4 py-2.5 text-sm text-[#d8ceb8]"
+          >
+            <span class="i-lucide-user-check shrink-0" />
+            <span>This is your character.</span>
+          </div>
+
           <CharactersSheetDesktopIdentityHeader
             :mode="mode"
             :sheet="sheet"
@@ -7995,6 +8098,19 @@ async function saveSheet() {
                   :saving="sheetSaving"
                   @save-level="saveCharacterLevelFromManager"
                   @level-up="levelUpOnceFromManager"
+                />
+
+                <CharactersSheetOwnershipManager
+                  v-if="canManageSheet && entity?.entity_type === 'pc'"
+                  data-sheet-ownership-manager-mobile
+                  :owner-account-id="ownershipOwnerAccountId"
+                  :owner-display-name="ownershipOwnerDisplayName"
+                  :members="ownershipMembers"
+                  :loading="ownershipLoading"
+                  :saving="ownershipSaving"
+                  :error="ownershipError"
+                  @assign="assignCharacterOwnerFromManager"
+                  @unassign="unassignCharacterOwnerFromManager"
                 />
 
                 <CharactersSheetLevelSetupChoices
@@ -8632,6 +8748,20 @@ async function saveSheet() {
           @save-sheet-theme-preset="saveSheetThemePreset"
           @apply-sheet-theme-preset="applySheetThemePreset"
           @delete-sheet-theme-preset="deleteSheetThemePreset"/>
+
+        <CharactersSheetOwnershipManager
+          v-if="canManageSheet && entity?.entity_type === 'pc'"
+          class="mt-4"
+          data-sheet-ownership-manager-desktop
+          :owner-account-id="ownershipOwnerAccountId"
+          :owner-display-name="ownershipOwnerDisplayName"
+          :members="ownershipMembers"
+          :loading="ownershipLoading"
+          :saving="ownershipSaving"
+          :error="ownershipError"
+          @assign="assignCharacterOwnerFromManager"
+          @unassign="unassignCharacterOwnerFromManager"
+        />
       </template>
 
       <template #inventory>

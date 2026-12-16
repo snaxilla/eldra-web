@@ -24,17 +24,15 @@
 // unsavable whenever a pack is mid-repin, which is worse than storing a
 // reference that currently shows as unavailable.
 //
-// AUTHORIZATION: `world.character.edit_any`, exactly as .../abilities.put.ts
-// and .../choices.put.ts require, and for the reason recorded there -- entity
-// ownership is not tracked yet, so `edit_own` cannot be checked against real
-// ownership and the conservative capability is the honest one. No new
-// capability is invented here.
+// AUTHORIZATION: shared character-control policy (character-authorization.ts)
+// -- Owner/GM retains unconditional control; a Player holding
+// world.character.edit_own may edit a PC they own. NPCs and unassigned PCs
+// remain Owner/GM-only.
 
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
-import { requireCapability } from '../../../../../utils/authorization'
+import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import { saveCharacterInventory } from '../../../../../utils/character-inventory'
 import { normalizeStoredInventory } from '../../../../../../app/lib/characters/inventory'
-import { dxFetch } from '../../../../../utils/entity-factory'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -45,19 +43,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.character.edit_any', { kind: 'world', worldId })
-
-  // Scope check before the write -- worldId arrives from the URL and is not
-  // self-authorizing (ownership-and-permissions.md §9.4).
-  const entityRes: any = await dxFetch(`/items/entities/${characterId}?fields=id,world_id`)
-  const entity = entityRes?.data || null
-
-  if (!entity || String(entity.world_id) !== String(worldId)) {
-    throw createError({ statusCode: 404, statusMessage: 'Character not found in this world' })
-  }
+  await requireCharacterControlById(principal, worldId, characterId)
 
   const body = await readBody(event)
   const stored = normalizeStoredInventory(body)

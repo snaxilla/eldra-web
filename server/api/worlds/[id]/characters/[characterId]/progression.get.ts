@@ -3,18 +3,23 @@
 // progression state (which class levels it has, and the resulting total
 // character level) for the Game Admin Level Manager's own "CURRENT" display.
 //
-// Read-only, no capability check -- matching GET .../derived, GET .../actions,
-// and GET .../assembly's own shared precedent: reading a character's
-// existing state is not gated the way requesting/confirming a level
-// transition is (progression/plan.post.ts, progression/confirm.post.ts,
-// both `world.character.edit_any`). The Level Manager panel itself is
-// hidden client-side for anyone without that capability (matching every
-// other admin-only Sheet control's own "client hint, server is the real
-// gate" posture) -- but simply reading a character's OWN level is exactly
-// as harmless as reading its derived stats already is.
+// Closeout pass -- the comment that used to be here ("no capability check,
+// matching GET .../derived/.../actions/.../assembly's own shared
+// precedent") described an actual gap, not a deliberate design:
+// assembly.get.ts has since been corrected to require `world.read` +
+// the read-visibility policy (see that route's own header). This route
+// now matches that correction instead of the stale precedent.
+// `resolveCurrentProgression` -> `assembleCharacter` already correctly
+// verifies the resolved character's own `world_id` matches the requested
+// World (character-assembly.ts, "character-not-found" otherwise) -- that
+// check is unchanged; this adds the separate, previously-missing check of
+// WHO may ask at all. The Level Manager panel itself stays hidden
+// client-side for anyone without `world.character.edit_any` (unchanged);
+// this is the read-side floor every other Sheet-reading route already has.
 
 import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { resolveCurrentProgression, statusForProgressionFailure } from '../../../../../utils/character-progression-plan'
+import { requireCharacterReadById } from '../../../../../utils/character-authorization'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -23,6 +28,9 @@ export default defineEventHandler(async (event) => {
   if (!worldId || !characterId) {
     throw createError({ statusCode: 400, statusMessage: 'Missing world or character id' })
   }
+
+  const principal = event.context.principal ?? null
+  await requireCharacterReadById(principal, worldId, characterId)
 
   const result = await resolveCurrentProgression(worldId, characterId)
 

@@ -17,9 +17,11 @@ const route = useRoute()
 const router = useRouter()
 const worldId = computed(() => String(route.params.id || ''))
 const mode = useState<'play' | 'build'>('world-workspace-mode', () => 'play')
+const { state: authState } = useAuth()
 
 const search = ref('')
 const typeFilter = ref<'all' | 'npc' | 'npc_sheet' | 'pc'>('all')
+const ownerFilter = ref<'all' | 'mine'>('all')
 
 const showCreatePanel = ref(false)
 const showEditPanel = ref(false)
@@ -140,17 +142,22 @@ function imageUrlFor(entity: any) {
 }
 
 const characterEntities = computed(() => {
+  const myAccountId = authState.value.accountId ? String(authState.value.accountId) : null
+
   return (entities.value || [])
     .filter(isCharacterEntity)
     .map((entity: any) => {
       const normalizedType = normalizeCharacterType(entity)
+      const ownerAccountId = entity?.owner_account_id ?? entity?.ownerAccountId ?? null
       return {
         ...entity,
         normalizedType,
         imageUrl: imageUrlFor(entity),
         displayTitle: String(entity?.title || 'Untitled Character'),
         displaySummary: String(entity?.summary || '').trim(),
-        stringId: String(entity?.id || '')
+        stringId: String(entity?.id || ''),
+        ownerAccountId: ownerAccountId != null ? String(ownerAccountId) : null,
+        isMine: Boolean(myAccountId && ownerAccountId != null && String(ownerAccountId) === myAccountId)
       }
     })
 })
@@ -161,6 +168,10 @@ const filteredCharacters = computed(() => {
   return characterEntities.value
     .filter((character: any) => {
       if (typeFilter.value !== 'all' && character.normalizedType !== typeFilter.value) {
+        return false
+      }
+
+      if (ownerFilter.value === 'mine' && !character.isMine) {
         return false
       }
 
@@ -186,6 +197,7 @@ const characterCounts = computed(() => {
     npc: list.filter((c: any) => c.normalizedType === 'npc').length,
     npc_sheet: list.filter((c: any) => c.normalizedType === 'npc_sheet').length,
     pc: list.filter((c: any) => c.normalizedType === 'pc').length,
+    mine: list.filter((c: any) => c.isMine).length,
   }
 })
 
@@ -730,6 +742,7 @@ onBeforeUnmount(() => {
               <button type="button" class="rounded-none border px-3 py-2 text-xs font-medium transition" :class="goldToggleClass(typeFilter === 'npc')" @click="typeFilter = 'npc'">NPCs ({{ characterCounts.npc }})</button>
               <button type="button" class="rounded-none border px-3 py-2 text-xs font-medium transition" :class="goldToggleClass(typeFilter === 'npc_sheet')" @click="typeFilter = 'npc_sheet'">NPC+ ({{ characterCounts.npc_sheet }})</button>
               <button type="button" class="rounded-none border px-3 py-2 text-xs font-medium transition" :class="goldToggleClass(typeFilter === 'pc')" @click="typeFilter = 'pc'">PCs ({{ characterCounts.pc }})</button>
+              <button type="button" class="rounded-none border px-3 py-2 text-xs font-medium transition" :class="goldToggleClass(ownerFilter === 'mine')" @click="ownerFilter = ownerFilter === 'mine' ? 'all' : 'mine'">My Characters ({{ characterCounts.mine }})</button>
             </div>
           </div>
         </section>
@@ -775,9 +788,14 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
 
-                  <span class="shrink-0 rounded-none border px-2.5 py-1 text-[11px] font-medium uppercase tracking-[0.16em]" :class="typeBadgeClass(character.normalizedType)">
-                    {{ typeLabel(character.normalizedType) }}
-                  </span>
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <span v-if="character.isMine" class="rounded-none border border-[rgba(201,164,90,0.62)] bg-[rgba(201,164,90,0.16)] px-2.5 py-1 text-[11px] font-medium uppercase tracking-[0.16em] text-[#e4d5a8]">
+                      Mine
+                    </span>
+                    <span class="rounded-none border px-2.5 py-1 text-[11px] font-medium uppercase tracking-[0.16em]" :class="typeBadgeClass(character.normalizedType)">
+                      {{ typeLabel(character.normalizedType) }}
+                    </span>
+                  </div>
                 </div>
 
                 <p class="mt-4 line-clamp-4 text-base leading-8 text-[#d8ceb8]">

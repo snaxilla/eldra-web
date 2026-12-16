@@ -1,5 +1,6 @@
 import { dxFetch, slugify } from '../../../../utils/entity-factory'
 import { requireCapability } from '../../../../utils/authorization'
+import { isCharacterManager } from '../../../../utils/character-authorization'
 
 function asObject(value: any) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
@@ -1421,6 +1422,14 @@ export default defineEventHandler(async (event) => {
     const now = new Date().toISOString()
     const slug = `${slugify(name)}-${Date.now().toString(36)}`
 
+    // Ownership on creation: the Guided Builder always creates a 'pc', so a
+    // Player (holds world.character.create but is not this World's
+    // Owner/GM) automatically owns the character they just built. No owner
+    // field is accepted from the request body -- nothing for a client to
+    // forge. Owner/GM-created PCs stay unassigned, matching every other
+    // creation path.
+    const ownerAccountId = !isCharacterManager(principal, worldId) ? principal.accountId : null
+
     const created = await dxFetch('/items/entities', {
       method: 'POST',
       body: JSON.stringify({
@@ -1432,6 +1441,7 @@ export default defineEventHandler(async (event) => {
         status: 'draft',
         visibility: 'world',
         summary: cleanText(body?.summary || `${speciesName || 'Adventurer'}${className ? ` • ${className}` : ''}`),
+        owner_account_id: ownerAccountId,
         created_at: now,
         updated_at: now
       })

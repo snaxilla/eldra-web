@@ -3,33 +3,89 @@ definePageMeta({
   layout: 'world-workspace'
 })
 
+type CampaignDetail = {
+  id: string
+  name: string
+  description: string
+  status: 'active' | 'archived'
+}
+
+type CampaignMember = {
+  id: string
+  accountId: string
+  status: 'active' | 'removed'
+  displayName: string
+}
+
+type Party = {
+  id: string
+  name: string
+  description: string
+  status: 'active' | 'archived'
+}
+
+type RosterCharacter = {
+  id: string
+  entityId: string
+  partyId: string | null
+  characterTitle: string
+  ownerAccountId: string | null
+}
+
+type WorldMember = {
+  accountId: string
+  displayName: string
+  role: string
+}
+
+type WorldPcSummary = {
+  id: string | number
+  title: string
+  ownerAccountId: string | null
+}
+
+function extractErrorMessage(error: unknown, fallback: string): string {
+  const err = error as { data?: { statusMessage?: string; message?: string } } | null
+  return err?.data?.statusMessage || err?.data?.message || fallback
+}
+
 const route = useRoute()
 const worldId = computed(() => String(route.params.id || ''))
 const campaignId = computed(() => String(route.params.campaignId || ''))
 
-const { data, pending, error, refresh } = await useFetch(
-  () => `/api/worlds/${worldId.value}/campaigns/${campaignId.value}`
-)
+const { data, pending, error, refresh } = await useFetch<{
+  campaign: CampaignDetail
+  members: CampaignMember[]
+  parties: Party[]
+  characters: RosterCharacter[]
+  isManager: boolean
+}>(() => `/api/worlds/${worldId.value}/campaigns/${campaignId.value}`)
 
-const campaign = computed(() => (data.value as any)?.campaign ?? null)
-const members = computed(() => (Array.isArray((data.value as any)?.members) ? (data.value as any).members : []))
-const parties = computed(() => (Array.isArray((data.value as any)?.parties) ? (data.value as any).parties : []))
-const characters = computed(() => (Array.isArray((data.value as any)?.characters) ? (data.value as any).characters : []))
-const isManager = computed(() => Boolean((data.value as any)?.isManager))
+const campaign = computed(() => data.value?.campaign ?? null)
+const members = computed(() => data.value?.members ?? [])
+const parties = computed(() => data.value?.parties ?? [])
+const characters = computed(() => data.value?.characters ?? [])
+const isManager = computed(() => Boolean(data.value?.isManager))
 
-const activeMembers = computed(() => members.value.filter((m: any) => m.status === 'active'))
-const activeMemberAccountIds = computed(() => new Set(activeMembers.value.map((m: any) => m.accountId)))
+const errorMessage = computed(() => {
+  const err = error.value as { data?: { statusMessage?: string } } | null
+  return err?.data?.statusMessage || 'Campaign not found, or you do not have access to it.'
+})
 
-function memberDisplayName(accountId: string): string {
-  const match = members.value.find((m: any) => m.accountId === accountId)
+const activeMembers = computed(() => members.value.filter((m: CampaignMember) => m.status === 'active'))
+const activeMemberAccountIds = computed(() => new Set(activeMembers.value.map((m: CampaignMember) => m.accountId)))
+
+function memberDisplayName(accountId: string | null): string {
+  if (!accountId) return 'no owner'
+  const match = members.value.find((m: CampaignMember) => m.accountId === accountId)
   return match?.displayName || accountId
 }
 
-const activeParties = computed(() => parties.value.filter((p: any) => p.status === 'active'))
-const archivedParties = computed(() => parties.value.filter((p: any) => p.status === 'archived'))
+const activeParties = computed(() => parties.value.filter((p: Party) => p.status === 'active'))
+const archivedParties = computed(() => parties.value.filter((p: Party) => p.status === 'archived'))
 
 function charactersForParty(partyId: string | null) {
-  return characters.value.filter((c: any) => (c.partyId || null) === partyId)
+  return characters.value.filter((c: RosterCharacter) => (c.partyId || null) === partyId)
 }
 
 const unpartiedCharacters = computed(() => charactersForParty(null))
@@ -60,8 +116,8 @@ async function saveEdit() {
     })
     editing.value = false
     await refresh()
-  } catch (err: any) {
-    editError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not save changes.'
+  } catch (err) {
+    editError.value = extractErrorMessage(err, 'Could not save changes.')
   } finally {
     editSaving.value = false
   }
@@ -87,8 +143,8 @@ async function toggleArchive() {
   try {
     await $fetch(`/api/worlds/${worldId.value}/campaigns/${campaignId.value}/${action}`, { method: 'POST' })
     await refresh()
-  } catch (err: any) {
-    archiveError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not update Campaign status.'
+  } catch (err) {
+    archiveError.value = extractErrorMessage(err, 'Could not update Campaign status.')
   } finally {
     archiveToggling.value = false
   }
@@ -97,10 +153,10 @@ async function toggleArchive() {
 // ---------------------------------------------------------------------
 // Members
 // ---------------------------------------------------------------------
-const { data: worldMembersData } = await useFetch(() => `/api/worlds/${worldId.value}/members`, {
+const { data: worldMembersData } = await useFetch<{ members: WorldMember[] }>(() => `/api/worlds/${worldId.value}/members`, {
   default: () => ({ members: [] })
 })
-const worldMembers = computed(() => (Array.isArray((worldMembersData.value as any)?.members) ? (worldMembersData.value as any).members : []))
+const worldMembers = computed(() => worldMembersData.value?.members ?? [])
 
 const memberSearch = ref('')
 const addMemberError = ref('')
@@ -108,7 +164,7 @@ const addingMemberId = ref('')
 
 const addableWorldMembers = computed(() => {
   const query = memberSearch.value.trim().toLowerCase()
-  return worldMembers.value.filter((m: any) => {
+  return worldMembers.value.filter((m: WorldMember) => {
     if (activeMemberAccountIds.value.has(m.accountId)) return false
     if (!query) return true
     return String(m.displayName || '').toLowerCase().includes(query)
@@ -126,8 +182,8 @@ async function addMember(accountId: string) {
     })
     memberSearch.value = ''
     await refresh()
-  } catch (err: any) {
-    addMemberError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not add member.'
+  } catch (err) {
+    addMemberError.value = extractErrorMessage(err, 'Could not add member.')
   } finally {
     addingMemberId.value = ''
   }
@@ -137,7 +193,7 @@ const removingMemberId = ref('')
 const removeMemberError = ref('')
 
 async function removeMember(accountId: string) {
-  const ownedActiveCount = characters.value.filter((c: any) => c.ownerAccountId === accountId).length
+  const ownedActiveCount = characters.value.filter((c: RosterCharacter) => c.ownerAccountId === accountId).length
   const warning = ownedActiveCount
     ? `Removing ${memberDisplayName(accountId)} will end ${ownedActiveCount} of their character${ownedActiveCount === 1 ? '' : 's'}' active placement in this Campaign (history is preserved). Continue?`
     : `Remove ${memberDisplayName(accountId)} from this Campaign?`
@@ -148,8 +204,8 @@ async function removeMember(accountId: string) {
   try {
     await $fetch(`/api/worlds/${worldId.value}/campaigns/${campaignId.value}/members/${accountId}`, { method: 'DELETE' })
     await refresh()
-  } catch (err: any) {
-    removeMemberError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not remove member.'
+  } catch (err) {
+    removeMemberError.value = extractErrorMessage(err, 'Could not remove member.')
   } finally {
     removingMemberId.value = ''
   }
@@ -181,8 +237,8 @@ async function createParty() {
     partyForm.description = ''
     showCreateParty.value = false
     await refresh()
-  } catch (err: any) {
-    partyError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not create Party.'
+  } catch (err) {
+    partyError.value = extractErrorMessage(err, 'Could not create Party.')
   } finally {
     partySaving.value = false
   }
@@ -191,7 +247,7 @@ async function createParty() {
 const partyActionError = ref('')
 const togglingPartyId = ref('')
 
-async function toggleArchiveParty(party: any) {
+async function toggleArchiveParty(party: Party) {
   if (togglingPartyId.value) return
 
   if (party.status === 'active') {
@@ -208,8 +264,8 @@ async function toggleArchiveParty(party: any) {
   try {
     await $fetch(`/api/worlds/${worldId.value}/campaigns/${campaignId.value}/parties/${party.id}/${action}`, { method: 'POST' })
     await refresh()
-  } catch (err: any) {
-    partyActionError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not update Party status.'
+  } catch (err) {
+    partyActionError.value = extractErrorMessage(err, 'Could not update Party status.')
   } finally {
     togglingPartyId.value = ''
   }
@@ -218,18 +274,18 @@ async function toggleArchiveParty(party: any) {
 // ---------------------------------------------------------------------
 // Character placement -- assign, move between Parties, unassign
 // ---------------------------------------------------------------------
-const { data: worldPcsData, pending: entitiesPending } = await useFetch(
+const { data: worldPcsData, pending: entitiesPending } = await useFetch<WorldPcSummary[]>(
   () => `/api/worlds/${worldId.value}/entities?summary=1&type=pc,player_character`,
   { default: () => [] }
 )
 const worldPcs = computed(() => (Array.isArray(worldPcsData.value) ? worldPcsData.value : []))
 
-const placedEntityIds = computed(() => new Set(characters.value.map((c: any) => String(c.entityId))))
+const placedEntityIds = computed(() => new Set(characters.value.map((c: RosterCharacter) => String(c.entityId))))
 
 const characterSearch = ref('')
 const eligibleCharacters = computed(() => {
   const query = characterSearch.value.trim().toLowerCase()
-  return worldPcs.value.filter((pc: any) => {
+  return worldPcs.value.filter((pc: WorldPcSummary) => {
     const ownerAccountId = pc.ownerAccountId
     if (!ownerAccountId || !activeMemberAccountIds.value.has(ownerAccountId)) return false
     if (placedEntityIds.value.has(String(pc.id))) return false
@@ -254,8 +310,8 @@ async function assignCharacter(entityId: string, partyId: string | null = null) 
     })
     characterSearch.value = ''
     await refresh()
-  } catch (err: any) {
-    placementError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not place this character.'
+  } catch (err) {
+    placementError.value = extractErrorMessage(err, 'Could not place this character.')
   } finally {
     placementSaving.value = ''
   }
@@ -271,8 +327,8 @@ async function moveCharacterToParty(entityId: string, partyId: string | null) {
       body: { partyId }
     })
     await refresh()
-  } catch (err: any) {
-    placementError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not move this character.'
+  } catch (err) {
+    placementError.value = extractErrorMessage(err, 'Could not move this character.')
   } finally {
     placementSaving.value = ''
   }
@@ -289,8 +345,8 @@ async function unassignCharacter(entityId: string, title: string) {
       method: 'DELETE'
     })
     await refresh()
-  } catch (err: any) {
-    placementError.value = err?.data?.statusMessage || err?.data?.message || err?.message || 'Could not remove this character.'
+  } catch (err) {
+    placementError.value = extractErrorMessage(err, 'Could not remove this character.')
   } finally {
     placementSaving.value = ''
   }
@@ -305,7 +361,7 @@ async function unassignCharacter(entityId: string, title: string) {
       </div>
 
       <div v-else-if="error" class="eldra-ornate-panel eldra-frame-corners rounded-none border p-8 text-center text-red-200">
-        {{ (error as any)?.data?.statusMessage || 'Campaign not found, or you do not have access to it.' }}
+        {{ errorMessage }}
       </div>
 
       <template v-else-if="campaign">

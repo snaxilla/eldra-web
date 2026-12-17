@@ -33,7 +33,8 @@ import { directusServiceRequest } from './directus'
 import { isOwnableCharacterEntityType } from './character-ownership'
 import { getCampaignById, isActiveCampaignMember } from './campaigns'
 import { getPartyById } from './parties'
-import { isDirectusUniqueViolation } from './content-workspace-schema'
+import { endPlacementAtomic, insertPlacementAtomic, movePartyAtomic } from './character-campaign-placement-atomic'
+import { asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
 
 export type PlacementStatus = 'active' | 'ended'
 
@@ -56,7 +57,74 @@ const PLACEMENT_FIELDS =
   'id,entity_id,world_id,campaign_id,party_id,status,ended_reason,actor_account_id,ended_by_account_id,started_at,ended_at'
 const ENTITY_FIELDS = 'id,world_id,entity_type,title,owner_account_id'
 
-function normalizePlacement(row: any): CharacterCampaignPlacementRecord {
+const PARTY_HISTORY_COLLECTION = 'character_party_placement_history'
+const PARTY_HISTORY_FIELDS =
+  'id,entity_id,world_id,campaign_id,placement_id,previous_party_id,new_party_id,actor_account_id,reason,created_at'
+
+export type PartyPlacementHistoryRecord = {
+  id: string
+  entityId: string
+  worldId: string
+  campaignId: string
+  placementId: string
+  previousPartyId: string | null
+  newPartyId: string | null
+  actorAccountId: string
+  reason: string
+  createdAt: string | null
+}
+
+function normalizePartyHistory(row: DirectusRow | null | undefined): PartyPlacementHistoryRecord {
+  return {
+    id: String(row?.id ?? ''),
+    entityId: String(row?.entity_id ?? ''),
+    worldId: String(row?.world_id ?? ''),
+    campaignId: String(row?.campaign_id ?? ''),
+    placementId: String(row?.placement_id ?? ''),
+    previousPartyId: row?.previous_party_id ? String(row.previous_party_id) : null,
+    newPartyId: row?.new_party_id ? String(row.new_party_id) : null,
+    actorAccountId: String(row?.actor_account_id ?? ''),
+    reason: String(row?.reason ?? ''),
+    createdAt: asStringOrNull(row?.created_at)
+  }
+}
+
+// Every Party-level transition (entering, moving, leaving) a character
+// has ever had, newest first -- distinct from listPlacementHistoryForEntity,
+// which is Campaign-level spans. A character's Campaign-level history and
+// Party-level history are read separately because they answer different
+// questions ("which Campaigns" vs. "which Parties within them").
+export async function listPartyHistoryForEntity(entityId: string | number): Promise<PartyPlacementHistoryRecord[]> {
+  const res = (await directusServiceRequest(`/items/${PARTY_HISTORY_COLLECTION}`, {
+    method: 'GET',
+    query: {
+      filter: { entity_id: { _eq: Number(entityId) } },
+      sort: '-created_at',
+      limit: -1,
+      fields: PARTY_HISTORY_FIELDS
+    }
+  })) as DirectusListResponse
+
+  return (Array.isArray(res?.data) ? res.data : []).map(normalizePartyHistory)
+}
+
+// Every Party-level transition within a Campaign, across all its
+// characters, newest first.
+export async function listPartyHistoryForCampaign(campaignId: string): Promise<PartyPlacementHistoryRecord[]> {
+  const res = (await directusServiceRequest(`/items/${PARTY_HISTORY_COLLECTION}`, {
+    method: 'GET',
+    query: {
+      filter: { campaign_id: { _eq: campaignId } },
+      sort: '-created_at',
+      limit: -1,
+      fields: PARTY_HISTORY_FIELDS
+    }
+  })) as DirectusListResponse
+
+  return (Array.isArray(res?.data) ? res.data : []).map(normalizePartyHistory)
+}
+
+function normalizePlacement(row: DirectusRow | null | undefined): CharacterCampaignPlacementRecord {
   return {
     id: String(row?.id ?? ''),
     entityId: String(row?.entity_id ?? ''),
@@ -64,11 +132,11 @@ function normalizePlacement(row: any): CharacterCampaignPlacementRecord {
     campaignId: String(row?.campaign_id ?? ''),
     partyId: row?.party_id ? String(row.party_id) : null,
     status: row?.status === 'ended' ? 'ended' : 'active',
-    endedReason: row?.ended_reason ?? null,
+    endedReason: asStringOrNull(row?.ended_reason),
     actorAccountId: String(row?.actor_account_id ?? ''),
     endedByAccountId: row?.ended_by_account_id ? String(row.ended_by_account_id) : null,
-    startedAt: row?.started_at ?? null,
-    endedAt: row?.ended_at ?? null
+    startedAt: asStringOrNull(row?.started_at),
+    endedAt: asStringOrNull(row?.ended_at)
   }
 }
 
@@ -81,10 +149,10 @@ type CharacterForPlacement = {
 }
 
 async function loadCharacterForPlacement(worldId: string | number, entityId: string | number): Promise<CharacterForPlacement> {
-  const res: any = await directusServiceRequest(`/items/entities/${entityId}`, {
+  const res = (await directusServiceRequest(`/items/entities/${entityId}`, {
     method: 'GET',
     query: { fields: ENTITY_FIELDS }
-  }).catch(() => null)
+  }).catch(() => null)) as DirectusItemResponse | null
 
   const row = res?.data ?? null
   if (!row || String(row.world_id) !== String(worldId)) {
@@ -108,21 +176,21 @@ async function loadCharacterForPlacement(worldId: string | number, entityId: str
 }
 
 export async function getActivePlacementForEntity(entityId: string | number): Promise<CharacterCampaignPlacementRecord | null> {
-  const res: any = await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: { _and: [{ entity_id: { _eq: Number(entityId) } }, { status: { _eq: 'active' } }] },
       limit: 1,
       fields: PLACEMENT_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
-  const row = Array.isArray(res?.data) ? res.data[0] : null
-  return row ? normalizePlacement(row) : null
+  const rows = Array.isArray(res?.data) ? res.data : []
+  return rows[0] ? normalizePlacement(rows[0]) : null
 }
 
 export async function listPlacementHistoryForEntity(entityId: string | number): Promise<CharacterCampaignPlacementRecord[]> {
-  const res: any = await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: { entity_id: { _eq: Number(entityId) } },
@@ -130,7 +198,7 @@ export async function listPlacementHistoryForEntity(entityId: string | number): 
       limit: -1,
       fields: PLACEMENT_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   return (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
 }
@@ -140,64 +208,93 @@ export type CampaignRosterCharacter = CharacterCampaignPlacementRecord & {
   ownerAccountId: string | null
 }
 
-// Every active placement in a Campaign, with each character's title and
-// current (live) owner attached -- what the Campaign detail route's roster
-// (Party sections + Unpartied) renders. Does not re-validate each row's
-// own ownership/membership consistency (that is getEffectiveCharacterPlacement's
-// job, for a SINGLE character's read) -- a manager viewing their own
-// Campaign's roster already implies world.campaign.manage, so showing a
-// row that cascade cleanup has not yet caught up to is acceptable here,
-// as diagnostic information a manager can act on, not a security
-// boundary.
+// Every EFFECTIVELY active placement in a Campaign, with each character's
+// title and current (live) owner attached -- what the Campaign detail
+// route's roster (Party sections + Unpartied) renders. This route is also
+// readable by an ORDINARY (non-manager) active Campaign member, not just
+// a manager (server/api/worlds/[id]/campaigns/[campaignId].get.ts), so
+// "the viewer already has world.campaign.manage" cannot be relied on to
+// excuse stale rows here -- each row is re-validated through
+// getEffectiveCharacterPlacement (the same function every other read path
+// uses), which also opportunistically ends/corrects what it finds stale.
+// A row revalidation moves to a DIFFERENT Campaign (a concurrent Campaign
+// move landed between this query and the per-row check) is excluded from
+// THIS roster, not substituted in from the stored (now stale) campaign_id.
 export async function listActivePlacementsForCampaign(campaignId: string): Promise<CampaignRosterCharacter[]> {
-  const res: any = await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: { _and: [{ campaign_id: { _eq: campaignId } }, { status: { _eq: 'active' } }] },
       limit: -1,
       fields: PLACEMENT_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   const rows: CharacterCampaignPlacementRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
 
   const characters = await Promise.all(
-    rows.map(async (row) => {
+    rows.map(async (row): Promise<CampaignRosterCharacter | null> => {
+      const effective = await getEffectiveCharacterPlacement(row.worldId, row.entityId)
+      if (!effective || effective.campaignId !== campaignId) return null
+
       const character = await loadCharacterForPlacement(row.worldId, row.entityId).catch(() => null)
       return {
-        ...row,
+        ...effective,
         characterTitle: character?.title ?? '',
         ownerAccountId: character?.ownerAccountId ?? null
       }
     })
   )
 
-  return characters
+  return characters.filter((character): character is CampaignRosterCharacter => character !== null)
 }
 
+// Ends a Campaign-level span and, in the SAME transaction, records a
+// "leaving the Party" history event using the row's OWN live party_id at
+// lock time -- never the caller's possibly-stale `placement` snapshot. A
+// single choke point here covers every Campaign-level end path (unassign,
+// Campaign archive, member removal, stale revalidation, ownership-change
+// cascade) without a change at each call site. Re-ending an already-ended
+// row (two cascades racing on the same row) is a safe, silent no-op.
 async function endPlacementRow(
   placement: CharacterCampaignPlacementRecord,
   reason: string,
   actorAccountId: string
 ): Promise<void> {
-  await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}/${placement.id}`, {
-    method: 'PATCH',
-    body: {
-      status: 'ended',
-      ended_reason: reason,
-      ended_by_account_id: actorAccountId,
-      ended_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }
-  })
+  const result = await endPlacementAtomic({ placementId: placement.id, reason, actorAccountId })
+
+  if (!result.ok) {
+    throw createError({
+      statusCode: 500,
+      statusMessage: `Failed to end Campaign placement ${placement.id}: ${result.message}`
+    })
+  }
 }
 
 // Live re-validation: a stored active row is only EFFECTIVELY active if
-// the character's current owner (read live from `entities`, never cached)
-// still holds a CURRENT Campaign membership for that row's campaign_id.
-// Ends the row (best-effort) when it is not, and returns null either way
-// -- the caller never has to know whether this was a fresh end or an
-// already-consistent null.
+// (a) the character's current owner (read live from `entities`, never
+// cached) still holds a CURRENT Campaign membership for that row's
+// campaign_id, AND (b) that Campaign itself is still active (not
+// archived). (b) closes a real race window: assignCharacterPlacement's
+// own "not archived" check and archiveCampaign's cascade
+// (endActivePlacementsForCampaign) each read the campaign/active-placement
+// list once, at call time -- a concurrent assignment that validates
+// BEFORE the archive lands, but whose INSERT completes AFTER the
+// cascade's own list read, produces a stored active row for an archived
+// Campaign that the cascade never saw and so never ended. Without this
+// check, that row would read as "effectively active" forever (archiving a
+// Campaign does not touch its memberships, so isActiveCampaignMember alone
+// would keep saying yes). Ends the row (best-effort) when the Campaign
+// check fails, and returns null either way -- the caller never has to
+// know whether this was a fresh end or an already-consistent null.
+//
+// A stale Party reference is handled separately and more narrowly: an
+// archived Party only ever clears party_id on its placements (see
+// unpartyActivePlacementsForParty), never ends the Campaign-level span --
+// so the equivalent race (assignCharacterPlacement validates a Party
+// as not-yet-archived, but its INSERT/PATCH lands after archiveParty's own
+// cascade already ran) is corrected the same way here: clear party_id in
+// place, do not end the row.
 export async function getEffectiveCharacterPlacement(
   worldId: string | number,
   entityId: string | number
@@ -208,9 +305,40 @@ export async function getEffectiveCharacterPlacement(
   const character = await loadCharacterForPlacement(worldId, entityId).catch(() => null)
   const ownerAccountId = character?.ownerAccountId ?? null
 
-  const stillValid = Boolean(ownerAccountId) && (await isActiveCampaignMember(placement.campaignId, ownerAccountId as string))
+  const campaign = await getCampaignById(worldId, placement.campaignId).catch(() => null)
+  const ownerIsCurrentMember =
+    Boolean(ownerAccountId) && campaign !== null && (await isActiveCampaignMember(placement.campaignId, ownerAccountId as string))
 
-  if (stillValid) {
+  if (ownerIsCurrentMember && campaign?.status === 'active') {
+    if (placement.partyId) {
+      const party = await getPartyById(worldId, placement.campaignId, placement.partyId).catch(() => null)
+      if (!party || party.status === 'archived') {
+        // Conditional on the row's party_id still being the SAME stale
+        // reference we just read -- if another request already moved this
+        // row to a different, currently-valid Party between our read above
+        // and this write, `applied` comes back false and that newer
+        // assignment is left untouched; we re-read and report the CURRENT
+        // truth instead of our now-outdated guess.
+        const result = await movePartyAtomic({
+          placementId: placement.id,
+          expectedPartyId: placement.partyId,
+          newPartyId: null,
+          actorAccountId: placement.actorAccountId,
+          reason: 'stale_revalidation'
+        })
+
+        if (!result.ok) {
+          console.error(`[character-campaign-placements] failed to clear stale party_id on placement ${placement.id}`, result.message)
+          return { ...placement, partyId: null }
+        }
+
+        if (!result.applied) {
+          return await getActivePlacementForEntity(entityId)
+        }
+
+        return { ...placement, partyId: null }
+      }
+    }
     return placement
   }
 
@@ -281,53 +409,67 @@ export async function assignCharacterPlacement(
   const existing = await getActivePlacementForEntity(character.entityId)
 
   if (existing && existing.campaignId === campaign.id) {
-    const res: any = await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}/${existing.id}`, {
-      method: 'PATCH',
-      query: { fields: PLACEMENT_FIELDS },
-      body: { party_id: partyId, updated_at: new Date().toISOString() }
+    const result = await movePartyAtomic({
+      placementId: existing.id,
+      newPartyId: partyId,
+      actorAccountId,
+      reason: partyId ? 'moved_party' : 'unpartied'
     })
-    return { placement: normalizePlacement(res?.data ?? { ...existing, partyId }), movedCampaign: false }
+
+    if (!result.ok) {
+      throw createError({
+        statusCode: 500,
+        statusMessage: `Failed to update Campaign placement ${existing.id}: ${result.message}`
+      })
+    }
+
+    if (!result.applied) {
+      throw createError({
+        statusCode: 409,
+        statusMessage: 'This character\'s Campaign placement changed concurrently -- reload and try again'
+      })
+    }
+
+    const updated: CharacterCampaignPlacementRecord = { ...existing, partyId }
+    return { placement: updated, movedCampaign: false }
   }
 
   if (existing) {
     await endPlacementRow(existing, 'moved', actorAccountId)
   }
 
-  const now = new Date().toISOString()
-  try {
-    const res: any = await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
-      method: 'POST',
-      query: { fields: PLACEMENT_FIELDS },
-      body: {
-        entity_id: Number(character.entityId),
-        world_id: Number(character.worldId),
-        campaign_id: campaign.id,
-        party_id: partyId,
-        status: 'active',
-        actor_account_id: actorAccountId,
-        started_at: now,
-        created_at: now,
-        updated_at: now
-      }
-    })
-    return { placement: normalizePlacement(res?.data ?? {}), movedCampaign: Boolean(existing) }
-  } catch (error) {
-    // The partial unique index (entity_id WHERE status='active') rejects a
-    // second concurrent INSERT for the same character -- see
-    // create-campaign-placement-unique-index.mjs. Confirmed directly
-    // against the disposable instance: Postgres's own unique_violation
-    // (23505) on that index surfaces through Directus as 400
-    // RECORD_NOT_UNIQUE, the exact shape content-workspace-schema.ts's
-    // isDirectusUniqueViolation already classifies -- reused here rather
-    // than re-deriving a second message-sniffing check.
-    if (isDirectusUniqueViolation(error)) {
+  // The partial unique index (entity_id WHERE status='active') rejects a
+  // second concurrent INSERT for the same character -- see
+  // create-campaign-placement-unique-index.mjs; insertPlacementAtomic maps
+  // Postgres's own unique_violation (23505) on that index to `conflict`.
+  const result = await insertPlacementAtomic({
+    entityId: Number(character.entityId),
+    worldId: Number(character.worldId),
+    campaignId: campaign.id,
+    partyId,
+    actorAccountId
+  })
+
+  if (!result.ok) {
+    if (result.reason === 'conflict') {
       throw createError({
         statusCode: 409,
         statusMessage: 'This character was just placed into a Campaign by another request -- reload and try again'
       })
     }
-    throw error
+    throw createError({
+      statusCode: 500,
+      statusMessage: `Failed to create Campaign placement: ${result.message}`
+    })
   }
+
+  const created: CharacterCampaignPlacementRecord = {
+    ...result.placement,
+    endedReason: null,
+    endedByAccountId: null,
+    endedAt: null
+  }
+  return { placement: created, movedCampaign: Boolean(existing) }
 }
 
 // `expectedCampaignId`, when given (the Campaign-scoped unassign route
@@ -358,14 +500,14 @@ export async function endActivePlacementsForCampaign(
   reason: string,
   actorAccountId: string
 ): Promise<void> {
-  const res: any = await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: { _and: [{ campaign_id: { _eq: campaignId } }, { status: { _eq: 'active' } }] },
       limit: -1,
       fields: PLACEMENT_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   const rows: CharacterCampaignPlacementRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
   for (const row of rows) {
@@ -386,14 +528,14 @@ export async function endActivePlacementsForOwnerInCampaign(
   reason: string,
   actorAccountId: string
 ): Promise<void> {
-  const res: any = await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: { _and: [{ campaign_id: { _eq: campaignId } }, { status: { _eq: 'active' } }] },
       limit: -1,
       fields: PLACEMENT_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   const rows: CharacterCampaignPlacementRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
   for (const row of rows) {
@@ -409,25 +551,37 @@ export async function endActivePlacementsForOwnerInCampaign(
 // Cascade hook for parties.ts's archiveParty -- clears party_id on every
 // active placement row currently in this Party, WITHOUT ending the row
 // (the character's Campaign assignment continues; see this module's own
-// header on why party moves never end a span).
-export async function unpartyActivePlacementsForParty(partyId: string): Promise<void> {
-  const res: any = await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
+// header on why party moves never end a span). `actorAccountId` is the
+// Account archiving the Party (threaded from the route handler's
+// principal) -- recorded on each resulting "party_archived" history row.
+export async function unpartyActivePlacementsForParty(partyId: string, actorAccountId: string): Promise<void> {
+  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: { _and: [{ party_id: { _eq: partyId } }, { status: { _eq: 'active' } }] },
       limit: -1,
       fields: PLACEMENT_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   const rows: CharacterCampaignPlacementRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
   for (const row of rows) {
-    await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}/${row.id}`, {
-      method: 'PATCH',
-      body: { party_id: null, updated_at: new Date().toISOString() }
-    }).catch((error) => {
-      console.error(`[character-campaign-placements] failed to unparty placement ${row.id} for archived party ${partyId}`, error)
+    // Conditional on the row still being in THIS Party -- if a concurrent
+    // request already moved it to a different, currently-active Party
+    // before this cascade reached it, `applied` comes back false and that
+    // newer assignment is left untouched (the row is no longer "in" the
+    // Party being archived, so there is nothing for this cascade to do).
+    const result = await movePartyAtomic({
+      placementId: row.id,
+      expectedPartyId: partyId,
+      newPartyId: null,
+      actorAccountId,
+      reason: 'party_archived'
     })
+
+    if (!result.ok) {
+      console.error(`[character-campaign-placements] failed to unparty placement ${row.id} for archived party ${partyId}`, result.message)
+    }
   }
 }
 

@@ -25,12 +25,22 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { H3Event, createError, getCookie, setCookie } from 'h3'
 import { $fetch } from 'ofetch'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { Client, Pool } from 'pg'
 import type { Principal } from '../../server/utils/authorization'
 import type { WorldMembershipRole } from '../../server/utils/world-memberships'
 
 const DIRECTUS_URL = process.env.OWNERSHIP_TEST_DIRECTUS_URL
 const DIRECTUS_TOKEN = process.env.OWNERSHIP_TEST_DIRECTUS_TOKEN
+// Required for EVERY placement write in this file (assignCharacterPlacement,
+// endPlacementRow, unpartyActivePlacementsForParty, and
+// getEffectiveCharacterPlacement's stale-Party-cleanup all now go through
+// character-campaign-placement-atomic.ts), not only the dedicated "Atomic
+// placement/history persistence" section at the end of this file -- the
+// raw Postgres connection string for the `eldra_campaign_placement_writer`
+// role (see scripts/directus/create-eldra-campaign-placement-writer-role.mjs)
+// against the SAME disposable instance's database.
+const CAMPAIGN_PLACEMENT_TEST_DB_URL = process.env.CAMPAIGN_PLACEMENT_TEST_DB_URL
 
 if (!DIRECTUS_URL || !DIRECTUS_TOKEN) {
   throw new Error(
@@ -38,6 +48,19 @@ if (!DIRECTUS_URL || !DIRECTUS_TOKEN) {
     'integration test against a disposable Directus instance and cannot run without one. See this file\'s own header.'
   )
 }
+
+if (!CAMPAIGN_PLACEMENT_TEST_DB_URL) {
+  throw new Error(
+    'CAMPAIGN_PLACEMENT_TEST_DB_URL is not set -- EVERY placement write in this file now goes through ' +
+    'character-campaign-placement-atomic.ts (the eldra_campaign_placement_writer role), not just the ' +
+    '"Atomic placement/history persistence" section. See this file\'s own header.'
+  )
+}
+
+// Injected directly (never via ELDRA_CAMPAIGN_PLACEMENT_DB_URL) so every
+// test in this file -- not only the dedicated atomic-persistence section
+// below -- can write placements against the disposable instance.
+let campaignPlacementTestPool: Pool
 
 process.env.DIRECTUS_URL = DIRECTUS_URL
 process.env.DIRECTUS_TOKEN = DIRECTUS_TOKEN
@@ -197,6 +220,10 @@ let playerCP: Principal
 let nonMemberP: Principal
 
 beforeAll(async () => {
+  const { __setCampaignPlacementPoolForTesting } = await import('../../server/utils/character-campaign-placement-atomic')
+  campaignPlacementTestPool = new Pool({ connectionString: CAMPAIGN_PLACEMENT_TEST_DB_URL })
+  __setCampaignPlacementPoolForTesting(campaignPlacementTestPool)
+
   worldId = await createWorld('Campaigns Verification')
   otherWorldId = await createWorld('Campaigns Cross-World')
 
@@ -259,6 +286,9 @@ afterAll(async () => {
   // this run wrote are intentionally left in place -- append-only audit
   // history by design, inert orphans once this run's World/entity ids are
   // gone, exactly like any other deleted-character's history today.
+
+  const { __closeCampaignPlacementPoolForTesting } = await import('../../server/utils/character-campaign-placement-atomic')
+  await __closeCampaignPlacementPoolForTesting()
 }, 60_000)
 
 // ===========================================================================
@@ -500,7 +530,7 @@ describe('Parties', () => {
     const pc = await createEntity(worldId, 'pc', 'Partied PC', playerAAccount)
     await assignCharacterPlacement(worldId, pc, campaignOneId, party.id, ownerAccount)
 
-    await archiveParty(worldId, campaignOneId, party.id)
+    await archiveParty(worldId, campaignOneId, party.id, ownerAccount)
 
     const placement = await getActivePlacementForEntity(pc)
     expect(placement).not.toBeNull()
@@ -528,6 +558,86 @@ describe('Parties', () => {
 
     const history = await listPlacementHistoryForEntity(pc)
     expect(history.filter((h) => h.status === 'active')).toHaveLength(1)
+  })
+
+  it('Party history records entering, moving, and leaving a Party -- a retried identical move writes no duplicate row', async () => {
+    const { createParty } = await import('../../server/utils/parties')
+    const { assignCharacterPlacement, listPartyHistoryForEntity } = await import('../../server/utils/character-campaign-placements')
+
+    const partyOne = await createParty(worldId, campaignOneId, { name: 'History Party One' })
+    const partyTwo = await createParty(worldId, campaignOneId, { name: 'History Party Two' })
+    createdPartyIds.push(partyOne.id, partyTwo.id)
+
+    const pc = await createEntity(worldId, 'pc', 'Party History PC', playerAAccount)
+
+    // Enter partyOne.
+    await assignCharacterPlacement(worldId, pc, campaignOneId, partyOne.id, ownerAccount)
+    // Retry the exact same assignment (no actual change) -- must not add a
+    // second "entering" row.
+    await assignCharacterPlacement(worldId, pc, campaignOneId, partyOne.id, ownerAccount)
+    // Move to partyTwo.
+    await assignCharacterPlacement(worldId, pc, campaignOneId, partyTwo.id, ownerAccount)
+    // Leave to Unpartied.
+    await assignCharacterPlacement(worldId, pc, campaignOneId, null, ownerAccount)
+
+    const history = await listPartyHistoryForEntity(pc)
+    // Newest first: leaving partyTwo, moving partyOne -> partyTwo, entering partyOne.
+    expect(history).toHaveLength(3)
+
+    expect(history[0]).toMatchObject({ previousPartyId: partyTwo.id, newPartyId: null, reason: 'unpartied' })
+    expect(history[1]).toMatchObject({ previousPartyId: partyOne.id, newPartyId: partyTwo.id, reason: 'moved_party' })
+    expect(history[2]).toMatchObject({ previousPartyId: null, newPartyId: partyOne.id, reason: 'assigned' })
+
+    for (const row of history) {
+      expect(row.entityId).toBe(String(pc))
+      expect(row.campaignId).toBe(campaignOneId)
+      expect(row.actorAccountId).toBe(ownerAccount)
+      expect(row.createdAt).not.toBeNull()
+    }
+  })
+
+  it('ending a Campaign placement while in a Party also logs a leaving-the-Party event', async () => {
+    const { createParty } = await import('../../server/utils/parties')
+    const { assignCharacterPlacement, unassignCharacterPlacement, listPartyHistoryForEntity } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+
+    const party = await createParty(worldId, campaignOneId, { name: 'Unassign While Partied' })
+    createdPartyIds.push(party.id)
+
+    const pc = await createEntity(worldId, 'pc', 'Unassign While Partied PC', playerAAccount)
+    await assignCharacterPlacement(worldId, pc, campaignOneId, party.id, ownerAccount)
+    await unassignCharacterPlacement(worldId, pc, ownerAccount)
+
+    const history = await listPartyHistoryForEntity(pc)
+    expect(history[0]).toMatchObject({ previousPartyId: party.id, newPartyId: null, reason: 'unassigned' })
+  })
+
+  it('archiving a Party records a party_archived leaving-event for every character it moves to Unpartied', async () => {
+    const { createParty, archiveParty } = await import('../../server/utils/parties')
+    const { addCampaignMember } = await import('../../server/utils/campaigns')
+    const { assignCharacterPlacement, listPartyHistoryForEntity } = await import('../../server/utils/character-campaign-placements')
+
+    const party = await createParty(worldId, campaignOneId, { name: 'Archived With Members' })
+    createdPartyIds.push(party.id)
+
+    const pcOne = await createEntity(worldId, 'pc', 'Archived Party Member One', playerAAccount)
+    const pcTwo = await createEntity(worldId, 'pc', 'Archived Party Member Two', playerBAccount)
+    await addCampaignMember(worldId, campaignOneId, playerBAccount)
+    await assignCharacterPlacement(worldId, pcOne, campaignOneId, party.id, ownerAccount)
+    await assignCharacterPlacement(worldId, pcTwo, campaignOneId, party.id, ownerAccount)
+
+    await archiveParty(worldId, campaignOneId, party.id, gmAccount)
+
+    for (const pc of [pcOne, pcTwo]) {
+      const history = await listPartyHistoryForEntity(pc)
+      expect(history[0]).toMatchObject({
+        previousPartyId: party.id,
+        newPartyId: null,
+        reason: 'party_archived',
+        actorAccountId: gmAccount
+      })
+    }
   })
 })
 
@@ -642,10 +752,49 @@ describe('Character Campaign placement', () => {
     const { assignCharacterPlacement, getActivePlacementForEntity } = await import('../../server/utils/character-campaign-placements')
     const pc = await createEntity(worldId, 'pc', 'Concurrent Placement PC', playerAAccount)
 
-    const results = await Promise.allSettled([
-      assignCharacterPlacement(worldId, pc, campaignOneId, null, ownerAccount),
-      assignCharacterPlacement(worldId, pc, campaignTwoId, null, ownerAccount)
-    ])
+    // insertPlacementAtomic's own Postgres transaction now commits a new
+    // row fast enough that a bare Promise.allSettled race is no longer
+    // reliably won by BOTH concurrent requests' own pre-insert "existing
+    // placement?" check landing before either one's INSERT -- one call can
+    // legitimately see the other's already-committed row and take the
+    // (equally valid) "move" branch instead of colliding at the index at
+    // all. Gate the FIRST INSERT for THIS entity so the second call's own
+    // existing-check is guaranteed to run (and see null) BEFORE the first
+    // one's INSERT is even sent, forcing the two inserts to genuinely
+    // collide at the database level -- the exact interleaving this test
+    // means to prove, deterministically rather than by timing luck.
+    let releaseInsert!: () => void
+    const insertGate = new Promise<void>((resolve) => { releaseInsert = resolve })
+    let gated = false
+
+    const originalQuery = Client.prototype.query
+    const spy = vi.spyOn(Client.prototype, 'query').mockImplementation(function (this: unknown, ...args: unknown[]) {
+      const sql = String(args[0] ?? '')
+      const params = (args[1] ?? []) as unknown[]
+      if (!gated && sql.includes('INSERT INTO character_campaign_placements') && params[1] === Number(pc)) {
+        gated = true
+        return insertGate.then(() => (originalQuery as (...a: unknown[]) => unknown).apply(this, args))
+      }
+      return (originalQuery as (...a: unknown[]) => unknown).apply(this, args)
+    })
+
+    let results: PromiseSettledResult<unknown>[]
+    try {
+      const firstPromise = assignCharacterPlacement(worldId, pc, campaignOneId, null, ownerAccount)
+
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(gated).toBe(true)
+
+      // Runs to completion -- including its own INSERT -- entirely while
+      // the first call's INSERT is still held open.
+      const secondPromise = assignCharacterPlacement(worldId, pc, campaignTwoId, null, ownerAccount)
+      await new Promise((resolve) => setTimeout(resolve, 150))
+
+      releaseInsert()
+      results = await Promise.allSettled([firstPromise, secondPromise])
+    } finally {
+      spy.mockRestore()
+    }
 
     const fulfilled = results.filter((r) => r.status === 'fulfilled')
     const rejected = results.filter((r) => r.status === 'rejected')
@@ -822,10 +971,329 @@ describe('Campaign archive/unarchive', () => {
 
     const { unarchiveCampaign } = await import('../../server/utils/campaigns')
     await unarchiveCampaign(worldId, campaign.id)
-    await archiveParty(worldId, campaign.id, party.id)
+    await archiveParty(worldId, campaign.id, party.id, ownerAccount)
     const pcForArchivedParty = await createEntity(worldId, 'pc', 'Target Archived Party PC', playerAAccount)
     await expect(assignCharacterPlacement(worldId, pcForArchivedParty, campaign.id, party.id, ownerAccount)).rejects.toMatchObject({ statusCode: 400 })
   })
+})
+
+// ===========================================================================
+// 7b. Lifecycle concurrency beyond competing INSERTs into the same entity.
+//
+// The partial unique index (see this file's own header) only proves "at
+// most one active placement row per character." It says nothing about
+// whether an archived Campaign/Party, a removed Campaign member, a removed
+// World member, or an ownership change can still leave behind an
+// EFFECTIVELY active placement when the validating read/write and the
+// cascade/archival race each other. Each test below either (a) fires the
+// two real operations concurrently via Promise.allSettled and asserts the
+// required invariant holds regardless of which one actually won the race
+// on this run (timing against a real Directus/Postgres instance is not
+// controllable from here), or (b) where the dangerous interleaving is rare
+// enough that relying on timing alone would make the test flaky, directly
+// constructs the exact stored state a lost race would produce (a row the
+// relevant cascade's own list-read never saw) and proves every read path
+// that matters -- not only the sheet-facing placement endpoint --
+// corrects it.
+// ===========================================================================
+describe('Lifecycle concurrency beyond competing INSERTs', () => {
+  let campaignId: string
+
+  beforeAll(async () => {
+    const { createCampaign, addCampaignMember } = await import('../../server/utils/campaigns')
+    const campaign = await createCampaign(worldId, { name: 'Concurrency Campaign' }, ownerAccount)
+    campaignId = campaign.id
+    createdCampaignIds.push(campaignId)
+    await addCampaignMember(worldId, campaignId, playerAAccount)
+    await addCampaignMember(worldId, campaignId, playerBAccount)
+  }, 30_000)
+
+  it('assignment racing Campaign archive never leaves an effective active placement in an archived Campaign', async () => {
+    const { createCampaign, addCampaignMember, archiveCampaign, getCampaignById } = await import('../../server/utils/campaigns')
+    const { assignCharacterPlacement, getEffectiveCharacterPlacement, listActivePlacementsForCampaign } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+
+    const campaign = await createCampaign(worldId, { name: 'Race: Assign vs Archive' }, ownerAccount)
+    createdCampaignIds.push(campaign.id)
+    await addCampaignMember(worldId, campaign.id, playerAAccount)
+
+    const pc = await createEntity(worldId, 'pc', 'Race Assign-vs-Archive PC', playerAAccount)
+
+    await Promise.allSettled([
+      assignCharacterPlacement(worldId, pc, campaign.id, null, ownerAccount),
+      archiveCampaign(worldId, campaign.id, ownerAccount)
+    ])
+
+    // Required outcome, regardless of which operation actually won: an
+    // archived Campaign never retains an effective active placement.
+    const effective = await getEffectiveCharacterPlacement(worldId, pc)
+    if (effective) {
+      const liveCampaign = await getCampaignById(worldId, effective.campaignId)
+      expect(liveCampaign.status).toBe('active')
+    }
+
+    const roster = await listActivePlacementsForCampaign(campaign.id)
+    const liveCampaign = await getCampaignById(worldId, campaign.id)
+    if (liveCampaign.status === 'archived') {
+      expect(roster).toHaveLength(0)
+    }
+  }, 30_000)
+
+  it('a stale placement left behind by a Campaign-archive race is corrected by every read path, not only the sheet endpoint', async () => {
+    const { createCampaign, addCampaignMember, archiveCampaign } = await import('../../server/utils/campaigns')
+    const { getEffectiveCharacterPlacement, listActivePlacementsForCampaign, getActivePlacementForEntity } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+
+    const campaign = await createCampaign(worldId, { name: 'Simulated Archive Race Leftover' }, ownerAccount)
+    createdCampaignIds.push(campaign.id)
+    await addCampaignMember(worldId, campaign.id, playerAAccount)
+    await archiveCampaign(worldId, campaign.id, ownerAccount)
+
+    // Two characters, each given a raw active placement row INSERTed
+    // directly (bypassing assignCharacterPlacement's own "not archived"
+    // check) -- simulating the exact state a race would leave: an INSERT
+    // that landed after archiveCampaign's own cascade had already read its
+    // "active placements in this Campaign" list, so this cascade
+    // invocation never saw -- and never ended -- either row.
+    const pcForDirectRead = await createEntity(worldId, 'pc', 'Archive Race Leftover - Direct Read', playerAAccount)
+    const pcForRoster = await createEntity(worldId, 'pc', 'Archive Race Leftover - Roster', playerAAccount)
+    const now = new Date().toISOString()
+    for (const pc of [pcForDirectRead, pcForRoster]) {
+      await admin('/items/character_campaign_placements', {
+        method: 'POST',
+        body: JSON.stringify({
+          entity_id: pc,
+          world_id: worldId,
+          campaign_id: campaign.id,
+          party_id: null,
+          status: 'active',
+          actor_account_id: ownerAccount,
+          started_at: now,
+          created_at: now,
+          updated_at: now
+        })
+      })
+    }
+
+    // The raw row really is there as stored data.
+    expect(await getActivePlacementForEntity(pcForDirectRead)).not.toBeNull()
+    expect(await getActivePlacementForEntity(pcForRoster)).not.toBeNull()
+
+    // Path 1: the single-character read (getEffectiveCharacterPlacement,
+    // what the sheet-facing endpoint calls) catches and ends it.
+    expect(await getEffectiveCharacterPlacement(worldId, pcForDirectRead)).toBeNull()
+    expect(await getActivePlacementForEntity(pcForDirectRead)).toBeNull()
+
+    // Path 2: the Campaign roster list, called WITHOUT ever calling
+    // getEffectiveCharacterPlacement for this second character first,
+    // independently catches and ends it too -- "checking only the
+    // sheet-facing placement endpoint is insufficient."
+    const roster = await listActivePlacementsForCampaign(campaign.id)
+    expect(roster.find((r) => r.entityId === String(pcForRoster))).toBeUndefined()
+    expect(await getActivePlacementForEntity(pcForRoster)).toBeNull()
+  })
+
+  it('assignment or a Party move racing that Party\'s archival never leaves an effective placement pointing at the archived Party', async () => {
+    const { createParty, archiveParty } = await import('../../server/utils/parties')
+    const { assignCharacterPlacement, getEffectiveCharacterPlacement } = await import('../../server/utils/character-campaign-placements')
+
+    const party = await createParty(worldId, campaignId, { name: 'Race: Assign vs Party Archive' })
+    createdPartyIds.push(party.id)
+
+    const pc = await createEntity(worldId, 'pc', 'Race Assign-vs-PartyArchive PC', playerAAccount)
+
+    await Promise.allSettled([
+      assignCharacterPlacement(worldId, pc, campaignId, party.id, ownerAccount),
+      archiveParty(worldId, campaignId, party.id, ownerAccount)
+    ])
+
+    const effective = await getEffectiveCharacterPlacement(worldId, pc)
+    // Either the character ended up Unpartied (partyId null), or still in
+    // some OTHER active Party -- never left pointing at the one that is
+    // now archived.
+    expect(effective?.partyId).not.toBe(party.id)
+  }, 30_000)
+
+  it('a stale party_id left behind by a Party-archive race is cleared (not the whole Campaign placement) by the sheet-facing read', async () => {
+    const { createParty, archiveParty } = await import('../../server/utils/parties')
+    const { assignCharacterPlacement, getEffectiveCharacterPlacement } = await import('../../server/utils/character-campaign-placements')
+
+    const party = await createParty(worldId, campaignId, { name: 'Simulated Party Archive Race Leftover' })
+    createdPartyIds.push(party.id)
+
+    const pc = await createEntity(worldId, 'pc', 'Party Archive Race Leftover PC', playerAAccount)
+    const { placement } = await assignCharacterPlacement(worldId, pc, campaignId, party.id, ownerAccount)
+
+    await archiveParty(worldId, campaignId, party.id, ownerAccount)
+
+    // Simulate the race directly: put party_id back as if a late write had
+    // landed after unpartyActivePlacementsForParty's own cascade already
+    // ran and cleared it the first time.
+    await admin(`/items/character_campaign_placements/${placement.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ party_id: party.id })
+    })
+
+    const effective = await getEffectiveCharacterPlacement(worldId, pc)
+    // The Campaign-level placement itself survives -- only the stale Party
+    // reference is corrected, exactly like a normal (non-racing) Party
+    // archival would have done.
+    expect(effective).not.toBeNull()
+    expect(effective?.campaignId).toBe(campaignId)
+    expect(effective?.partyId).toBeNull()
+  })
+
+  it('assignment racing Campaign-member removal never leaves an effective placement for the removed member\'s character', async () => {
+    const { addCampaignMember, removeCampaignMember, isActiveCampaignMember } = await import('../../server/utils/campaigns')
+    const { assignCharacterPlacement, getEffectiveCharacterPlacement } = await import('../../server/utils/character-campaign-placements')
+
+    const racerAccount = await createAccount('Race Member Removal')
+    const racerMembershipId = await createMembership(worldId, racerAccount, 'player')
+    await addCampaignMember(worldId, campaignId, racerAccount)
+
+    const pc = await createEntity(worldId, 'pc', 'Race Assign-vs-MemberRemoval PC', racerAccount)
+
+    await Promise.allSettled([
+      assignCharacterPlacement(worldId, pc, campaignId, null, ownerAccount),
+      removeCampaignMember(worldId, campaignId, racerAccount, ownerAccount)
+    ])
+
+    const effective = await getEffectiveCharacterPlacement(worldId, pc)
+    if (effective) {
+      expect(await isActiveCampaignMember(campaignId, racerAccount)).toBe(true)
+    }
+
+    createdMembershipIds.splice(createdMembershipIds.indexOf(racerMembershipId), 1)
+    await admin(`/items/world_memberships/${racerMembershipId}`, { method: 'DELETE' }).catch(() => {})
+  }, 30_000)
+
+  it('assignment racing World-membership removal never leaves an effective placement for the removed account', async () => {
+    const { addCampaignMember } = await import('../../server/utils/campaigns')
+    const { removeMember } = await import('../../server/utils/world-memberships')
+    const { assignCharacterPlacement, getEffectiveCharacterPlacement } = await import('../../server/utils/character-campaign-placements')
+
+    const racerAccount = await createAccount('Race World Removal')
+    const racerMembershipId = await createMembership(worldId, racerAccount, 'player')
+    await addCampaignMember(worldId, campaignId, racerAccount)
+
+    const pc = await createEntity(worldId, 'pc', 'Race Assign-vs-WorldRemoval PC', racerAccount)
+
+    const results = await Promise.allSettled([
+      assignCharacterPlacement(worldId, pc, campaignId, null, ownerAccount),
+      removeMember(worldId, racerAccount, ownerAccount)
+    ])
+
+    if (results[1].status === 'fulfilled') {
+      createdMembershipIds.splice(createdMembershipIds.indexOf(racerMembershipId), 1)
+    }
+
+    const effective = await getEffectiveCharacterPlacement(worldId, pc)
+    expect(effective).toBeNull()
+  }, 30_000)
+
+  it('assignment racing an ownership transfer away from the current owner never leaves an effective placement under the old owner', async () => {
+    const { assignCharacterOwner } = await import('../../server/utils/character-ownership')
+    const { assignCharacterPlacement, getEffectiveCharacterPlacement } = await import('../../server/utils/character-campaign-placements')
+
+    const pc = await createEntity(worldId, 'pc', 'Race Assign-vs-OwnerTransfer PC', playerAAccount)
+
+    await Promise.allSettled([
+      assignCharacterPlacement(worldId, pc, campaignId, null, ownerAccount),
+      assignCharacterOwner(worldId, pc, playerCAccount, ownerAccount)
+    ])
+
+    // playerC is deliberately not a member of campaignId (see the
+    // Ownership/World-membership cascades describe block's own fixture
+    // comment) -- so once the transfer lands, no effective placement in
+    // this Campaign may survive for this character, regardless of whether
+    // the assignment or the transfer ran "first".
+    const effective = await getEffectiveCharacterPlacement(worldId, pc)
+    if (effective) {
+      expect(effective.campaignId).not.toBe(campaignId)
+    }
+  }, 30_000)
+
+  it('assignment racing unassignment resolves to exactly one consistent outcome, never a dangling or double-active row', async () => {
+    const { assignCharacterPlacement, unassignCharacterPlacement, getActivePlacementForEntity } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+
+    const pc = await createEntity(worldId, 'pc', 'Race Assign-vs-Unassign PC', playerAAccount)
+    await assignCharacterPlacement(worldId, pc, campaignId, null, ownerAccount)
+
+    await Promise.allSettled([
+      unassignCharacterPlacement(worldId, pc, ownerAccount),
+      assignCharacterPlacement(worldId, pc, campaignId, null, ownerAccount)
+    ])
+
+    // Whichever ran last wins cleanly: either unplaced, or placed exactly
+    // once -- never two active rows (the partial unique index would have
+    // rejected that at the database level) and never left in a
+    // self-contradictory state.
+    const active = await getActivePlacementForEntity(pc)
+    if (active) {
+      expect(active.status).toBe('active')
+      expect(active.campaignId).toBe(campaignId)
+    }
+  }, 30_000)
+
+  it('stale cleanup racing a fresh valid placement only ever targets the specific stale row it evaluated', async () => {
+    const { createCampaign, addCampaignMember } = await import('../../server/utils/campaigns')
+    const { assignCharacterPlacement, getEffectiveCharacterPlacement, getActivePlacementForEntity } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+
+    // A second, separately-eligible Campaign the same owner can validly
+    // move this character into -- so the "fresh valid placement" really is
+    // a different active row (R2), not merely a no-op re-assert of the
+    // stale one (R1).
+    const otherCampaign = await createCampaign(worldId, { name: 'Stale Cleanup Race Target' }, ownerAccount)
+    createdCampaignIds.push(otherCampaign.id)
+    await addCampaignMember(worldId, otherCampaign.id, playerAAccount)
+
+    const pc = await createEntity(worldId, 'pc', 'Stale Cleanup Race PC', playerAAccount)
+    await assignCharacterPlacement(worldId, pc, campaignId, null, ownerAccount)
+    const staleRow = await getActivePlacementForEntity(pc)
+
+    // Make the existing placement (R1, in campaignId) stale: the owner is
+    // no longer a member of campaignId, but remains valid for otherCampaign.
+    const { removeCampaignMember } = await import('../../server/utils/campaigns')
+    await removeCampaignMember(worldId, campaignId, playerAAccount, ownerAccount)
+    // removeCampaignMember's own cascade already ends R1 for this owner --
+    // reconstruct the "cascade didn't run yet" race window the same way
+    // the other tests in this block do, by re-opening R1 as active again.
+    await admin(`/items/character_campaign_placements/${staleRow!.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'active', ended_reason: null, ended_at: null })
+    })
+    await addCampaignMember(worldId, campaignId, playerAAccount)
+    await removeCampaignMember(worldId, campaignId, playerAAccount, ownerAccount)
+    await admin(`/items/character_campaign_placements/${staleRow!.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'active', ended_reason: null, ended_at: null })
+    })
+
+    await Promise.all([
+      // Stale-cleanup contender: revalidates and ends R1 by its captured id.
+      getEffectiveCharacterPlacement(worldId, pc),
+      // Fresh-valid-placement contender: ends R1 (end-and-recreate, a
+      // DIFFERENT Campaign) and inserts R2 into otherCampaign.
+      assignCharacterPlacement(worldId, pc, otherCampaign.id, null, ownerAccount)
+    ])
+
+    const final = await getActivePlacementForEntity(pc)
+    expect(final).not.toBeNull()
+    // R2 (the fresh, valid placement) must still be active and in
+    // otherCampaign -- stale cleanup targeted only R1's own id (every end
+    // call in this module PATCHes `/items/.../${placement.id}`, the
+    // specific row it read, never "whatever is currently active for this
+    // entity"), so it cannot have clobbered R2 even though both
+    // contenders raced to end the SAME R1.
+    expect(final?.campaignId).toBe(otherCampaign.id)
+    expect(final?.id).not.toBe(staleRow!.id)
+  }, 30_000)
 })
 
 // ===========================================================================
@@ -901,4 +1369,213 @@ describe('Sheet-facing placement display and non-escalation', () => {
     // of never revealing that the record exists at all.
     await expect(requireCharacterReadById(playerAP, String(worldId), String(privatePcOwnedByB))).rejects.toMatchObject({ statusCode: 404 })
   })
+})
+
+// ===========================================================================
+// 9. Atomic placement/history persistence (character-campaign-placement-atomic.ts)
+//
+// Two specific correctness gaps closed in this pass:
+//   (a) recordPartyTransition used to write history AFTER the placement
+//       mutation had already committed, best-effort -- a forced failure
+//       there could leave a successful movement with permanently missing
+//       history. Fixed by making the mutation and its history row ONE
+//       Postgres transaction -- a forced failure now rolls back BOTH, so
+//       there is no longer any way to have one without the other.
+//   (b) getEffectiveCharacterPlacement's stale-Party-cleanup (and
+//       unpartyActivePlacementsForParty's cascade) used to PATCH party_id
+//       by row id with no re-check that the row's live state still
+//       matched what was read earlier -- a newer, valid write from a
+//       concurrent request could be silently clobbered. Fixed by a real
+//       row lock (`SELECT ... FOR UPDATE`) plus an in-transaction
+//       comparison against the caller's expected prior party_id before
+//       the conditional UPDATE runs.
+//
+// Uses the SAME "intercept Client.prototype.query, gate one specific
+// statement with a manually-released Promise" technique
+// world-invitation-atomic.integration.test.ts's own LOCKING PROOF section
+// already established, rather than bare Promise.all racing -- it proves
+// the exact demonstrated interleaving, not just "it usually works out."
+// ===========================================================================
+describe('Atomic placement/history persistence', () => {
+  // The shared pool (campaignPlacementTestPool, see this file's top-level
+  // beforeAll) is already active for every test by the time this section
+  // runs -- every placement write in this file goes through
+  // character-campaign-placement-atomic.ts now, not just this section.
+  let campaignId: string
+
+  beforeAll(async () => {
+    const { createCampaign, addCampaignMember } = await import('../../server/utils/campaigns')
+    const campaign = await createCampaign(worldId, { name: 'Atomic Persistence Campaign' }, ownerAccount)
+    campaignId = campaign.id
+    createdCampaignIds.push(campaignId)
+    await addCampaignMember(worldId, campaignId, playerAAccount)
+  }, 30_000)
+
+  it('a forced history-write failure during a Party move rolls back the move itself too -- no successful movement with missing history', async () => {
+    const { assignCharacterPlacement, getActivePlacementForEntity, listPartyHistoryForEntity } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+    const { createParty } = await import('../../server/utils/parties')
+
+    const party = await createParty(worldId, campaignId, { name: 'Forced History Failure Party' })
+    createdPartyIds.push(party.id)
+
+    const pc = await createEntity(worldId, 'pc', 'Forced History Failure PC', playerAAccount)
+    await assignCharacterPlacement(worldId, pc, campaignId, null, ownerAccount)
+    const before = await getActivePlacementForEntity(pc)
+    const historyBefore = await listPartyHistoryForEntity(pc)
+
+    // Force the history INSERT (and only it) to fail inside the SAME
+    // transaction movePartyAtomic uses for the party_id UPDATE -- proves
+    // the whole transaction, including the mutation, rolls back together.
+    const originalQuery = Client.prototype.query
+    const spy = vi.spyOn(Client.prototype, 'query').mockImplementation(function (this: unknown, ...args: unknown[]) {
+      const sql = String(args[0] ?? '')
+      if (sql.includes('INSERT INTO character_party_placement_history')) {
+        return Promise.reject(new Error('forced failure for test (h3) -- history write'))
+      }
+      return (originalQuery as (...a: unknown[]) => unknown).apply(this, args)
+    })
+
+    try {
+      await expect(assignCharacterPlacement(worldId, pc, campaignId, party.id, ownerAccount)).rejects.toMatchObject({ statusCode: 500 })
+    } finally {
+      spy.mockRestore()
+    }
+
+    // Nothing committed: the party_id mutation did NOT apply either.
+    const afterForcedFailure = await getActivePlacementForEntity(pc)
+    expect(afterForcedFailure?.partyId).toBe(before?.partyId ?? null)
+    const historyAfterForcedFailure = await listPartyHistoryForEntity(pc)
+    expect(historyAfterForcedFailure.length).toBe(historyBefore.length)
+
+    // Retrying the SAME logical move afterward (failure lifted) succeeds
+    // cleanly, with exactly ONE new history row -- no duplicate from the
+    // earlier, fully-rolled-back attempt.
+    const { placement } = await assignCharacterPlacement(worldId, pc, campaignId, party.id, ownerAccount)
+    expect(placement.partyId).toBe(party.id)
+    const historyAfterRetry = await listPartyHistoryForEntity(pc)
+    expect(historyAfterRetry.length).toBe(historyBefore.length + 1)
+    expect(historyAfterRetry[0].newPartyId).toBe(party.id)
+  }, 30_000)
+
+  it('a forced history-write failure on a brand-new placement insert leaves neither the placement nor any history row behind', async () => {
+    const { assignCharacterPlacement, getActivePlacementForEntity, listPartyHistoryForEntity } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+    const { createParty } = await import('../../server/utils/parties')
+
+    const party = await createParty(worldId, campaignId, { name: 'Forced Insert History Failure Party' })
+    createdPartyIds.push(party.id)
+
+    const pc = await createEntity(worldId, 'pc', 'Forced Insert History Failure PC', playerAAccount)
+
+    const originalQuery = Client.prototype.query
+    const spy = vi.spyOn(Client.prototype, 'query').mockImplementation(function (this: unknown, ...args: unknown[]) {
+      const sql = String(args[0] ?? '')
+      if (sql.includes('INSERT INTO character_party_placement_history')) {
+        return Promise.reject(new Error('forced failure for test (h3) -- history write on insert'))
+      }
+      return (originalQuery as (...a: unknown[]) => unknown).apply(this, args)
+    })
+
+    try {
+      await expect(assignCharacterPlacement(worldId, pc, campaignId, party.id, ownerAccount)).rejects.toMatchObject({ statusCode: 500 })
+    } finally {
+      spy.mockRestore()
+    }
+
+    expect(await getActivePlacementForEntity(pc)).toBeNull()
+    expect(await listPartyHistoryForEntity(pc)).toHaveLength(0)
+
+    // Retry succeeds cleanly once the failure is lifted.
+    const { placement } = await assignCharacterPlacement(worldId, pc, campaignId, party.id, ownerAccount)
+    expect(placement.partyId).toBe(party.id)
+    expect(await listPartyHistoryForEntity(pc)).toHaveLength(1)
+  }, 30_000)
+
+  it('stale cleanup paused mid-flight, racing a real move of the SAME row to a different active Party, never overwrites the newer assignment', async () => {
+    const { assignCharacterPlacement, getEffectiveCharacterPlacement, getActivePlacementForEntity } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+    const { createParty, archiveParty } = await import('../../server/utils/parties')
+
+    const stalePartyRef = await createParty(worldId, campaignId, { name: 'Interleaving Stale Party' })
+    createdPartyIds.push(stalePartyRef.id)
+    // A SECOND Party within the SAME Campaign -- the competing operation
+    // below must mutate party_id IN PLACE on the SAME placement row (a
+    // same-Campaign Party move), not end-and-recreate a different row
+    // (that race is already covered by the pre-existing "stale cleanup
+    // racing a fresh valid placement" replacement-row test above).
+    const activeParty = await createParty(worldId, campaignId, { name: 'Interleaving Active Party' })
+    createdPartyIds.push(activeParty.id)
+
+    const pc = await createEntity(worldId, 'pc', 'Stale Cleanup Interleaving PC', playerAAccount)
+    const { placement } = await assignCharacterPlacement(worldId, pc, campaignId, stalePartyRef.id, ownerAccount)
+
+    // Archive the Party through the real API (so the Party row itself is
+    // genuinely archived and getPartyById's own staleness check fires),
+    // then put party_id back as if the archival cascade had not reached
+    // this row yet -- the same "cascade didn't run yet" reconstruction
+    // technique the pre-existing Party-archive-race tests in this file
+    // already use, to make "cleanup reads an archived Party reference"
+    // deterministic rather than racing the real cascade for it.
+    await archiveParty(worldId, campaignId, stalePartyRef.id, ownerAccount)
+    await admin(`/items/character_campaign_placements/${placement.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ party_id: stalePartyRef.id })
+    })
+
+    // Gate the FIRST `SELECT ... FOR UPDATE` against THIS placement row
+    // (movePartyAtomic's row lock) so the competing, real move below can
+    // run and fully COMMIT before the stale-cleanup's own lock is even
+    // requested -- reproducing "cleanup reads an archived Party reference,
+    // another request moves the row to an active Party, cleanup resumes"
+    // deterministically.
+    let releaseLock!: () => void
+    const lockGate = new Promise<void>((resolve) => { releaseLock = resolve })
+    let gated = false
+
+    const originalQuery = Client.prototype.query
+    const spy = vi.spyOn(Client.prototype, 'query').mockImplementation(function (this: unknown, ...args: unknown[]) {
+      const sql = String(args[0] ?? '')
+      const params = (args[1] ?? []) as unknown[]
+      if (!gated && sql.includes('FOR UPDATE') && sql.includes('character_campaign_placements') && params[0] === placement.id) {
+        gated = true
+        return lockGate.then(() => (originalQuery as (...a: unknown[]) => unknown).apply(this, args))
+      }
+      return (originalQuery as (...a: unknown[]) => unknown).apply(this, args)
+    })
+
+    try {
+      const cleanupPromise = getEffectiveCharacterPlacement(worldId, pc)
+
+      // Give the gate time to actually engage before the competing move
+      // fires.
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(gated).toBe(true)
+
+      // From a separate, real request: move the SAME row to a DIFFERENT,
+      // currently-active Party within the SAME Campaign. This must fully
+      // commit before the stale-cleanup's own lock is released below.
+      const moveResult = await assignCharacterPlacement(worldId, pc, campaignId, activeParty.id, ownerAccount)
+      expect(moveResult.placement.partyId).toBe(activeParty.id)
+
+      releaseLock()
+      const cleanupResult = await cleanupPromise
+
+      // The newer, valid Party assignment survives untouched -- stale
+      // cleanup's conditional write found a mismatched party_id under its
+      // own lock and skipped, rather than blindly clearing it back to
+      // null.
+      const final = await getActivePlacementForEntity(pc)
+      expect(final?.id).toBe(placement.id)
+      expect(final?.partyId).toBe(activeParty.id)
+      // getEffectiveCharacterPlacement's own return value reports the
+      // CURRENT truth too, not its stale pre-move guess.
+      expect(cleanupResult?.partyId).toBe(activeParty.id)
+    } finally {
+      spy.mockRestore()
+    }
+  }, 30_000)
 })

@@ -8,6 +8,7 @@
 // already called requireCampaignManager.
 import { createError } from 'h3'
 import { directusServiceRequest } from './directus'
+import { asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
 import { getCampaignById } from './campaigns'
 
 export type PartyStatus = 'active' | 'archived'
@@ -27,7 +28,7 @@ export type PartyRecord = {
 const PARTIES_COLLECTION = 'parties'
 const PARTY_FIELDS = 'id,campaign_id,world_id,name,description,status,created_at,updated_at,archived_at'
 
-function normalizeParty(row: any): PartyRecord {
+function normalizeParty(row: DirectusRow | null | undefined): PartyRecord {
   return {
     id: String(row?.id ?? ''),
     campaignId: String(row?.campaign_id ?? ''),
@@ -35,9 +36,9 @@ function normalizeParty(row: any): PartyRecord {
     name: String(row?.name ?? ''),
     description: String(row?.description ?? ''),
     status: row?.status === 'archived' ? 'archived' : 'active',
-    createdAt: row?.created_at ?? null,
-    updatedAt: row?.updated_at ?? null,
-    archivedAt: row?.archived_at ?? null
+    createdAt: asStringOrNull(row?.created_at),
+    updatedAt: asStringOrNull(row?.updated_at),
+    archivedAt: asStringOrNull(row?.archived_at)
   }
 }
 
@@ -58,7 +59,7 @@ export async function createParty(
   }
 
   const now = new Date().toISOString()
-  const res: any = await directusServiceRequest(`/items/${PARTIES_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${PARTIES_COLLECTION}`, {
     method: 'POST',
     query: { fields: PARTY_FIELDS },
     body: {
@@ -70,7 +71,7 @@ export async function createParty(
       created_at: now,
       updated_at: now
     }
-  })
+  })) as DirectusItemResponse
 
   return normalizeParty(res?.data ?? {})
 }
@@ -78,7 +79,7 @@ export async function createParty(
 export async function listPartiesForCampaign(worldId: string | number, campaignId: string): Promise<PartyRecord[]> {
   const campaign = await getCampaignById(worldId, campaignId)
 
-  const res: any = await directusServiceRequest(`/items/${PARTIES_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${PARTIES_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: { campaign_id: { _eq: campaign.id } },
@@ -86,7 +87,7 @@ export async function listPartiesForCampaign(worldId: string | number, campaignI
       limit: -1,
       fields: PARTY_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   return (Array.isArray(res?.data) ? res.data : []).map(normalizeParty)
 }
@@ -94,10 +95,10 @@ export async function listPartiesForCampaign(worldId: string | number, campaignI
 export async function getPartyById(worldId: string | number, campaignId: string, partyId: string): Promise<PartyRecord> {
   const campaign = await getCampaignById(worldId, campaignId)
 
-  const res: any = await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${partyId}`, {
+  const res = (await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${partyId}`, {
     method: 'GET',
     query: { fields: PARTY_FIELDS }
-  }).catch(() => null)
+  }).catch(() => null)) as DirectusItemResponse | null
 
   const row = res?.data ?? null
   if (!row || String(row.campaign_id) !== String(campaign.id)) {
@@ -127,11 +128,11 @@ export async function updateParty(
     body.description = cleanText(input.description)
   }
 
-  const res: any = await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${party.id}`, {
+  const res = (await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${party.id}`, {
     method: 'PATCH',
     query: { fields: PARTY_FIELDS },
     body
-  })
+  })) as DirectusItemResponse
 
   return normalizeParty(res?.data ?? { ...party, ...input })
 }
@@ -141,21 +142,26 @@ export async function updateParty(
 // the Campaign's unpartied roster." Their Campaign-level placement is
 // NEVER ended by this; only party_id is cleared (character-campaign-
 // placements.ts's own unpartyActivePlacementsForParty).
-export async function archiveParty(worldId: string | number, campaignId: string, partyId: string): Promise<PartyRecord> {
+export async function archiveParty(
+  worldId: string | number,
+  campaignId: string,
+  partyId: string,
+  actorAccountId: string
+): Promise<PartyRecord> {
   const party = await getPartyById(worldId, campaignId, partyId)
   if (party.status === 'archived') {
     return party
   }
 
   const now = new Date().toISOString()
-  const res: any = await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${party.id}`, {
+  const res = (await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${party.id}`, {
     method: 'PATCH',
     query: { fields: PARTY_FIELDS },
     body: { status: 'archived', archived_at: now, updated_at: now }
-  })
+  })) as DirectusItemResponse
 
   const { unpartyActivePlacementsForParty } = await import('./character-campaign-placements')
-  await unpartyActivePlacementsForParty(party.id)
+  await unpartyActivePlacementsForParty(party.id, actorAccountId)
 
   return normalizeParty(res?.data ?? { ...party, status: 'archived', archivedAt: now })
 }
@@ -170,11 +176,11 @@ export async function unarchiveParty(worldId: string | number, campaignId: strin
   }
 
   const now = new Date().toISOString()
-  const res: any = await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${party.id}`, {
+  const res = (await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${party.id}`, {
     method: 'PATCH',
     query: { fields: PARTY_FIELDS },
     body: { status: 'active', archived_at: null, updated_at: now }
-  })
+  })) as DirectusItemResponse
 
   return normalizeParty(res?.data ?? { ...party, status: 'active', archivedAt: null })
 }

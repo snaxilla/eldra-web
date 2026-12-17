@@ -14,6 +14,6 @@ export default defineEventHandler(async (event) => {
   const principal = event.context.principal ?? null
   requireCampaignManager(principal, worldId)
 
-  const party = await archiveParty(worldId, campaignId, partyId)
+  const party = await archiveParty(worldId, campaignId, partyId, principal!.accountId)
   return { party }
 })

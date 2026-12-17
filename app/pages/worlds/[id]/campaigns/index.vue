@@ -9,14 +9,22 @@ const route = useRoute()
 const router = useRouter()
 const worldId = computed(() => String(route.params.id || ''))
 
+type CampaignListItem = {
+  id: string
+  name: string
+  description: string
+  status: 'active' | 'archived'
+}
+
 const { data: world } = await useFetch(() => `/api/worlds/${worldId.value}`)
 const canManage = computed(() => canManageWorldCampaigns(world.value?.capabilities))
 
-const { data, pending, refresh } = await useFetch(() => `/api/worlds/${worldId.value}/campaigns`, {
-  default: () => ({ campaigns: [], isManager: false })
-})
+const { data, pending, refresh } = await useFetch<{ campaigns: CampaignListItem[]; isManager: boolean }>(
+  () => `/api/worlds/${worldId.value}/campaigns`,
+  { default: () => ({ campaigns: [], isManager: false }) }
+)
 
-const campaigns = computed(() => (Array.isArray((data.value as any)?.campaigns) ? (data.value as any).campaigns : []))
+const campaigns = computed(() => data.value?.campaigns ?? [])
 
 const showCreateForm = ref(false)
 const creating = ref(false)
@@ -25,6 +33,11 @@ const form = reactive({ name: '', description: '' })
 
 function cleanText(value: unknown): string {
   return String(value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function extractErrorMessage(error: unknown, fallback: string): string {
+  const err = error as { data?: { statusMessage?: string; message?: string } } | null
+  return err?.data?.statusMessage || err?.data?.message || fallback
 }
 
 async function createCampaign() {
@@ -39,7 +52,7 @@ async function createCampaign() {
 
   creating.value = true
   try {
-    const res: any = await $fetch(`/api/worlds/${worldId.value}/campaigns`, {
+    const res = await $fetch<{ campaign: { id: string } }>(`/api/worlds/${worldId.value}/campaigns`, {
       method: 'POST',
       body: { name, description: form.description }
     })
@@ -52,8 +65,8 @@ async function createCampaign() {
     if (res?.campaign?.id) {
       await router.push(`/worlds/${worldId.value}/campaigns/${res.campaign.id}`)
     }
-  } catch (error: any) {
-    createError.value = error?.data?.statusMessage || error?.data?.message || error?.message || 'Could not create Campaign.'
+  } catch (error) {
+    createError.value = extractErrorMessage(error, 'Could not create Campaign.')
   } finally {
     creating.value = false
   }

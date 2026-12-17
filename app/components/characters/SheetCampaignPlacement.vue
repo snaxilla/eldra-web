@@ -12,12 +12,19 @@ const props = defineProps<{
   characterId: string
 }>()
 
-const { data } = await useFetch(
+type CampaignPlacementDisplay = {
+  campaignId: string
+  partyId: string | null
+  campaignName: string
+  partyName: string | null
+} | null
+
+const { data } = await useFetch<{ placement: CampaignPlacementDisplay }>(
   () => `/api/worlds/${props.worldId}/characters/${props.characterId}/campaign-placement`,
   { default: () => ({ placement: null }) }
 )
 
-const placement = computed(() => (data.value as any)?.placement ?? null)
+const placement = computed(() => data.value?.placement ?? null)
 </script>
 
 <template>

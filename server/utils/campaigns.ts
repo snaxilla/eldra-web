@@ -20,6 +20,7 @@
 // route) and "is this request internally consistent" (the util).
 import { createError } from 'h3'
 import { directusServiceRequest } from './directus'
+import { asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
 import { getAccountById } from './eldra-accounts'
 import { membershipExists, resolveDisplayNames } from './world-memberships'
 
@@ -57,7 +58,7 @@ const CAMPAIGN_MEMBERSHIPS_COLLECTION = 'campaign_memberships'
 const CAMPAIGN_FIELDS = 'id,world_id,name,description,status,created_by_account_id,created_at,updated_at,archived_at'
 const CAMPAIGN_MEMBERSHIP_FIELDS = 'id,campaign_id,world_id,account_id,status,joined_at,removed_at'
 
-function normalizeCampaign(row: any): CampaignRecord {
+function normalizeCampaign(row: DirectusRow | null | undefined): CampaignRecord {
   return {
     id: String(row?.id ?? ''),
     worldId: String(row?.world_id ?? ''),
@@ -65,21 +66,21 @@ function normalizeCampaign(row: any): CampaignRecord {
     description: String(row?.description ?? ''),
     status: row?.status === 'archived' ? 'archived' : 'active',
     createdByAccountId: row?.created_by_account_id ? String(row.created_by_account_id) : null,
-    createdAt: row?.created_at ?? null,
-    updatedAt: row?.updated_at ?? null,
-    archivedAt: row?.archived_at ?? null
+    createdAt: asStringOrNull(row?.created_at),
+    updatedAt: asStringOrNull(row?.updated_at),
+    archivedAt: asStringOrNull(row?.archived_at)
   }
 }
 
-function normalizeCampaignMembership(row: any): CampaignMembershipRecord {
+function normalizeCampaignMembership(row: DirectusRow | null | undefined): CampaignMembershipRecord {
   return {
     id: String(row?.id ?? ''),
     campaignId: String(row?.campaign_id ?? ''),
     worldId: String(row?.world_id ?? ''),
     accountId: String(row?.account_id ?? ''),
     status: row?.status === 'removed' ? 'removed' : 'active',
-    joinedAt: row?.joined_at ?? null,
-    removedAt: row?.removed_at ?? null
+    joinedAt: asStringOrNull(row?.joined_at),
+    removedAt: asStringOrNull(row?.removed_at)
   }
 }
 
@@ -98,7 +99,7 @@ export async function createCampaign(
   }
 
   const now = new Date().toISOString()
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}`, {
     method: 'POST',
     query: { fields: CAMPAIGN_FIELDS },
     body: {
@@ -110,13 +111,13 @@ export async function createCampaign(
       created_at: now,
       updated_at: now
     }
-  })
+  })) as DirectusItemResponse
 
   return normalizeCampaign(res?.data ?? {})
 }
 
 export async function listCampaignsForWorld(worldId: string | number): Promise<CampaignRecord[]> {
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: { world_id: { _eq: Number(worldId) } },
@@ -124,7 +125,7 @@ export async function listCampaignsForWorld(worldId: string | number): Promise<C
       limit: -1,
       fields: CAMPAIGN_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   return (Array.isArray(res?.data) ? res.data : []).map(normalizeCampaign)
 }
@@ -138,7 +139,7 @@ export async function listActiveCampaignMembershipsForAccount(
   worldId: string | number,
   accountId: string
 ): Promise<CampaignMembershipRecord[]> {
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGN_MEMBERSHIPS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGN_MEMBERSHIPS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: {
@@ -151,16 +152,16 @@ export async function listActiveCampaignMembershipsForAccount(
       limit: -1,
       fields: CAMPAIGN_MEMBERSHIP_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   return (Array.isArray(res?.data) ? res.data : []).map(normalizeCampaignMembership)
 }
 
 export async function getCampaignById(worldId: string | number, campaignId: string): Promise<CampaignRecord> {
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaignId}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaignId}`, {
     method: 'GET',
     query: { fields: CAMPAIGN_FIELDS }
-  }).catch(() => null)
+  }).catch(() => null)) as DirectusItemResponse | null
 
   const row = res?.data ?? null
   if (!row || String(row.world_id) !== String(worldId)) {
@@ -174,7 +175,7 @@ export async function getActiveCampaignMembership(
   campaignId: string,
   accountId: string
 ): Promise<CampaignMembershipRecord | null> {
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGN_MEMBERSHIPS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGN_MEMBERSHIPS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: {
@@ -187,10 +188,10 @@ export async function getActiveCampaignMembership(
       limit: 1,
       fields: CAMPAIGN_MEMBERSHIP_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
-  const row = Array.isArray(res?.data) ? res.data[0] : null
-  return row ? normalizeCampaignMembership(row) : null
+  const rows = Array.isArray(res?.data) ? res.data : []
+  return rows[0] ? normalizeCampaignMembership(rows[0]) : null
 }
 
 // Whether `accountId` may read `campaign` as an ordinary (non-manager)
@@ -220,11 +221,11 @@ export async function updateCampaign(
     body.description = cleanText(input.description)
   }
 
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaign.id}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaign.id}`, {
     method: 'PATCH',
     query: { fields: CAMPAIGN_FIELDS },
     body
-  })
+  })) as DirectusItemResponse
 
   return normalizeCampaign(res?.data ?? { ...campaign, ...input })
 }
@@ -240,11 +241,11 @@ export async function archiveCampaign(
   }
 
   const now = new Date().toISOString()
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaign.id}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaign.id}`, {
     method: 'PATCH',
     query: { fields: CAMPAIGN_FIELDS },
     body: { status: 'archived', archived_at: now, updated_at: now }
-  })
+  })) as DirectusItemResponse
 
   // Release every character from active placement in this Campaign --
   // "Archiving a Campaign releases its characters from active placement
@@ -269,17 +270,17 @@ export async function unarchiveCampaign(worldId: string | number, campaignId: st
   }
 
   const now = new Date().toISOString()
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaign.id}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaign.id}`, {
     method: 'PATCH',
     query: { fields: CAMPAIGN_FIELDS },
     body: { status: 'active', archived_at: null, updated_at: now }
-  })
+  })) as DirectusItemResponse
 
   return normalizeCampaign(res?.data ?? { ...campaign, status: 'active', archivedAt: null })
 }
 
 export async function listCampaignMembers(campaignId: string, worldId: string | number): Promise<CampaignMemberSummary[]> {
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGN_MEMBERSHIPS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGN_MEMBERSHIPS_COLLECTION}`, {
     method: 'GET',
     query: {
       filter: {
@@ -289,7 +290,7 @@ export async function listCampaignMembers(campaignId: string, worldId: string | 
       limit: -1,
       fields: CAMPAIGN_MEMBERSHIP_FIELDS
     }
-  })
+  })) as DirectusListResponse
 
   const memberships: CampaignMembershipRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizeCampaignMembership)
   const displayNames = await resolveDisplayNames(memberships.map((m) => m.accountId))
@@ -332,7 +333,7 @@ export async function addCampaignMember(
   }
 
   const now = new Date().toISOString()
-  const res: any = await directusServiceRequest(`/items/${CAMPAIGN_MEMBERSHIPS_COLLECTION}`, {
+  const res = (await directusServiceRequest(`/items/${CAMPAIGN_MEMBERSHIPS_COLLECTION}`, {
     method: 'POST',
     query: { fields: CAMPAIGN_MEMBERSHIP_FIELDS },
     body: {
@@ -344,7 +345,7 @@ export async function addCampaignMember(
       created_at: now,
       updated_at: now
     }
-  })
+  })) as DirectusItemResponse
 
   return normalizeCampaignMembership(res?.data ?? {})
 }

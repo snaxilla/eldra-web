@@ -95,6 +95,7 @@ const CAMPAIGNS = 'campaigns'
 const CAMPAIGN_MEMBERSHIPS = 'campaign_memberships'
 const PARTIES = 'parties'
 const CHARACTER_CAMPAIGN_PLACEMENTS = 'character_campaign_placements'
+const CHARACTER_PARTY_PLACEMENT_HISTORY = 'character_party_placement_history'
 
 if (!DIRECTUS_TOKEN) {
   console.error('Missing Directus token for schema migration.')
@@ -488,6 +489,73 @@ async function createSchema() {
   await ensureField(CHARACTER_CAMPAIGN_PLACEMENTS, timestampField(CHARACTER_CAMPAIGN_PLACEMENTS, 'ended_at', { required: false }))
   await ensureField(CHARACTER_CAMPAIGN_PLACEMENTS, timestampField(CHARACTER_CAMPAIGN_PLACEMENTS, 'created_at', { required: true }))
   await ensureField(CHARACTER_CAMPAIGN_PLACEMENTS, timestampField(CHARACTER_CAMPAIGN_PLACEMENTS, 'updated_at', { required: true }))
+
+  // ---------------------------------------------------------------------
+  // character_party_placement_history
+  // ---------------------------------------------------------------------
+  // Append-only event log for PARTY-level transitions -- added after the
+  // first cut of this feature shipped with no audit trail for Party moves
+  // (character_campaign_placements.party_id is mutable in place, by
+  // design, for the CURRENT value; nothing recorded what it used to be).
+  // This collection is the "smallest coherent" fix: one row per observed
+  // party_id CHANGE (never written when the before/after value is
+  // unchanged, which is what makes a duplicate/retried request a no-op
+  // here rather than a second misleading row), covering: entering a Party
+  // (previous_party_id null), moving between Parties, explicitly leaving
+  // to Unpartied, a Party being archived out from under its members, and
+  // a Campaign-level placement ending while the character was in a Party
+  // (also a "leaving" event). Pure history -- the CURRENT party is always
+  // character_campaign_placements.party_id; nothing reads this collection
+  // to decide current state. See server/utils/character-campaign-placements.ts,
+  // the only writer.
+  await ensureCollection(CHARACTER_PARTY_PLACEMENT_HISTORY, {
+    icon: 'history',
+    note: 'Append-only log of Party-level transitions (entering/moving/leaving a Party), separate from the live party_id on character_campaign_placements. See server/utils/character-campaign-placements.ts, the only writer.',
+    displayTemplate: 'entity {{entity_id}} — {{previous_party_id}} -> {{new_party_id}} ({{reason}})'
+  })
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, integerField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'entity_id', {
+    required: true,
+    note: 'entities.id -- the character this transition happened to.'
+  }))
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, integerField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'world_id', {
+    required: true,
+    note: 'worlds.id, denormalized.'
+  }))
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, uuidField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'campaign_id', {
+    required: true,
+    note: 'campaigns.id -- the Campaign this transition happened within.'
+  }))
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, uuidField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'placement_id', {
+    required: true,
+    note: 'character_campaign_placements.id -- the Campaign-assignment span this transition happened within.'
+  }))
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, uuidField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'previous_party_id', {
+    required: false,
+    note: 'parties.id the character was in immediately before this transition, or null if they were unpartied (including a brand-new placement).'
+  }))
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, uuidField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'new_party_id', {
+    required: false,
+    note: 'parties.id the character moved into, or null if they left to Unpartied (including their Campaign placement ending entirely).'
+  }))
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, uuidField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'actor_account_id', {
+    required: true,
+    note: 'eldra_accounts.id of whoever caused this transition (a direct move, or the Account performing a cascading action -- e.g. archiving the Party).'
+  }))
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, stringField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'reason', {
+    required: true,
+    maxLength: 64,
+    note: "Diagnostic only, not validated against a fixed enum: e.g. 'assigned', 'moved_party', 'unpartied', 'party_archived', plus every character_campaign_placements ended_reason ('moved', 'unassigned', 'campaign_archived', 'member_removed', 'ownership_transferred', 'stale_revalidation') when the ended span had a Party."
+  }))
+
+  await ensureField(CHARACTER_PARTY_PLACEMENT_HISTORY, timestampField(CHARACTER_PARTY_PLACEMENT_HISTORY, 'created_at', { required: true }))
 
   console.log('Campaigns & Parties schema is ready.')
 }

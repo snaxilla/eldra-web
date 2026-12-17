@@ -64,8 +64,48 @@
 // Any environment running Campaigns & Parties (including local dev) must
 // provision this role and set this env var before placement writes will
 // succeed -- see this feature's deployment note for the exact command.
+//
+// ---------------------------------------------------------------------------
+// READS LIVE HERE TOO -- PRODUCTION CACHE-COHERENCY FIX (2026-12-17)
+// ---------------------------------------------------------------------------
+// Directus 11.12.0's response cache (CACHE_ENABLED=true, CACHE_STORE=redis,
+// CACHE_AUTO_PURGE=true in production) invalidates ONLY as a side effect of
+// `ItemsService` create/update/delete calls (same finding
+// character-resource-atomic.ts's own header documents for a different
+// table). The write functions above go straight to Postgres and never touch
+// `ItemsService`, so they never trigger that invalidation -- confirmed by
+// direct reproduction against a disposable Directus instance with matching
+// cache config: prime a `GET /items/character_campaign_placements?filter=...`
+// response, write the SAME row via this module's raw SQL, repeat the EXACT
+// same GET -- it kept returning the pre-write cached response indefinitely,
+// while a never-before-asked query against the identical row returned the
+// fresh data correctly. This matches production evidence exactly (a roster
+// staying empty/"0 placed" after a confirmed-committed assignment/move,
+// until an unrelated Directus write anywhere eventually triggered
+// CACHE_AUTO_PURGE's blanket cache.clear() and the stale response finally
+// fell out of cache).
+//
+// The fix mirrors `readCharacterResourcesAtomic`'s own precedent in
+// character-resource-atomic.ts: make the READ path for these two tables
+// exactly as Directus-independent as the WRITE path already is.
+// `character-campaign-placements.ts`'s own read functions
+// (getActivePlacementForEntity, listPlacementHistoryForEntity,
+// listActivePlacementsForCampaign, the active-placement listing inside
+// endActivePlacementsForCampaign/endActivePlacementsForOwnerInCampaign/
+// unpartyActivePlacementsForParty, listPartyHistoryForEntity,
+// listPartyHistoryForCampaign) are retargeted onto the six `read*Atomic`
+// functions below instead of `directusServiceRequest` GETs. No other table
+// this feature touches (`entities`, `campaigns`, `parties`,
+// `campaign_memberships`) is affected -- those are written through ordinary
+// Directus REST calls that DO trigger `ItemsService`'s own cache
+// invalidation, so their existing `directusServiceRequest` reads stay
+// exactly as they were. Scoped entirely to this persistence adapter, per
+// this table's own "backend-specific handling stays inside the persistence
+// adapter" requirement -- nothing in `character-campaign-placements.ts`,
+// the API routes, or any Vue component needed to change to pick this up.
 import { Pool, type PoolConfig } from 'pg'
 import { randomUUID } from 'node:crypto'
+import type { DirectusRow } from './directus-row'
 
 export type PlacementFailureReason = 'not-found' | 'conflict' | 'persistence-unconfigured' | 'persistence-failure'
 
@@ -127,8 +167,21 @@ function getPool(): Pool {
 
 class ConfigurationError extends Error {}
 
-function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error && typeof error === 'object' && (error as { code?: string }).code === '23505')
+// Named constant, not a bare string literal at the call site, so the ONE
+// unique index this module's INSERT can legitimately collide with
+// (create-campaign-placement-unique-index.mjs) is the only thing ever
+// mapped to the "another request just placed this character" conflict.
+// A bare `code === '23505'` check would also catch the PRIMARY KEY
+// constraint (an id collision, which should never happen and is a real
+// bug if it does) or any future unique constraint added to this table --
+// mislabeling either of those as "placed concurrently" would hide a real
+// defect behind a misleading, swallowed 409.
+const ACTIVE_PLACEMENT_UNIQUE_INDEX = 'uq_character_campaign_placements_active_entity'
+
+function isActivePlacementUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const pgError = error as { code?: string; constraint?: string }
+  return pgError.code === '23505' && pgError.constraint === ACTIVE_PLACEMENT_UNIQUE_INDEX
 }
 
 async function withPersistenceFailureHandling<T>(
@@ -246,7 +299,7 @@ export async function insertPlacementAtomic(input: {
         }
       } catch (txError) {
         await client.query('ROLLBACK').catch(() => {})
-        if (isUniqueViolation(txError)) {
+        if (isActivePlacementUniqueViolation(txError)) {
           return {
             ok: false as const,
             reason: 'conflict' as const,
@@ -414,6 +467,81 @@ export async function endPlacementAtomic(input: {
   })
 
   return result
+}
+
+// ---------------------------------------------------------------------------
+// Authoritative reads -- see "READS LIVE HERE TOO" above. Each queries
+// Postgres directly (through the SAME pool/role the writes above use,
+// which also needs SELECT on `character_party_placement_history` now --
+// see create-eldra-campaign-placement-writer-role.mjs) and returns plain
+// snake_case-keyed rows, matching Directus's own REST response shape, so
+// character-campaign-placements.ts's existing normalizePlacement/
+// normalizePartyHistory can consume either source unchanged. None of
+// these catch a configuration/query failure -- a broken read must fail
+// loudly (propagate), never silently return stale or empty data, which is
+// exactly the failure mode this fix exists to close.
+export async function readActivePlacementForEntityAtomic(entityId: number): Promise<DirectusRow | null> {
+  const result = await getPool().query(
+    `SELECT id, entity_id, world_id, campaign_id, party_id, status, ended_reason, actor_account_id, ended_by_account_id, started_at, ended_at
+       FROM character_campaign_placements
+      WHERE entity_id = $1 AND status = 'active'
+      LIMIT 1`,
+    [entityId]
+  )
+  return result.rows[0] ?? null
+}
+
+export async function readPlacementHistoryForEntityAtomic(entityId: number): Promise<DirectusRow[]> {
+  const result = await getPool().query(
+    `SELECT id, entity_id, world_id, campaign_id, party_id, status, ended_reason, actor_account_id, ended_by_account_id, started_at, ended_at
+       FROM character_campaign_placements
+      WHERE entity_id = $1
+      ORDER BY started_at DESC`,
+    [entityId]
+  )
+  return result.rows
+}
+
+export async function readActivePlacementsForCampaignAtomic(campaignId: string): Promise<DirectusRow[]> {
+  const result = await getPool().query(
+    `SELECT id, entity_id, world_id, campaign_id, party_id, status, ended_reason, actor_account_id, ended_by_account_id, started_at, ended_at
+       FROM character_campaign_placements
+      WHERE campaign_id = $1 AND status = 'active'`,
+    [campaignId]
+  )
+  return result.rows
+}
+
+export async function readActivePlacementsForPartyAtomic(partyId: string): Promise<DirectusRow[]> {
+  const result = await getPool().query(
+    `SELECT id, entity_id, world_id, campaign_id, party_id, status, ended_reason, actor_account_id, ended_by_account_id, started_at, ended_at
+       FROM character_campaign_placements
+      WHERE party_id = $1 AND status = 'active'`,
+    [partyId]
+  )
+  return result.rows
+}
+
+export async function readPartyHistoryForEntityAtomic(entityId: number): Promise<DirectusRow[]> {
+  const result = await getPool().query(
+    `SELECT id, entity_id, world_id, campaign_id, placement_id, previous_party_id, new_party_id, actor_account_id, reason, created_at
+       FROM character_party_placement_history
+      WHERE entity_id = $1
+      ORDER BY created_at DESC`,
+    [entityId]
+  )
+  return result.rows
+}
+
+export async function readPartyHistoryForCampaignAtomic(campaignId: string): Promise<DirectusRow[]> {
+  const result = await getPool().query(
+    `SELECT id, entity_id, world_id, campaign_id, placement_id, previous_party_id, new_party_id, actor_account_id, reason, created_at
+       FROM character_party_placement_history
+      WHERE campaign_id = $1
+      ORDER BY created_at DESC`,
+    [campaignId]
+  )
+  return result.rows
 }
 
 // Test-only: allows the integration suite to point this module at a

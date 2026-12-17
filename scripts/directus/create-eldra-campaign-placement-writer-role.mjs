@@ -15,7 +15,7 @@
 //   GRANT USAGE ON SCHEMA public TO eldra_campaign_placement_writer;
 //   GRANT SELECT, INSERT, UPDATE ON character_campaign_placements
 //     TO eldra_campaign_placement_writer;
-//   GRANT INSERT ON character_party_placement_history
+//   GRANT SELECT, INSERT ON character_party_placement_history
 //     TO eldra_campaign_placement_writer;
 //
 // character_campaign_placements: this role owns every write to this table
@@ -26,11 +26,15 @@
 // eldra_recovery_writer's narrower column-scoped grant on the
 // NOT-fully-owned eldra_accounts).
 //
-// character_party_placement_history: INSERT only, no SELECT/UPDATE/DELETE
-// -- it is an append-only audit log; nothing in this role's own atomic
-// transactions ever reads it back (reads go through Directus's REST API,
-// same as every other history/list read in this feature), and nothing ever
-// updates or deletes a row once written.
+// character_party_placement_history: INSERT (append-only audit log, never
+// updated/deleted once written) plus, as of the 2026-12-17 cache-coherency
+// fix, SELECT too -- character-campaign-placement-atomic.ts's own
+// readPartyHistoryForEntityAtomic/readPartyHistoryForCampaignAtomic read
+// this table directly via this same role/pool, replacing the Directus REST
+// reads that were vulnerable to Directus's own response cache never being
+// invalidated by this module's raw-SQL writes (see that module's "READS
+// LIVE HERE TOO" header comment for the full root-cause writeup). Still no
+// UPDATE/DELETE -- nothing ever mutates a written history row.
 //
 // NO PRIVILEGE ON ANY OTHER TABLE. campaigns, parties,
 // campaign_memberships, entities, and every Directus-internal table stay
@@ -72,7 +76,7 @@ const DRY_RUN_STATEMENTS = [
   `GRANT CONNECT ON DATABASE <database> TO ${ROLE_NAME};`,
   `GRANT USAGE ON SCHEMA public TO ${ROLE_NAME};`,
   `GRANT SELECT, INSERT, UPDATE ON character_campaign_placements TO ${ROLE_NAME};`,
-  `GRANT INSERT ON character_party_placement_history TO ${ROLE_NAME};`
+  `GRANT SELECT, INSERT ON character_party_placement_history TO ${ROLE_NAME};`
 ]
 
 console.log(`Provisioning: least-privilege role '${ROLE_NAME}' for character-campaign-placement-atomic.ts`)
@@ -127,7 +131,7 @@ try {
   await client.query(`GRANT CONNECT ON DATABASE ${quoteIdent(databaseName)} TO ${ROLE_NAME}`)
   await client.query(`GRANT USAGE ON SCHEMA public TO ${ROLE_NAME}`)
   await client.query(`GRANT SELECT, INSERT, UPDATE ON character_campaign_placements TO ${ROLE_NAME}`)
-  await client.query(`GRANT INSERT ON character_party_placement_history TO ${ROLE_NAME}`)
+  await client.query(`GRANT SELECT, INSERT ON character_party_placement_history TO ${ROLE_NAME}`)
 
   console.log('Grants applied (idempotent -- safe to re-run).')
   console.log('')

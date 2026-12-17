@@ -11,6 +11,10 @@ touching anything in `server/utils/character-campaign-placements.ts`,
 - Commit: `a484dda` — `feat(campaigns): harden placement/history atomicity and finish Party movement
   history` (this machine's `main`). Parent: `fe13b1d` (`feat(campaigns): add Campaigns & Parties
   foundation`), which is already on `origin/main` — `a484dda` is one commit ahead, unpushed.
+- **Follow-up commit, same day**: the cache-coherency fix described below (read-path retargeting onto
+  `character-campaign-placement-atomic.ts`, the `character_party_placement_history` `SELECT` grant,
+  and new "Read-path cache coherency" regression tests) — see this doc's own "Follow-up, same day"
+  section below for the full writeup, and `git log` for the exact hash on top of `a484dda`.
 - All unrelated working-tree changes present before this pass (scene-graph docs, the authored-dice
   renderer work, the media-world-scope backfill script, etc.) were deliberately left uncommitted and
   untouched — check `git status` before assuming this commit's file list is the whole working tree.
@@ -46,6 +50,36 @@ trusting a caller-supplied snapshot. All five write call sites in `character-cam
 Verified on disposable Directus + Postgres: 48/48 `campaigns-and-parties.integration.test.ts` tests
 (including 3 new atomic/forced-failure/controlled-interleaving tests) and the full 35-test ownership
 suite pass deterministically across repeated runs; lint/typecheck clean on every touched file.
+
+### Follow-up, same day: READS retargeted too (production cache-coherency fix)
+
+A second, separately-discovered defect: Directus's own GET-response cache (`CACHE_ENABLED=true`,
+`CACHE_AUTO_PURGE=true` in production) invalidates only as a side effect of its `ItemsService`
+create/update/delete calls — this feature's raw-SQL writes above never touch `ItemsService`, so they
+never trigger that invalidation. A previously-cached `GET /items/character_campaign_placements` (or
+`character_party_placement_history`) query could return stale data indefinitely after a genuinely
+committed write, until some *unrelated* Directus write anywhere triggered a blanket cache clear.
+Confirmed in production (a committed assignment/move leaving the roster reading "0 placed") and
+reproduced directly against a disposable instance with matching cache config.
+
+Fix: `character-campaign-placement-atomic.ts` gained six more functions —
+`readActivePlacementForEntityAtomic`, `readPlacementHistoryForEntityAtomic`,
+`readActivePlacementsForCampaignAtomic`, `readActivePlacementsForPartyAtomic`,
+`readPartyHistoryForEntityAtomic`, `readPartyHistoryForCampaignAtomic` — and every read of these two
+tables in `character-campaign-placements.ts` (`getActivePlacementForEntity`,
+`listPlacementHistoryForEntity`, `listActivePlacementsForCampaign`, both end-cascades,
+`unpartyActivePlacementsForParty`, `listPartyHistoryForEntity`, `listPartyHistoryForCampaign`) is
+retargeted onto them — mirroring `character-resource-atomic.ts`'s own `readCharacterResourcesAtomic`
+precedent for the identical bug class. Every OTHER table this feature touches (`entities`, `campaigns`,
+`parties`, `campaign_memberships`) still reads through ordinary `directusServiceRequest`, unchanged —
+those writes go through `ItemsService` and invalidate the cache correctly on their own.
+`server/utils/directus-row.ts`'s `asStringOrNull` was also extended to handle native `Date` instances
+(`pg` returns `timestamptz` columns as `Date`, not strings, unlike Directus's own REST responses).
+**This changes the grants required — see the updated section 3 below**, which now needs `SELECT` on
+`character_party_placement_history` too, not only `INSERT`. New regression coverage in
+`campaigns-and-parties.integration.test.ts`'s "Read-path cache coherency" describe block primes a
+stale Directus-cached read, performs the real write, then asserts the real app read path is fresh
+immediately — covering assignment, Party move, and unassignment/history.
 
 ## File manifest (commit `a484dda`)
 
@@ -240,14 +274,24 @@ first (default, no `--confirm`, prints these exact statements and makes zero con
 GRANT CONNECT ON DATABASE <database> TO eldra_campaign_placement_writer;
 GRANT USAGE ON SCHEMA public TO eldra_campaign_placement_writer;
 GRANT SELECT, INSERT, UPDATE ON character_campaign_placements TO eldra_campaign_placement_writer;
-GRANT INSERT ON character_party_placement_history TO eldra_campaign_placement_writer;
+GRANT SELECT, INSERT ON character_party_placement_history TO eldra_campaign_placement_writer;
 ```
 
 `character_campaign_placements` gets full table-level SELECT/INSERT/UPDATE (this role owns every
 write to it — insert a new active span, conditionally move/clear `party_id`, end a span).
-`character_party_placement_history` gets INSERT only — it's append-only; nothing in this role's own
-transactions ever reads it back or updates/deletes a row. No DELETE on either table; no access to any
-other table.
+`character_party_placement_history` gets INSERT (append-only, never updated/deleted once written)
+**plus SELECT**, as of the cache-coherency follow-up above —
+`readPartyHistoryForEntityAtomic`/`readPartyHistoryForCampaignAtomic` now read this table directly
+through this same role/pool, replacing the Directus-REST reads that were vulnerable to Directus's own
+response cache never being invalidated by this module's raw-SQL writes. No DELETE on either table; no
+access to any other table.
+
+**If this role was already provisioned under the OLDER grant set (INSERT-only on
+`character_party_placement_history`) before this follow-up**, re-run step 3 below with `--confirm` —
+the script's `GRANT` statements are idempotent, so this is safe to apply as a follow-up without
+re-creating the role or touching its password. Until the `SELECT` grant is applied, every read of
+`character_party_placement_history` (Party movement history displays) will fail with a Postgres
+permission error, not silently degrade.
 
 Run it:
 

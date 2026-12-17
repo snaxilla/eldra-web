@@ -1579,3 +1579,164 @@ describe('Atomic placement/history persistence', () => {
     }
   }, 30_000)
 })
+
+// ===========================================================================
+// Production regression (2026-12-17): Directus response-cache coherency.
+// ===========================================================================
+// Directus 11.12.0's own GET-response cache invalidates ONLY as a side
+// effect of its own ItemsService create/update/delete calls -- this
+// module's raw-SQL writes against character_campaign_placements and
+// character_party_placement_history never trigger that invalidation. In
+// production (CACHE_ENABLED=true, CACHE_AUTO_PURGE=true) this produced a
+// real, confirmed defect: a committed assignment/move was correct in
+// Postgres but the Campaign roster kept reading back the pre-write,
+// Directus-cached answer -- see character-campaign-placement-atomic.ts's
+// "READS LIVE HERE TOO" header for the full root-cause writeup and direct
+// reproduction. The fix moved every read of these two tables in
+// character-campaign-placements.ts onto raw-SQL reads in that same module,
+// exactly mirroring character-resource-atomic.ts's own precedent.
+//
+// Each test below primes a Directus REST response cache entry for the
+// EXACT query the OLD (pre-fix) read path used to issue, performs the real
+// write through the real application function, then reads IMMEDIATELY
+// through the real application read path -- the thing that must now be
+// fresh -- and finally re-issues the identical raw Directus REST query to
+// confirm Directus's own cache genuinely is still stale at that point
+// (proving the assertion above isn't an accident of the cache having
+// already cleared on its own).
+//
+// REQUIRES the disposable instance to actually run with CACHE_ENABLED=true
+// (production parity) -- without it, the "prime" reads below are never
+// cached in the first place and these tests would pass vacuously even with
+// the OLD, broken Directus-REST read path reinstated, silently losing all
+// regression value.
+describe('Read-path cache coherency (production regression, 2026-12-17)', () => {
+  let campaignId: string
+  let partyA: { id: string }
+  let partyB: { id: string }
+
+  beforeAll(async () => {
+    const { createCampaign, addCampaignMember } = await import('../../server/utils/campaigns')
+    const campaign = await createCampaign(worldId, { name: 'Cache Coherency Campaign' }, ownerAccount)
+    campaignId = campaign.id
+    createdCampaignIds.push(campaignId)
+    await addCampaignMember(worldId, campaignId, playerAAccount)
+
+    const { createParty } = await import('../../server/utils/parties')
+    partyA = await createParty(worldId, campaignId, { name: 'Cache Coherency Party A' })
+    createdPartyIds.push(partyA.id)
+    partyB = await createParty(worldId, campaignId, { name: 'Cache Coherency Party B' })
+    createdPartyIds.push(partyB.id)
+  }, 30_000)
+
+  it('a fresh assignment is immediately visible on the real read path (entity + Campaign roster) despite a primed, stale Directus cache entry', async () => {
+    const { assignCharacterPlacement, getActivePlacementForEntity, listActivePlacementsForCampaign } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+
+    const pc = await createEntity(worldId, 'pc', 'Cache Coherency Assign PC', playerAAccount)
+
+    const entityQuery = `/items/character_campaign_placements?filter[_and][0][entity_id][_eq]=${pc}&filter[_and][1][status][_eq]=active&limit=1`
+    const campaignQuery = `/items/character_campaign_placements?filter[_and][0][campaign_id][_eq]=${campaignId}&filter[_and][1][status][_eq]=active&limit=-1`
+
+    // Prime Directus's response cache with the "nothing placed yet" answer
+    // -- the exact query the old read path issued via directusServiceRequest.
+    const staleEntityRead = await admin(entityQuery)
+    expect(staleEntityRead.data).toHaveLength(0)
+    const staleCampaignRead = await admin(campaignQuery)
+    const staleCampaignCount = staleCampaignRead.data.length
+
+    // The real write -- raw SQL, never touches ItemsService, so it can
+    // never trigger CACHE_AUTO_PURGE's invalidation of the primed responses
+    // above.
+    const { placement } = await assignCharacterPlacement(worldId, pc, campaignId, partyA.id, ownerAccount)
+    expect(placement.partyId).toBe(partyA.id)
+
+    // The real application read path must see the fresh row immediately.
+    const effective = await getActivePlacementForEntity(pc)
+    expect(effective?.partyId).toBe(partyA.id)
+    const roster = await listActivePlacementsForCampaign(campaignId)
+    expect(roster.some((row) => row.entityId === String(pc) && row.partyId === partyA.id)).toBe(true)
+
+    // Confirms the premise: Directus's own cache is still genuinely serving
+    // the pre-write answer for the identical query at this point.
+    const repeatedEntityRead = await admin(entityQuery)
+    expect(repeatedEntityRead.data).toHaveLength(0)
+    const repeatedCampaignRead = await admin(campaignQuery)
+    expect(repeatedCampaignRead.data.length).toBe(staleCampaignCount)
+  }, 30_000)
+
+  it('a Party move is immediately visible on the real read path (placement + Party history) despite a primed, stale Directus cache entry', async () => {
+    const { assignCharacterPlacement, getActivePlacementForEntity, listPartyHistoryForEntity } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+
+    const pc = await createEntity(worldId, 'pc', 'Cache Coherency Move PC', playerAAccount)
+    await assignCharacterPlacement(worldId, pc, campaignId, partyA.id, ownerAccount)
+
+    const entityQuery = `/items/character_campaign_placements?filter[_and][0][entity_id][_eq]=${pc}&filter[_and][1][status][_eq]=active&limit=1`
+    const historyQuery = `/items/character_party_placement_history?filter[entity_id][_eq]=${pc}&sort=-created_at&limit=-1`
+
+    // Prime Directus's response cache with the pre-move answer (still in
+    // Party A) for both the placement read and the Party-history read.
+    const staleEntityRead = await admin(entityQuery)
+    expect(staleEntityRead.data[0]?.party_id).toBe(partyA.id)
+    const staleHistoryRead = await admin(historyQuery)
+    const staleHistoryCount = staleHistoryRead.data.length
+
+    // The real move -- raw SQL, never touches ItemsService.
+    const { placement } = await assignCharacterPlacement(worldId, pc, campaignId, partyB.id, ownerAccount)
+    expect(placement.partyId).toBe(partyB.id)
+
+    // The real application read path must see the fresh partyId and the new
+    // history row immediately.
+    const effective = await getActivePlacementForEntity(pc)
+    expect(effective?.partyId).toBe(partyB.id)
+    const history = await listPartyHistoryForEntity(pc)
+    expect(history.length).toBe(staleHistoryCount + 1)
+    expect(history[0].newPartyId).toBe(partyB.id)
+
+    // Confirms the premise: Directus's own cache is still genuinely serving
+    // the pre-move answer for the identical queries at this point.
+    const repeatedEntityRead = await admin(entityQuery)
+    expect(repeatedEntityRead.data[0]?.party_id).toBe(partyA.id)
+    const repeatedHistoryRead = await admin(historyQuery)
+    expect(repeatedHistoryRead.data.length).toBe(staleHistoryCount)
+  }, 30_000)
+
+  it('an unassignment is immediately visible on the real read path (active placement gone, history updated) despite a primed, stale Directus cache entry', async () => {
+    const { assignCharacterPlacement, getActivePlacementForEntity, listPlacementHistoryForEntity, unassignCharacterPlacement } = await import(
+      '../../server/utils/character-campaign-placements'
+    )
+
+    const pc = await createEntity(worldId, 'pc', 'Cache Coherency Unassign PC', playerAAccount)
+    await assignCharacterPlacement(worldId, pc, campaignId, partyA.id, ownerAccount)
+
+    const entityQuery = `/items/character_campaign_placements?filter[_and][0][entity_id][_eq]=${pc}&filter[_and][1][status][_eq]=active&limit=1`
+    const historyQuery = `/items/character_campaign_placements?filter[entity_id][_eq]=${pc}&sort=-started_at&limit=-1`
+
+    // Prime Directus's response cache with the "still active" answer for
+    // both the active-placement read and the Campaign-level placement
+    // history read.
+    const staleEntityRead = await admin(entityQuery)
+    expect(staleEntityRead.data).toHaveLength(1)
+    const staleHistoryRead = await admin(historyQuery)
+    expect(staleHistoryRead.data.every((row: { status: string }) => row.status === 'active')).toBe(true)
+
+    // The real unassignment -- raw SQL, never touches ItemsService.
+    await unassignCharacterPlacement(worldId, pc, ownerAccount)
+
+    // The real application read path must see the span ended immediately.
+    expect(await getActivePlacementForEntity(pc)).toBeNull()
+    const history = await listPlacementHistoryForEntity(pc)
+    expect(history).toHaveLength(1)
+    expect(history[0].status).toBe('ended')
+
+    // Confirms the premise: Directus's own cache is still genuinely serving
+    // the pre-unassignment answer for the identical queries at this point.
+    const repeatedEntityRead = await admin(entityQuery)
+    expect(repeatedEntityRead.data).toHaveLength(1)
+    const repeatedHistoryRead = await admin(historyQuery)
+    expect(repeatedHistoryRead.data.every((row: { status: string }) => row.status === 'active')).toBe(true)
+  }, 30_000)
+})

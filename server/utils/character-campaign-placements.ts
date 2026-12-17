@@ -33,8 +33,18 @@ import { directusServiceRequest } from './directus'
 import { isOwnableCharacterEntityType } from './character-ownership'
 import { getCampaignById, isActiveCampaignMember } from './campaigns'
 import { getPartyById } from './parties'
-import { endPlacementAtomic, insertPlacementAtomic, movePartyAtomic } from './character-campaign-placement-atomic'
-import { asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
+import {
+  endPlacementAtomic,
+  insertPlacementAtomic,
+  movePartyAtomic,
+  readActivePlacementForEntityAtomic,
+  readActivePlacementsForCampaignAtomic,
+  readActivePlacementsForPartyAtomic,
+  readPartyHistoryForCampaignAtomic,
+  readPartyHistoryForEntityAtomic,
+  readPlacementHistoryForEntityAtomic
+} from './character-campaign-placement-atomic'
+import { asStringOrNull, type DirectusItemResponse, type DirectusRow } from './directus-row'
 
 export type PlacementStatus = 'active' | 'ended'
 
@@ -52,14 +62,7 @@ export type CharacterCampaignPlacementRecord = {
   endedAt: string | null
 }
 
-const PLACEMENTS_COLLECTION = 'character_campaign_placements'
-const PLACEMENT_FIELDS =
-  'id,entity_id,world_id,campaign_id,party_id,status,ended_reason,actor_account_id,ended_by_account_id,started_at,ended_at'
 const ENTITY_FIELDS = 'id,world_id,entity_type,title,owner_account_id'
-
-const PARTY_HISTORY_COLLECTION = 'character_party_placement_history'
-const PARTY_HISTORY_FIELDS =
-  'id,entity_id,world_id,campaign_id,placement_id,previous_party_id,new_party_id,actor_account_id,reason,created_at'
 
 export type PartyPlacementHistoryRecord = {
   id: string
@@ -95,33 +98,15 @@ function normalizePartyHistory(row: DirectusRow | null | undefined): PartyPlacem
 // Party-level history are read separately because they answer different
 // questions ("which Campaigns" vs. "which Parties within them").
 export async function listPartyHistoryForEntity(entityId: string | number): Promise<PartyPlacementHistoryRecord[]> {
-  const res = (await directusServiceRequest(`/items/${PARTY_HISTORY_COLLECTION}`, {
-    method: 'GET',
-    query: {
-      filter: { entity_id: { _eq: Number(entityId) } },
-      sort: '-created_at',
-      limit: -1,
-      fields: PARTY_HISTORY_FIELDS
-    }
-  })) as DirectusListResponse
-
-  return (Array.isArray(res?.data) ? res.data : []).map(normalizePartyHistory)
+  const rows = await readPartyHistoryForEntityAtomic(Number(entityId))
+  return rows.map(normalizePartyHistory)
 }
 
 // Every Party-level transition within a Campaign, across all its
 // characters, newest first.
 export async function listPartyHistoryForCampaign(campaignId: string): Promise<PartyPlacementHistoryRecord[]> {
-  const res = (await directusServiceRequest(`/items/${PARTY_HISTORY_COLLECTION}`, {
-    method: 'GET',
-    query: {
-      filter: { campaign_id: { _eq: campaignId } },
-      sort: '-created_at',
-      limit: -1,
-      fields: PARTY_HISTORY_FIELDS
-    }
-  })) as DirectusListResponse
-
-  return (Array.isArray(res?.data) ? res.data : []).map(normalizePartyHistory)
+  const rows = await readPartyHistoryForCampaignAtomic(campaignId)
+  return rows.map(normalizePartyHistory)
 }
 
 function normalizePlacement(row: DirectusRow | null | undefined): CharacterCampaignPlacementRecord {
@@ -176,31 +161,13 @@ async function loadCharacterForPlacement(worldId: string | number, entityId: str
 }
 
 export async function getActivePlacementForEntity(entityId: string | number): Promise<CharacterCampaignPlacementRecord | null> {
-  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
-    method: 'GET',
-    query: {
-      filter: { _and: [{ entity_id: { _eq: Number(entityId) } }, { status: { _eq: 'active' } }] },
-      limit: 1,
-      fields: PLACEMENT_FIELDS
-    }
-  })) as DirectusListResponse
-
-  const rows = Array.isArray(res?.data) ? res.data : []
-  return rows[0] ? normalizePlacement(rows[0]) : null
+  const row = await readActivePlacementForEntityAtomic(Number(entityId))
+  return row ? normalizePlacement(row) : null
 }
 
 export async function listPlacementHistoryForEntity(entityId: string | number): Promise<CharacterCampaignPlacementRecord[]> {
-  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
-    method: 'GET',
-    query: {
-      filter: { entity_id: { _eq: Number(entityId) } },
-      sort: '-started_at',
-      limit: -1,
-      fields: PLACEMENT_FIELDS
-    }
-  })) as DirectusListResponse
-
-  return (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
+  const rows = await readPlacementHistoryForEntityAtomic(Number(entityId))
+  return rows.map(normalizePlacement)
 }
 
 export type CampaignRosterCharacter = CharacterCampaignPlacementRecord & {
@@ -221,16 +188,7 @@ export type CampaignRosterCharacter = CharacterCampaignPlacementRecord & {
 // move landed between this query and the per-row check) is excluded from
 // THIS roster, not substituted in from the stored (now stale) campaign_id.
 export async function listActivePlacementsForCampaign(campaignId: string): Promise<CampaignRosterCharacter[]> {
-  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
-    method: 'GET',
-    query: {
-      filter: { _and: [{ campaign_id: { _eq: campaignId } }, { status: { _eq: 'active' } }] },
-      limit: -1,
-      fields: PLACEMENT_FIELDS
-    }
-  })) as DirectusListResponse
-
-  const rows: CharacterCampaignPlacementRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
+  const rows: CharacterCampaignPlacementRecord[] = (await readActivePlacementsForCampaignAtomic(campaignId)).map(normalizePlacement)
 
   const characters = await Promise.all(
     rows.map(async (row): Promise<CampaignRosterCharacter | null> => {
@@ -500,16 +458,7 @@ export async function endActivePlacementsForCampaign(
   reason: string,
   actorAccountId: string
 ): Promise<void> {
-  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
-    method: 'GET',
-    query: {
-      filter: { _and: [{ campaign_id: { _eq: campaignId } }, { status: { _eq: 'active' } }] },
-      limit: -1,
-      fields: PLACEMENT_FIELDS
-    }
-  })) as DirectusListResponse
-
-  const rows: CharacterCampaignPlacementRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
+  const rows: CharacterCampaignPlacementRecord[] = (await readActivePlacementsForCampaignAtomic(campaignId)).map(normalizePlacement)
   for (const row of rows) {
     await endPlacementRow(row, reason, actorAccountId).catch((error) => {
       console.error(`[character-campaign-placements] failed to end placement ${row.id} for archived campaign ${campaignId}`, error)
@@ -528,16 +477,7 @@ export async function endActivePlacementsForOwnerInCampaign(
   reason: string,
   actorAccountId: string
 ): Promise<void> {
-  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
-    method: 'GET',
-    query: {
-      filter: { _and: [{ campaign_id: { _eq: campaignId } }, { status: { _eq: 'active' } }] },
-      limit: -1,
-      fields: PLACEMENT_FIELDS
-    }
-  })) as DirectusListResponse
-
-  const rows: CharacterCampaignPlacementRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
+  const rows: CharacterCampaignPlacementRecord[] = (await readActivePlacementsForCampaignAtomic(campaignId)).map(normalizePlacement)
   for (const row of rows) {
     const character = await loadCharacterForPlacement(worldId, row.entityId).catch(() => null)
     if (character?.ownerAccountId === ownerAccountId) {
@@ -555,16 +495,7 @@ export async function endActivePlacementsForOwnerInCampaign(
 // Account archiving the Party (threaded from the route handler's
 // principal) -- recorded on each resulting "party_archived" history row.
 export async function unpartyActivePlacementsForParty(partyId: string, actorAccountId: string): Promise<void> {
-  const res = (await directusServiceRequest(`/items/${PLACEMENTS_COLLECTION}`, {
-    method: 'GET',
-    query: {
-      filter: { _and: [{ party_id: { _eq: partyId } }, { status: { _eq: 'active' } }] },
-      limit: -1,
-      fields: PLACEMENT_FIELDS
-    }
-  })) as DirectusListResponse
-
-  const rows: CharacterCampaignPlacementRecord[] = (Array.isArray(res?.data) ? res.data : []).map(normalizePlacement)
+  const rows: CharacterCampaignPlacementRecord[] = (await readActivePlacementsForPartyAtomic(partyId)).map(normalizePlacement)
   for (const row of rows) {
     // Conditional on the row still being in THIS Party -- if a concurrent
     // request already moved it to a different, currently-active Party

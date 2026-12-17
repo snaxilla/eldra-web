@@ -115,6 +115,14 @@ const navItems = computed(() => [
   { label: 'Overview', icon: 'i-lucide-file-text', to: `/worlds/${worldId.value}/overview` },
   ...(canSeeGameAdmin.value ? [{ label: 'Game Admin', icon: 'i-lucide-crown', to: `/worlds/${worldId.value}/admin` }] : []),
   { label: 'Characters', icon: 'i-lucide-users', to: `/worlds/${worldId.value}/characters` },
+  // Campaigns & Parties foundation -- visible to every World member, not
+  // capability-gated here: a Player's own read access is "do I belong to
+  // at least one Campaign," a membership fact the page itself resolves
+  // (GET /api/worlds/:id/campaigns already scopes the list -- see that
+  // route's own header), not something this sidebar can know in advance
+  // without an extra fetch. Owner/GM reach full management from the same
+  // destination.
+  { label: 'Campaigns', icon: 'i-lucide-swords', to: `/worlds/${worldId.value}/campaigns` },
   { label: 'Locations', icon: 'i-lucide-map-pin', to: `/worlds/${worldId.value}/locations` },
   { label: 'Spells', icon: 'i-lucide-sparkles', to: `/worlds/${worldId.value}/spells` },
   { label: 'Species', icon: 'i-lucide-dna', to: `/worlds/${worldId.value}/species` },

@@ -63,7 +63,11 @@ describe('DELETE /api/worlds/:id/members/:accountId', () => {
     const result = await handler(fakeEvent('5', 'account-2', ownerPrincipal('5')))
 
     expect(result).toEqual({ removed: true })
-    expect(removeMemberMock).toHaveBeenCalledWith('5', 'account-2')
+    // Campaigns & Parties foundation: the route now threads the acting
+    // Principal's own accountId through as removeMember's third,
+    // additive `actorAccountId` argument (the Campaign-placement cascade's
+    // audit trail) -- see world-memberships.ts's own removeMember header.
+    expect(removeMemberMock).toHaveBeenCalledWith('5', 'account-2', 'owner-1')
   })
 
   it('propagates a refusal to remove the owner', async () => {

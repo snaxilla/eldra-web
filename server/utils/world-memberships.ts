@@ -397,7 +397,13 @@ export async function updateMemberRole(
 
 // Removes a member. Refuses to remove the owner (see the OWNER INVARIANT
 // note) -- a World must always have exactly one.
-export async function removeMember(worldId: string | number, accountId: string): Promise<void> {
+//
+// `actorAccountId` is OPTIONAL and additive (Campaigns & Parties
+// foundation) -- who is PERFORMING this removal, for the Campaign-placement
+// cascade's own audit trail (character_campaign_placements.ended_by_account_id).
+// Defaults to the removed Account's own id when omitted, preserving every
+// existing caller's behavior unchanged.
+export async function removeMember(worldId: string | number, accountId: string, actorAccountId?: string): Promise<void> {
   const existing = await findMembership(worldId, accountId)
   if (!existing) {
     throw createError({
@@ -416,5 +422,19 @@ export async function removeMember(worldId: string | number, accountId: string):
   // By primary key -- same reasoning as updateMemberRole above.
   await directusServiceRequest(`/items/world_memberships/${existing.id}`, {
     method: 'DELETE'
+  })
+
+  // Campaigns & Parties foundation: "World membership removal... must also
+  // be accounted for: no stale membership or assignment may continue
+  // granting access." Dynamic import -- campaigns.ts statically imports
+  // membershipExists/resolveDisplayNames from THIS module, so a static
+  // import here would be a real cycle. Best-effort: this removal has
+  // already succeeded; a cascade failure here is logged, never thrown --
+  // getEffectiveCharacterPlacement/isActiveCampaignMember re-check live
+  // World/Campaign membership on every read regardless (character-campaign-placements.ts's
+  // own header), so correctness does not depend on this cascade succeeding.
+  const { removeAccountFromAllCampaignsInWorld } = await import('./campaigns')
+  await removeAccountFromAllCampaignsInWorld(worldId, accountId, actorAccountId || accountId).catch((error) => {
+    console.error(`[world-memberships] failed to cascade-remove account ${accountId} from World ${worldId}'s Campaigns`, error)
   })
 }

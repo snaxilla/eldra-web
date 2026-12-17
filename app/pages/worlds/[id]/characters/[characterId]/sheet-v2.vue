@@ -1700,6 +1700,11 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
               </NuxtLink>
             </p>
 
+            <CharactersSheetCampaignPlacement
+              :world-id="worldId"
+              :character-id="characterId"
+            />
+
             <section
               v-if="canEditCharacter"
               aria-labelledby="sheet-level-heading"

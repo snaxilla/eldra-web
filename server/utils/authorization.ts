@@ -195,6 +195,17 @@ export type WorldCapability =
   | 'world.roll.see_gm'
   | 'world.roll.override'
   | 'world.session.run'
+  // Campaigns & Parties foundation. Owner/GM manage Campaigns, Campaign
+  // rosters, Parties, and character placement within their own World --
+  // structurally derived from ALL_WORLD_CAPABILITIES below exactly like
+  // every other owner/gm-only World capability, so owner holds it via the
+  // full list and gm holds it via GM_CAPABILITIES' delete/transfer_ownership
+  // exclusion (neither applies here). Deliberately absent from
+  // WORLDBUILDER_CAPABILITIES/PLAYER_CAPABILITIES/OBSERVER_CAPABILITIES --
+  // a Player's own ability to VIEW a Campaign they belong to is a
+  // membership-row check (campaign_memberships), not a capability; nobody
+  // gets blanket manage authority who isn't already Owner/GM.
+  | 'world.campaign.manage'
 
 export type Capability = PlatformCapability | WorldCapability
 
@@ -256,7 +267,8 @@ export const ALL_WORLD_CAPABILITIES: readonly WorldCapability[] = [
   'world.roll.execute',
   'world.roll.see_gm',
   'world.roll.override',
-  'world.session.run'
+  'world.session.run',
+  'world.campaign.manage'
 ]
 
 // ---------------------------------------------------------------------------

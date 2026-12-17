@@ -22,6 +22,6 @@ export default defineEventHandler(async (event) => {
   }
   requireCapability(principal, 'world.member.remove', { kind: 'world', worldId })
 
-  await removeMember(worldId, accountId)
+  await removeMember(worldId, accountId, principal.accountId)
   return { removed: true }
 })

@@ -8114,6 +8114,11 @@ async function saveSheet() {
                   @unassign="unassignCharacterOwnerFromManager"
                 />
 
+                <CharactersSheetCampaignPlacement
+                  :world-id="worldId"
+                  :character-id="entityId"
+                />
+
                 <CharactersSheetLevelSetupChoices
                   v-if="mode === 'build'"
                   class="mt-3"
@@ -8762,6 +8767,12 @@ async function saveSheet() {
           :error="ownershipError"
           @assign="assignCharacterOwnerFromManager"
           @unassign="unassignCharacterOwnerFromManager"
+        />
+
+        <CharactersSheetCampaignPlacement
+          class="mt-4"
+          :world-id="worldId"
+          :character-id="entityId"
         />
       </template>
 

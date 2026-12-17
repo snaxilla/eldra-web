@@ -357,6 +357,20 @@ export async function assignCharacterOwner(
 
   await applyOwnerChange(changeId, character.entityId, targetAccountId)
 
+  // Campaigns & Parties foundation: "a transfer to another eligible member
+  // of the SAME Campaign may preserve placement; a transfer outside that
+  // Campaign... ends active placement." Dynamic import avoids a static
+  // cycle (character-campaign-placements.ts statically imports this
+  // module's own isOwnableCharacterEntityType). Best-effort -- the
+  // ownership change above already succeeded and must not be reported as
+  // failed because this reconciliation step had trouble; read paths
+  // re-validate live ownership/membership regardless (see that module's
+  // own header).
+  const { reconcilePlacementAfterOwnershipChange } = await import('./character-campaign-placements')
+  await reconcilePlacementAfterOwnershipChange(character.entityId, targetAccountId, actorAccountId).catch((error) => {
+    console.error(`[character-ownership] failed to reconcile Campaign placement for entity ${character.entityId} after owner reassignment`, error)
+  })
+
   return {
     ownership: { ...character, ownerAccountId: targetAccountId },
     changed: true
@@ -391,6 +405,14 @@ export async function unassignCharacterOwner(
   })
 
   await applyOwnerChange(changeId, character.entityId, null)
+
+  // See assignCharacterOwner's own comment above -- unassignment always
+  // ends an active placement (reconcilePlacementAfterOwnershipChange with
+  // a null newOwnerAccountId never preserves).
+  const { reconcilePlacementAfterOwnershipChange } = await import('./character-campaign-placements')
+  await reconcilePlacementAfterOwnershipChange(character.entityId, null, actorAccountId).catch((error) => {
+    console.error(`[character-ownership] failed to reconcile Campaign placement for entity ${character.entityId} after owner unassignment`, error)
+  })
 
   return {
     ownership: { ...character, ownerAccountId: null },

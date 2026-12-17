@@ -6,6 +6,7 @@ import { computeCoverZoom, computeZoomFraction, pinReferenceZoom, shouldRefitOnR
 import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
 import type { MapPinArtworkAdjustment } from '~/lib/eldra/map-pin-styles'
+import { cssFontFamilyFor, normalizeMapLabelStyle } from '~/lib/eldra/map-label'
 
 type Pin = {
   id: string
@@ -165,6 +166,151 @@ const PIN_ZOOM_TUNING = {
   max: 1.15,
 }
 
+// Text/Labels layer -- reuses the IDENTICAL map-relative reference-zoom
+// machinery the Map Starting View / Pin Scaling fix established for Pins
+// (computeZoomFraction + pinReferenceZoom's fixed -5..5 reference frame),
+// not a new absolute-zoom formula. `damping` MUST be exactly 1 for this
+// to be genuine map-relative ("printed on the map") scaling:
+// zoomScaleFactor's own `2^((zoom - 0) * damping)` is EXACTLY how
+// Leaflet's CRS.Simple scales screen pixels per zoom level -- one zoom
+// level is defined as a factor of 2 -- so damping 1 makes a label's
+// rendered size grow/shrink by PRECISELY the same ratio the underlying
+// map image/tiles do. An earlier draft of this feature copied Pins' own
+// damping (0.92, PIN_ZOOM_TUNING above) by analogy, which is NOT this: it
+// is Pins' deliberate UNDER-proportional "stay close to a stable click
+// target" compromise, correct for a navigation marker, wrong for
+// authored content that is meant to look printed on the map. Confirmed
+// drift at 0.92: ~24% undersized at the reference frame's max zoom (+5),
+// ~32% oversized at its min zoom (-5), relative to true proportionality --
+// see worldMapViewport.test.ts's own proportional-scaling assertions.
+//
+// min/max here are a defensive floor/ceiling on the raw SCALE FACTOR
+// itself (not on any one rendered metric) -- and, with damping exactly 1,
+// provably almost never engage: computeZoomFraction already clamps its
+// 0..1 input before pinReferenceZoom expands it, so the reference zoom
+// fed into zoomScaleFactor is ALREADY bounded to [-5, 5], making the raw
+// factor already bounded to [2^-5, 2^5] = [0.03125, 32] by construction,
+// with no extra clamping needed for correctness. These bounds sit just
+// outside that natural range purely as a safety net against a
+// degenerate zoom/minZoom/maxZoom combination reaching this function by
+// some path other than the normal map-driven call site below -- they are
+// not a shaping curve across ordinary use, unlike the old per-field
+// min/max (4px/400px) this replaces, which actively clamped a
+// default-sized Label well inside the practical zoom range.
+const LABEL_ZOOM_TUNING = {
+  damping: 1,
+  min: 0.03,
+  max: 33,
+}
+
+// ONE scale factor, reused for every zoom-dependent facet of a Label's
+// rendered appearance (font size, halo width, letter spacing) -- never a
+// separate formula per metric, so they cannot drift out of proportion
+// with each other as the map zooms (this feature's own explicit
+// requirement: a halo/spacing that stayed a fixed pixel width while the
+// text itself grew or shrank would look wrong at both ends of the zoom
+// range). 1 at the reference frame's own zoom 0, i.e. an unscaled Label
+// renders at exactly its authored size there.
+function resolveLabelScaleFactor(zoom: number, minZoom: number, maxZoom: number): number {
+  const fraction = computeZoomFraction(zoom, minZoom, maxZoom)
+  const referenceZoom = pinReferenceZoom(fraction)
+  const raw = zoomScaleFactor(referenceZoom, LABEL_ZOOM_TUNING.damping)
+  return Math.max(LABEL_ZOOM_TUNING.min, Math.min(LABEL_ZOOM_TUNING.max, raw))
+}
+
+// Labels are plain text, never interpreted as HTML/SVG by any renderer
+// (this feature's own explicit requirement) -- L.divIcon's `html` option
+// is always raw innerHTML, so user-authored text is escaped here BEFORE
+// it is interpolated into that string. Line breaks are real `\n`
+// characters in the stored properties.text (see
+// app/lib/eldra/map-label.ts's validateMapLabelText); this is the one
+// place a line break becomes a literal `<br>` -- always AFTER escaping,
+// never by trusting raw text as markup.
+function escapeLabelHtml(text: string): string {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function labelHtmlLines(text: string): string {
+  return String(text ?? '')
+    .split('\n')
+    .map((line) => escapeLabelHtml(line))
+    .join('<br>')
+}
+
+function labelHaloTextShadow(haloColor: string | null, haloWidth: number): string {
+  if (!haloColor || !(haloWidth > 0)) return 'none'
+
+  // A halo/outline effect for arbitrary-weight text in CSS (no native
+  // "text outline" property with reliable cross-browser anti-aliasing):
+  // stack text-shadow copies of the glyph in a ring of directions at the
+  // authored width, all in the halo color. 12 directions is enough to
+  // read as a continuous outline rather than visible facets at the halo
+  // widths this feature allows (<= 12 px authored).
+  const steps = 12
+  const shadows: string[] = []
+  for (let i = 0; i < steps; i++) {
+    const angle = (i / steps) * Math.PI * 2
+    const x = (Math.cos(angle) * haloWidth).toFixed(2)
+    const y = (Math.sin(angle) * haloWidth).toFixed(2)
+    shadows.push(`${x}px ${y}px 0 ${haloColor}`)
+  }
+  return shadows.join(', ')
+}
+
+function makeLabelHtml(labelObject: LayerObject, selected: boolean, scaleFactor: number): string {
+  const style = normalizeMapLabelStyle(labelObject.style)
+  const text = String(labelObject.properties?.text || '')
+
+  // Font size, halo width, and letter spacing all multiply by the SAME
+  // scaleFactor -- see LABEL_ZOOM_TUNING/resolveLabelScaleFactor's own
+  // header for why a single shared factor (not one per metric) is what
+  // keeps a Label's whole appearance scaling consistently with the map,
+  // rather than only the glyphs themselves.
+  const fontSizePx = style.fontSize * scaleFactor
+  const letterSpacingPx = style.letterSpacing * scaleFactor
+  const haloWidthPx = style.haloWidth * scaleFactor
+
+  const css = [
+    `font-family: ${cssFontFamilyFor(style.fontFamily)}`,
+    `font-size: ${fontSizePx}px`,
+    `font-weight: ${style.bold ? 700 : 400}`,
+    `font-style: ${style.italic ? 'italic' : 'normal'}`,
+    `color: ${style.color}`,
+    `text-align: ${style.align}`,
+    `letter-spacing: ${letterSpacingPx}px`,
+    `opacity: ${style.opacity}`,
+    `text-shadow: ${labelHaloTextShadow(style.haloColor, haloWidthPx)}`,
+    'white-space: pre',
+    'line-height: 1.25',
+    'pointer-events: none',
+    'user-select: none',
+  ].join('; ')
+
+  // Position/anchor via a pure CSS transform (translate to center the
+  // box on the marker's lat/lng point, THEN rotate) rather than Leaflet's
+  // own iconSize/iconAnchor pixel math -- a text label has no fixed
+  // authoring size to measure in advance (unlike a pin's fixed glyph),
+  // and rotating around the label's own center (= the anchored map
+  // point) is what makes "selection bounds/handles follow the rendered
+  // label, including rotation" and "drag calculations remain correct at
+  // different zoom levels" both true for free: the anchor point never
+  // moves, only this transform's rotate() term, which is a pure visual
+  // angle independent of zoom/pixel size.
+  const transform = `translate(-50%, -50%) rotate(${Number(style.rotation) || 0}deg)`
+  const selectionOutline = selected ? 'outline: 1px dashed #f5e7bd; outline-offset: 4px;' : ''
+
+  return `
+    <div style="position: absolute; left: 0; top: 0; transform: ${transform}; ${css} ${selectionOutline}">
+      ${labelHtmlLines(text)}
+    </div>
+  `
+}
+
 function roadDashArray(pattern: unknown): string | undefined {
   if (pattern === 'dashed') return '8 6'
   if (pattern === 'dotted') return '2 6'
@@ -218,6 +364,7 @@ const props = defineProps<{
   pins: Pin[]
   selectedPinId?: string | null
   selectedRoadId?: string | null
+  selectedLabelId?: string | null
   // Live-preview override for the Road currently open in the editor.
   // Read-only from this component's perspective -- never written back,
   // never persisted from here. Only applies to the Road matching
@@ -226,6 +373,13 @@ const props = defineProps<{
   editingRoadStyle?: { color?: string; width?: number; opacity?: number; dashPattern?: string } | null
   buildMode?: boolean
   roadMode?: boolean
+  // Text/Labels layer -- Play mode renders labels display-only
+  // (non-interactive, same posture Image Overlays already have): a label
+  // must not intercept ordinary map panning/clicks when nobody can edit
+  // it. True whenever Build mode is active (any tool), matching Pins'
+  // own always-clickable-in-Build precedent -- see WorldMapLeaflet's
+  // renderLabels for how this gates the marker's own click handler.
+  labelInteractive?: boolean
   // Screen-space pixels covered by floating workspace panels (Theming
   // Phase 3B-1: the full-bleed World Map's glass sidebar on the left, the
   // inspector/editors on the right). Optional; absent/zero keeps the exact
@@ -239,6 +393,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'select-pin', id: string): void
   (e: 'select-road', id: string): void
+  (e: 'select-label', id: string): void
   (e: 'map-click', coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }): void
   (e: 'map-double-click', coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }): void
 }>()
@@ -252,6 +407,7 @@ let tileLayer: any = null
 let markerLayer: any = null
 let overlayLayer: any = null
 let roadLayer: any = null
+let labelLayer: any = null
 let roadRubberBandLine: any = null
 let roadDraftLastVertex: any = null
 let roadSnapHighlightMarker: any = null
@@ -379,6 +535,22 @@ const resolvedRoads = computed(() => {
 
   return roadsLayer.objects.filter((object) => {
     return object?.visible !== false && String(object?.objectType || '').trim().toLowerCase() === 'road'
+  })
+})
+
+const resolvedLabels = computed<LayerObject[]>(() => {
+  const labelsLayer = inputLayers.value.find((layer) => {
+    const id = String(layer?.id || '').trim().toLowerCase()
+    const type = String(layer?.type || '').trim().toLowerCase()
+    return id === 'labels' || type === 'labels'
+  })
+
+  if (!labelsLayer || labelsLayer.visible === false || !Array.isArray(labelsLayer.objects)) {
+    return []
+  }
+
+  return labelsLayer.objects.filter((object) => {
+    return object?.visible !== false && String(object?.objectType || '').trim().toLowerCase() === 'label'
   })
 })
 
@@ -635,6 +807,7 @@ async function ensureMap() {
   map.on('zoomend', () => {
     renderRoads()
     renderPins()
+    renderLabels()
     // Inset padding is constant in screen pixels, so its size in map
     // units changes with zoom.
     if (hasViewportInsets()) applyMaxBounds()
@@ -677,6 +850,11 @@ function clearMap() {
     roadRubberBandLine = null
     roadDraftLastVertex = null
     roadSnapHighlightMarker = null
+  }
+
+  if (labelLayer && map) {
+    map.removeLayer(labelLayer)
+    labelLayer = null
   }
 
   if (tileLayer && map) {
@@ -950,6 +1128,56 @@ function renderPins() {
   }
 }
 
+function renderLabels() {
+  if (!L || !map) return
+
+  if (!labelLayer) {
+    labelLayer = L.layerGroup().addTo(map)
+  } else {
+    labelLayer.clearLayers()
+  }
+
+  const zoom = map.getZoom()
+  const minZoom = map.getMinZoom()
+  const maxZoom = map.getMaxZoom()
+  // Same scale factor for every Label at this zoom -- computed once per
+  // render pass, not per label, since it depends only on zoom/minZoom/
+  // maxZoom, never on an individual Label's own authored style.
+  const scaleFactor = resolveLabelScaleFactor(zoom, minZoom, maxZoom)
+
+  for (const labelObject of resolvedLabels.value || []) {
+    const coordinates = labelObject.geometry?.coordinates
+    const x = Number(coordinates?.x)
+    const y = Number(coordinates?.y)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue
+
+    const selected = String(labelObject.objectId) === String(props.selectedLabelId || '')
+
+    const marker = L.marker(mapPointFor({ x, y }), {
+      icon: L.divIcon({
+        className: 'eldra-leaflet-label',
+        html: makeLabelHtml(labelObject, selected, scaleFactor),
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      }),
+      // Play mode (labelInteractive false): non-interactive, so a Label
+      // never intercepts ordinary map panning/clicks for a viewer who
+      // cannot edit it -- same posture Image Overlays already use
+      // (`interactive: false` in renderImageOverlays).
+      interactive: props.labelInteractive !== false,
+    })
+
+    if (props.labelInteractive !== false) {
+      marker.on('click', (e: any) => {
+        e.originalEvent?.stopPropagation()
+        emit('select-label', String(labelObject.objectId))
+      })
+    }
+
+    marker.addTo(labelLayer)
+  }
+}
+
 function viewportInset(side: 'left' | 'right') {
   const value = Number(props.viewportInsets?.[side] ?? 0)
   return Number.isFinite(value) && value > 0 ? value : 0
@@ -1209,6 +1437,7 @@ async function renderMap() {
 
   renderImageOverlays()
   renderRoads()
+  renderLabels()
 
   // A fresh mount (or map switch -- the parent remounts this component
   // entirely on switch, see index.vue's own `:key`) always starts over in
@@ -1285,12 +1514,21 @@ watch(
 )
 
 watch(
+  () => resolvedLabels.value,
+  () => {
+    renderLabels()
+  },
+  { deep: true }
+)
+
+watch(
   () => inputLayers.value,
   () => {
-    // Scene graph plumbing: accept scene/layers input for pins, image overlays, and roads.
+    // Scene graph plumbing: accept scene/layers input for pins, image overlays, roads, and labels.
     renderImageOverlays()
     renderRoads()
     renderPins()
+    renderLabels()
   },
   { deep: true }
 )
@@ -1307,6 +1545,20 @@ watch(
   () => props.selectedRoadId,
   () => {
     renderRoads()
+  }
+)
+
+watch(
+  () => props.selectedLabelId,
+  () => {
+    renderLabels()
+  }
+)
+
+watch(
+  () => props.labelInteractive,
+  () => {
+    renderLabels()
   }
 )
 

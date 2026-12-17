@@ -174,6 +174,40 @@ export async function requireMapVisibilityWriteAccess(
   return info
 }
 
+// Text/Labels layer pass -- closes a pre-existing gap shared by every
+// Scene Layer Object WRITE route (create/patch/delete, all object
+// types -- image-overlay, road, and now label), traced while adding
+// server-side validation for Labels: unlike requireMapReadAccess above,
+// none of them ever confirmed `mapId` actually belongs to `worldId`
+// before writing -- a principal holding `world.scene.edit` in World A
+// could write to a `mapId` belonging to World B simply by knowing/
+// guessing its id. `world.scene.edit` (not `world.character.edit_any`,
+// the Owner/GM-only bar requireMapVisibilityWriteAccess uses) is
+// deliberately the SAME capability the write routes already required --
+// this only adds the missing world-ownership check, it does not change
+// who may write. No visibility/read check is layered on top: writing to
+// a map one can already edit is not gated by whether its CONTENTS are
+// currently hidden from anyone, the same posture the pre-existing routes
+// already had.
+export async function requireMapSceneWriteAccess(
+  principal: Principal | null,
+  worldId: string | number,
+  mapId: string
+): Promise<MapVisibilityInfo> {
+  if (!principal) {
+    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
+  }
+
+  requireCapability(principal, 'world.scene.edit', { kind: 'world', worldId: String(worldId) })
+
+  const info = await loadMapVisibilityInfo(mapId)
+  if (!info || info.worldId !== String(worldId)) {
+    throw createError({ statusCode: 404, statusMessage: MAP_NOT_FOUND })
+  }
+
+  return info
+}
+
 // A specific layer's effective visibility is its own override if one is
 // set for `layerId`, otherwise it inherits the map's own visibility --
 // so a map with no overrides at all (every existing map, today) has

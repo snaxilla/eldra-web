@@ -20,6 +20,9 @@ importers:
       '@fontsource/public-sans':
         specifier: 5.3.0
         version: 5.3.0
+      '@fontsource/uncial-antiqua':
+        specifier: ^5.3.1
+        version: 5.3.1
       '@iconify-json/lucide':
         specifier: ^1.2.98
         version: 1.2.98
@@ -761,6 +764,9 @@ packages:
 
   '@fontsource/public-sans@5.3.0':
     resolution: {integrity: sha512-kjODI0S3zdv0mBYCIQ8TbBayaiqszpc2UbhJiO3bjIqVVXzcWfHSt2o3WBCLOY3juaGaQoy4MoWCcgmfI5hCuA==}
+
+  '@fontsource/uncial-antiqua@5.3.1':
+    resolution: {integrity: sha512-qEB8rox0diVqAHkH3wjWx13CHdXQiRlsCHnY0N4pYwuo9SyWhtPNzsLH3nz2gvt/gc+t/m60ivWxQQaVAaJtbg==}
 
   '@humanfs/core@0.19.1':
     resolution: {integrity: sha512-5DyQ4+1JEUzejeK1JGICcideyfUbGixgS9jNgex5nqkW+cY7WZhxBigmieN5Qnw9ZosSNVC9KQKyb+GUaGyKUA==}
@@ -6702,6 +6708,8 @@ snapshots:
   '@fontsource/cinzel@5.3.0': {}
 
   '@fontsource/public-sans@5.3.0': {}
+
+  '@fontsource/uncial-antiqua@5.3.1': {}
 
   '@humanfs/core@0.19.1': {}
 

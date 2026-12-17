@@ -135,4 +135,20 @@ describe('POST /api/worlds/:id/maps/:mapId/layer-visibility', () => {
     const result = await handler(event(WORLD_ID, MAP_ID, { objectId: OBJECT_ID, visibility: 'world' }))
     expect((result.layerVisibility as Record<string, unknown>)['other-obj']).toBe('private')
   })
+
+  // Shared Text layer visibility pass. This route already accepts ANY
+  // string as `objectId` -- it is just a key into the generic
+  // `layer_visibility` JSON blob, with no validation that it corresponds
+  // to a real object. That means a GM can ALREADY hide/reveal the whole
+  // shared Scene-layer bucket ('labels'/'image-overlays'/'roads') through
+  // this exact, pre-existing route, with no new write-side code -- the
+  // read side (layer-objects/index.get.ts) simply never consulted that
+  // key until this pass. Confirms the write + invalidation half of "wire
+  // the new layer into the existing mechanism" needed no changes at all.
+  it('setting the shared "labels" bucket key hides the whole Text layer and still broadcasts the existing invalidation signal', async () => {
+    const result = await handler(event(WORLD_ID, MAP_ID, { objectId: 'labels', visibility: 'private' }))
+    expect(setMapLayerVisibilityMock).toHaveBeenCalledWith(MAP_ID, 'labels', 'private', EXISTING_MAP_INFO.layerVisibility)
+    expect(broadcastMapVisibilityChangedMock).toHaveBeenCalledWith(WORLD_ID, 'layer-objects')
+    expect(result.layerVisibility).toEqual({ 'other-obj': 'private', labels: 'private' })
+  })
 })

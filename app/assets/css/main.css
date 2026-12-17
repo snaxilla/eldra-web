@@ -16,6 +16,11 @@
 @import "@fontsource/cinzel/latin-500.css";
 @import "@fontsource/cinzel/latin-600.css";
 
+/* Map Text/Labels layer -- one additional curated, bundled map-label
+   face (see app/lib/eldra/map-label.ts's MAP_LABEL_FONT_FAMILIES). Only
+   weight 400 exists for this face. */
+@import "@fontsource/uncial-antiqua/latin-400.css";
+
 /* Theme layer -- see .github/docs/architecture/theming.md. Order matters:
    structural tokens, then theme scopes, then legacy component styles,
    then theme-agnostic surfaces, then accessibility (always last so a

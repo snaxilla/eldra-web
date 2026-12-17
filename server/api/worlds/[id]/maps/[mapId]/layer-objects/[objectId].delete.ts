@@ -1,5 +1,6 @@
 import { deleteLayerObject } from '../../../../../../utils/scene-layer-objects'
-import { requireCapability } from '../../../../../../utils/authorization'
+import { requireMapSceneWriteAccess } from '../../../../../../utils/map-visibility'
+import { broadcastMapVisibilityChanged } from '../../../../../../utils/map-realtime-bridge'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -11,12 +12,13 @@ export default defineEventHandler(async (event) => {
   }
 
   const principal = event.context.principal ?? null
-  if (!principal) {
-    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
-  }
-  requireCapability(principal, 'world.scene.edit', { kind: 'world', worldId })
+  // Text/Labels layer pass -- see index.post.ts's identical comment.
+  await requireMapSceneWriteAccess(principal, worldId, mapId)
 
   await deleteLayerObject(mapId, objectId)
+
+  // Text/Labels layer pass -- see index.post.ts's identical comment.
+  broadcastMapVisibilityChanged(worldId, 'layer-objects')
 
   return { success: true }
 })

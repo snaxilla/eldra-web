@@ -46,13 +46,20 @@ import { resolveMapVisibilityRefetchPlan } from '~/lib/eldra/map-visibility-refe
 import type { Audience, AudienceMember } from '~/lib/eldra/audience'
 import { audienceFromPinRow, audienceToPinRow } from '~/lib/eldra/map-pin-audience'
 import type { LayerObject, SceneModel } from '~/lib/eldra/scene'
+import MapLabelEditor from '~/components/world/map/MapLabelEditor.vue'
+import {
+  MAP_LABEL_STYLE_DEFAULTS,
+  normalizeMapLabelStyle,
+  validateMapLabelText,
+  type MapLabelStyle
+} from '~/lib/eldra/map-label'
 
 const route = useRoute()
 const router = useRouter()
 const worldId = computed(() => String(route.params.id || ''))
 const selectedMapSlug = computed(() => String(route.query.map || ''))
 
-type BuildTool = 'select' | 'pin' | 'image-overlay' | 'road'
+type BuildTool = 'select' | 'pin' | 'image-overlay' | 'road' | 'text'
 
 // nodeRef/junctionRef are only ever set on the first or last vertex of a
 // Road -- Transportation Node (Pin) and Transportation Junction
@@ -95,6 +102,12 @@ const scene = ref<SceneModel>({
     {
       id: 'roads',
       label: 'Roads',
+      visible: true,
+      objects: [],
+    },
+    {
+      id: 'labels',
+      label: 'Text / Labels',
       visible: true,
       objects: [],
     },
@@ -345,6 +358,7 @@ const currentMapId = computed(() => String(activeMap.value?.id || ''))
 
 const imageOverlayObjectsByMapId = useState<Record<string, LayerObject[]>>('world-map-image-overlay-objects', () => ({}))
 const roadObjectsByMapId = useState<Record<string, LayerObject[]>>('world-map-road-objects', () => ({}))
+const labelObjectsByMapId = useState<Record<string, LayerObject[]>>('world-map-label-objects', () => ({}))
 const showImageOverlayEditor = ref(false)
 const savingImageOverlay = ref(false)
 const imageOverlaySaveError = ref('')
@@ -386,12 +400,13 @@ function readSceneLayerObjectsForMap(mapId: string) {
   return {
     imageOverlays: imageOverlayObjectsByMapId.value[mapId] || [],
     roads: roadObjectsByMapId.value[mapId] || [],
+    labels: labelObjectsByMapId.value[mapId] || [],
   }
 }
 
 function applySceneLayerObjectsToCache(
   mapId: string,
-  payload: { imageOverlays?: LayerObject[]; roads?: LayerObject[] }
+  payload: { imageOverlays?: LayerObject[]; roads?: LayerObject[]; labels?: LayerObject[] }
 ) {
   // Local reactive cache only -- mirrors the pattern already used for pins
   // (see `pins` ref / `fetchPins`): the server (via the functions below)
@@ -408,6 +423,13 @@ function applySceneLayerObjectsToCache(
     roadObjectsByMapId.value = {
       ...roadObjectsByMapId.value,
       [mapId]: payload.roads,
+    }
+  }
+
+  if (payload.labels) {
+    labelObjectsByMapId.value = {
+      ...labelObjectsByMapId.value,
+      [mapId]: payload.labels,
     }
   }
 }
@@ -481,12 +503,13 @@ async function loadSceneLayerObjectsForMap(mapId: string) {
   applySceneLayerObjectsToCache(mapId, {
     imageOverlays: objects.filter((entry) => entry.layerId === 'image-overlays').map((entry) => entry.object),
     roads: objects.filter((entry) => entry.layerId === 'roads').map((entry) => entry.object),
+    labels: objects.filter((entry) => entry.layerId === 'labels').map((entry) => entry.object),
   })
 }
 
 async function writeSceneLayerObjectsForMap(
   mapId: string,
-  payload: { imageOverlays?: LayerObject[]; roads?: LayerObject[] }
+  payload: { imageOverlays?: LayerObject[]; roads?: LayerObject[]; labels?: LayerObject[] }
 ) {
   // Thin client wrapper around the server-side Scene Layer Object
   // persistence abstraction (server/utils/scene-layer-objects.ts / the
@@ -501,6 +524,10 @@ async function writeSceneLayerObjectsForMap(
 
   if (payload.roads) {
     await syncLayerObjectsToServer(mapId, 'roads', current.roads, payload.roads)
+  }
+
+  if (payload.labels) {
+    await syncLayerObjectsToServer(mapId, 'labels', current.labels, payload.labels)
   }
 
   applySceneLayerObjectsToCache(mapId, payload)
@@ -518,6 +545,17 @@ const currentImageOverlayObject = computed(() => {
 const currentRoadObjects = computed<LayerObject[]>(() => {
   if (!currentMapId.value) return []
   return readSceneLayerObjectsForMap(currentMapId.value).roads
+})
+
+const currentLabelObjects = computed<LayerObject[]>(() => {
+  if (!currentMapId.value) return []
+  return readSceneLayerObjectsForMap(currentMapId.value).labels
+})
+
+const selectedLabelId = ref<string | null>(null)
+
+const selectedLabel = computed(() => {
+  return currentLabelObjects.value.find((label) => String(label.objectId) === String(selectedLabelId.value || '')) || null
 })
 
 const selectedRoad = computed(() => {
@@ -794,6 +832,281 @@ const runtimeRoadObjects = computed<LayerObject[]>(() => {
   return [...currentRoadObjects.value, draftObject]
 })
 
+// Text/Labels layer -- Build Tool Philosophy's "a completed object
+// transitions naturally into editing": one lifted draft (`editingLabelDraft`)
+// backs BOTH authoring a brand new Label (Text tool, click-to-place,
+// `isNewLabelDraft` true, nothing persisted until Save) and editing an
+// EXISTING one (Select tool, `isNewLabelDraft` false) -- the same
+// unification MapRoadEditor.vue's own header documents as the pattern to
+// follow for future Scene Graph object editors. `objectId` is generated
+// client-side up front (same as buildRoadObjectFromVertices) so the live
+// preview below and the eventual persisted object share one id from the
+// start.
+type MapLabelDraft = MapLabelStyle & {
+  objectId: string
+  text: string
+  x: number
+  y: number
+}
+
+const editingLabelDraft = ref<MapLabelDraft | null>(null)
+const isNewLabelDraft = ref(false)
+const savingLabel = ref(false)
+const labelSaveError = ref('')
+const moveLabelActive = ref(false)
+const labelMoveOriginalPosition = ref<{ x: number; y: number } | null>(null)
+
+// A small, fixed, visible nudge -- not proportional to zoom/map scale --
+// so "Duplicate" always lands clearly offset from the source label
+// regardless of how far in/out the author is currently zoomed.
+const LABEL_DUPLICATE_OFFSET = 24
+
+function generateLabelObjectId() {
+  return `label-${currentMapId.value}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function labelDraftFromObject(label: LayerObject): MapLabelDraft {
+  return {
+    ...normalizeMapLabelStyle(label.style),
+    objectId: label.objectId,
+    text: String(label.properties?.text || ''),
+    x: Number(label.geometry?.coordinates?.x) || 0,
+    y: Number(label.geometry?.coordinates?.y) || 0,
+  }
+}
+
+function buildLabelObjectFromDraft(draft: MapLabelDraft, existing: LayerObject | null): LayerObject {
+  const now = new Date().toISOString()
+  const text = String(draft.text || '')
+  const firstLine = text.split('\n')[0] || text
+
+  return {
+    objectId: draft.objectId,
+    objectType: 'label',
+    objectSchemaVersion: '1',
+    visible: true,
+    geometry: {
+      type: 'point',
+      coordinates: { x: Number(draft.x), y: Number(draft.y) },
+    },
+    properties: { text },
+    style: {
+      fontFamily: draft.fontFamily,
+      fontSize: draft.fontSize,
+      color: draft.color,
+      bold: draft.bold,
+      italic: draft.italic,
+      align: draft.align,
+      rotation: draft.rotation,
+      letterSpacing: draft.letterSpacing,
+      haloColor: draft.haloColor,
+      haloWidth: draft.haloWidth,
+      opacity: draft.opacity,
+    },
+    createdAt: String(existing?.createdAt || now),
+    updatedAt: now,
+    name: firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine || 'Label',
+  }
+}
+
+// Live-preview source for the renderer -- the SAME buildLabelObjectFromDraft
+// used at Save time feeds both an in-progress NEW draft (appended, not yet
+// in currentLabelObjects) and edits to an EXISTING, already-selected label
+// (substituted in place by objectId) into the exact objects list the
+// renderer draws -- satisfying "use the same rendering logic for editing
+// previews and the actual map" without a second rendering path. Nothing
+// here is persisted; only saveLabelEditor() writes through
+// syncCurrentLabelObjects.
+const runtimeLabelObjects = computed<LayerObject[]>(() => {
+  if (!editingLabelDraft.value) return currentLabelObjects.value
+
+  const draftObject = buildLabelObjectFromDraft(editingLabelDraft.value, isNewLabelDraft.value ? null : selectedLabel.value)
+
+  if (isNewLabelDraft.value) {
+    return [...currentLabelObjects.value, draftObject]
+  }
+
+  return currentLabelObjects.value.map((label) => (label.objectId === draftObject.objectId ? draftObject : label))
+})
+
+async function syncCurrentLabelObjects(objects: LayerObject[]) {
+  if (!currentMapId.value) return
+  await writeSceneLayerObjectsForMap(currentMapId.value, { labels: objects })
+}
+
+function closeLabelEditor() {
+  editingLabelDraft.value = null
+  selectedLabelId.value = null
+  isNewLabelDraft.value = false
+  labelSaveError.value = ''
+  moveLabelActive.value = false
+  labelMoveOriginalPosition.value = null
+}
+
+// Mirrors openNewPinEditor's click-to-place convention exactly: a map
+// click while the Text tool is active always starts a FRESH, unsaved
+// draft at the clicked point -- including when one was already open
+// (same "click again abandons the previous unsaved draft" behavior
+// openNewPinEditor already has), so nothing here needs its own ghost-
+// object guard beyond "never write until Save."
+function openNewLabelDraft(coords: { x: number; y: number }) {
+  if (mode.value !== 'build' || activeBuildTool.value !== 'text') return
+
+  labelSaveError.value = ''
+  moveLabelActive.value = false
+  labelMoveOriginalPosition.value = null
+  selectedLabelId.value = null
+  isNewLabelDraft.value = true
+
+  editingLabelDraft.value = {
+    ...MAP_LABEL_STYLE_DEFAULTS,
+    objectId: generateLabelObjectId(),
+    text: '',
+    x: coords.x,
+    y: coords.y,
+  }
+}
+
+function selectLabel(id: string) {
+  if (mode.value !== 'build' || activeBuildTool.value !== 'select') return
+
+  isNewLabelDraft.value = false
+  selectedLabelId.value = selectedLabelId.value === id ? null : id
+
+  if (selectedLabelId.value) {
+    selectedPinId.value = null
+    selectedRoadId.value = null
+  } else {
+    editingLabelDraft.value = null
+  }
+}
+
+async function saveLabelEditor() {
+  if (!editingLabelDraft.value || !currentMapId.value) return
+
+  const textResult = validateMapLabelText(editingLabelDraft.value.text)
+  if (!textResult.ok) {
+    labelSaveError.value = 'Enter some text for this label.'
+    return
+  }
+
+  labelSaveError.value = ''
+  savingLabel.value = true
+
+  try {
+    const builtObject = buildLabelObjectFromDraft(
+      editingLabelDraft.value,
+      isNewLabelDraft.value ? null : selectedLabel.value
+    )
+
+    if (isNewLabelDraft.value) {
+      await syncCurrentLabelObjects([...currentLabelObjects.value, builtObject])
+    } else {
+      await syncCurrentLabelObjects(
+        currentLabelObjects.value.map((label) => (label.objectId === builtObject.objectId ? builtObject : label))
+      )
+    }
+
+    isNewLabelDraft.value = false
+    selectedLabelId.value = builtObject.objectId
+    // Creation naturally transitions into editing, same as a completed
+    // Road -- switch to the Select tool so the existing inspector
+    // convention (re)opens for it.
+    setActiveBuildTool('select')
+  } catch (error) {
+    console.error('Failed to save label', error)
+    labelSaveError.value = 'Failed to save. Try again.'
+  } finally {
+    savingLabel.value = false
+  }
+}
+
+async function deleteSelectedLabel() {
+  if (!selectedLabelId.value) return
+
+  const labelId = String(selectedLabelId.value)
+  await syncCurrentLabelObjects(currentLabelObjects.value.filter((label) => String(label.objectId) !== labelId))
+  closeLabelEditor()
+}
+
+async function duplicateSelectedLabel() {
+  if (!selectedLabel.value || !currentMapId.value) return
+
+  const now = new Date().toISOString()
+  const source = selectedLabel.value
+  const duplicate: LayerObject = {
+    ...source,
+    objectId: generateLabelObjectId(),
+    geometry: {
+      type: 'point',
+      coordinates: {
+        x: Number(source.geometry?.coordinates?.x || 0) + LABEL_DUPLICATE_OFFSET,
+        y: Number(source.geometry?.coordinates?.y || 0) + LABEL_DUPLICATE_OFFSET,
+      },
+    },
+    createdAt: now,
+    updatedAt: now,
+  }
+
+  await syncCurrentLabelObjects([...currentLabelObjects.value, duplicate])
+  isNewLabelDraft.value = false
+  selectedLabelId.value = duplicate.objectId
+}
+
+// Native pointer-drag was explicitly NOT implemented for this pass --
+// Pin Repositioning's own click-based "Move" convention is reused
+// instead, matching every other draggable-feeling object this renderer
+// has (nothing in WorldMapLeaflet.client.vue sets Leaflet's own
+// `draggable` marker option anywhere, confirmed by inspection, not just
+// Pins -- see its resolvedPins/renderPins for the identical pattern):
+// click "Move" in the editor, then the next map click relocates the
+// draft; Escape restores the snapshot taken when Move started. A future
+// pass could add real drag-to-move, but this one deliberately keeps
+// parity with the existing tools instead of introducing the first
+// native-drag interaction in this renderer for just one object type.
+function startMoveLabel() {
+  if (!editingLabelDraft.value) return
+  labelMoveOriginalPosition.value = { x: editingLabelDraft.value.x, y: editingLabelDraft.value.y }
+  moveLabelActive.value = true
+}
+
+function cancelMoveLabel() {
+  if (labelMoveOriginalPosition.value && editingLabelDraft.value) {
+    editingLabelDraft.value.x = labelMoveOriginalPosition.value.x
+    editingLabelDraft.value.y = labelMoveOriginalPosition.value.y
+  }
+  moveLabelActive.value = false
+  labelMoveOriginalPosition.value = null
+}
+
+function confirmMoveLabel() {
+  moveLabelActive.value = false
+  labelMoveOriginalPosition.value = null
+}
+
+// Hydrates the draft from the selected, PERSISTED label only -- an
+// in-progress NEW draft (isNewLabelDraft) owns editingLabelDraft itself
+// and must not be clobbered by this (selectedLabel is null for it
+// anyway, since it isn't in currentLabelObjects yet). Only resets when
+// selection moves to a *different* label, so an in-progress edit
+// survives an unrelated concurrent refresh (realtime catch-up/broadcast)
+// of this map's other layer objects -- same guard MapRoadEditor's own
+// watch(selectedRoad, ...) uses. If the open editor's target was deleted
+// elsewhere, `label` becomes null and the editor closes cleanly.
+watch(selectedLabel, (label) => {
+  if (isNewLabelDraft.value) return
+
+  if (!label) {
+    editingLabelDraft.value = null
+    return
+  }
+
+  if (editingLabelDraft.value?.objectId !== label.objectId) {
+    editingLabelDraft.value = labelDraftFromObject(label)
+    labelSaveError.value = ''
+  }
+})
+
 const pins = ref<any[]>([])
 
 function isPinVisible(pin: any) {
@@ -932,6 +1245,16 @@ watch(
   { immediate: true, deep: true }
 )
 
+watch(
+  runtimeLabelObjects,
+  (objects) => {
+    const labelsLayer = scene.value.layers.find((layer) => layer.id === 'labels')
+    if (!labelsLayer) return
+    labelsLayer.objects = objects
+  },
+  { immediate: true, deep: true }
+)
+
 const selectedPinId = ref<string | null>(null)
 
 watch(currentMapId, () => {
@@ -940,6 +1263,7 @@ watch(currentMapId, () => {
   imageOverlaySaveError.value = ''
   roadDraftVertices.value = []
   selectedRoadId.value = null
+  closeLabelEditor()
   // Cleared eagerly (not just reassigned once the new map's own fetch
   // resolves) so the previous map's overrides can never flash against
   // the next map's objects for the instant between switching and that
@@ -955,6 +1279,7 @@ watch(mode, (value) => {
     activeBuildTool.value = 'select'
     closeImageOverlayEditor()
     closePinEditor()
+    closeLabelEditor()
     roadDraftVertices.value = []
     return
   }
@@ -984,6 +1309,32 @@ function toggleSceneLayer(payload: { layerId: string; visible: boolean }) {
   if (payload.layerId === 'pins') {
     showPins.value = payload.visible
   }
+}
+
+// Shared Layer Visibility pass -- an Owner/GM can hide/reveal an ENTIRE
+// Scene-layer bucket (Image Overlays, Roads, Labels) from every Player,
+// distinct from toggleSceneLayer above (personal, client-side only,
+// never reaches the server). Reuses the EXACT same mechanism each
+// individual object's own "Visibility" section already uses --
+// effectiveObjectVisibility/setObjectVisibility keyed by the layer's own
+// id instead of one object's objectId -- and the server-side enforcement
+// server/api/.../layer-objects/index.get.ts's own "Shared Text layer
+// visibility pass" added. `pins` is deliberately excluded: pins never
+// go through isLayerReadable/layer_visibility at all (they have their
+// own, separate map-level pin_default_visibility mechanism), so a
+// control here would silently do nothing for that layer.
+const layerAudienceVisibility = computed(() => {
+  const result: Record<string, 'world' | 'private'> = {}
+  for (const layer of scene.value.layers) {
+    if (layer.id === 'pins') continue
+    result[layer.id] = effectiveObjectVisibility(layer.id)
+  }
+  return result
+})
+
+function setLayerAudienceVisibility(payload: { layerId: string; visibility: 'world' | 'private' }) {
+  if (payload.layerId === 'pins') return
+  setObjectVisibility(payload.layerId, payload.visibility)
 }
 
 function imageOverlayObjectToDraft(object: LayerObject) {
@@ -1147,6 +1498,7 @@ function selectPin(id: string) {
   if (selectedPinId.value) {
     selectedRoadId.value = null
     searchSelectedEntity.value = null
+    closeLabelEditor()
   }
 }
 
@@ -1155,6 +1507,7 @@ function selectRoad(id: string) {
   selectedRoadId.value = selectedRoadId.value === id ? null : id
   if (selectedRoadId.value) {
     selectedPinId.value = null
+    closeLabelEditor()
   }
 }
 
@@ -1249,6 +1602,16 @@ function setActiveBuildTool(tool: BuildTool) {
 
   if (tool !== 'road') {
     roadDraftVertices.value = []
+  }
+
+  // Only an in-progress, UNSAVED new Label draft is force-discarded on
+  // tool switch (ghost-free, same as Pin/Overlay above) -- editing an
+  // EXISTING, already-persisted label (isNewLabelDraft false) behaves
+  // like Road's own selectedRoadId/editingRoadDraft: it survives a tool
+  // switch, just hidden by the editor panel's own `activeBuildTool`
+  // check, and reappears if the Select tool is switched back to.
+  if (tool !== 'text' && isNewLabelDraft.value) {
+    closeLabelEditor()
   }
 }
 
@@ -1360,6 +1723,18 @@ function onBuildKeydown(event: KeyboardEvent) {
     return
   }
 
+  if (mode.value === 'build' && activeBuildTool.value === 'text' && editingLabelDraft.value) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (moveLabelActive.value) {
+        cancelMoveLabel()
+      } else {
+        closeLabelEditor()
+      }
+    }
+    return
+  }
+
   if (mode.value !== 'build' || activeBuildTool.value !== 'road') return
   if (roadDraftVertices.value.length === 0) return
 
@@ -1439,6 +1814,20 @@ function onMapClick(coords: { x: number; y: number; nodeRef?: string | null; jun
 
   if (activeBuildTool.value === 'road') {
     onRoadMapClick(coords)
+    return
+  }
+
+  if (activeBuildTool.value === 'text') {
+    // While repositioning the Label currently open in the editor, a map
+    // click updates its draft position instead of starting a new one --
+    // same pattern as Pin repositioning above.
+    if (moveLabelActive.value && editingLabelDraft.value) {
+      editingLabelDraft.value.x = Number(coords.x)
+      editingLabelDraft.value.y = Number(coords.y)
+      return
+    }
+
+    openNewLabelDraft(coords)
   }
 }
 
@@ -1920,12 +2309,15 @@ watch(pendingSearchSelection, async (selection) => {
         :pins="visiblePins"
         :selected-pin-id="selectedPinId"
         :selected-road-id="selectedRoadId"
+        :selected-label-id="selectedLabelId"
         :editing-road-style="editingRoadStylePreview"
-        :build-mode="mode === 'build' && (activeBuildTool === 'pin' || activeBuildTool === 'road')"
+        :build-mode="mode === 'build' && (activeBuildTool === 'pin' || activeBuildTool === 'road' || activeBuildTool === 'text')"
         :road-mode="mode === 'build' && activeBuildTool === 'road'"
+        :label-interactive="mode === 'build'"
         :viewport-insets="mapViewportInsets"
         @select-pin="selectPin"
         @select-road="selectRoad"
+        @select-label="selectLabel"
         @map-click="onMapClick"
         @map-double-click="onMapDoubleClick"
       />
@@ -1960,8 +2352,11 @@ watch(pendingSearchSelection, async (selection) => {
       :open="showLayerPanel"
       :scene="scene"
       :show-trigger="false"
+      :can-manage-visibility="canManageVisibility"
+      :layer-visibility="layerAudienceVisibility"
       @close="showLayerPanel = !showLayerPanel"
       @toggle-layer="toggleSceneLayer"
+      @set-layer-visibility="setLayerAudienceVisibility"
     />
 
     <div
@@ -2011,6 +2406,16 @@ watch(pendingSearchSelection, async (selection) => {
         @click="setActiveBuildTool('pin')"
       >
         Pin
+      </button>
+
+      <button
+        v-if="mode === 'build'"
+        type="button"
+        class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        :aria-pressed="activeBuildTool === 'text'"
+        @click="setActiveBuildTool('text')"
+      >
+        Text
       </button>
 
       <button
@@ -2081,6 +2486,25 @@ watch(pendingSearchSelection, async (selection) => {
       @save="saveRoadEditor"
       @delete="deleteSelectedRoad"
       @set-visibility="(value) => selectedRoad && setObjectVisibility(selectedRoad.objectId, value)"
+    />
+
+    <MapLabelEditor
+      :open="Boolean(editingLabelDraft) && (activeBuildTool === 'text' || activeBuildTool === 'select')"
+      :is-new="isNewLabelDraft"
+      :editing-label="editingLabelDraft"
+      :saving="savingLabel"
+      :save-error="labelSaveError"
+      :move-active="moveLabelActive"
+      :can-manage-visibility="canManageVisibility"
+      :visibility="selectedLabel ? effectiveObjectVisibility(selectedLabel.objectId) : 'world'"
+      @close="closeLabelEditor"
+      @save="saveLabelEditor"
+      @delete="deleteSelectedLabel"
+      @duplicate="duplicateSelectedLabel"
+      @start-move="startMoveLabel"
+      @cancel-move="cancelMoveLabel"
+      @confirm-move="confirmMoveLabel"
+      @set-visibility="(value) => selectedLabel && setObjectVisibility(selectedLabel.objectId, value)"
     />
 
     <MapPinEditor

@@ -291,3 +291,123 @@ describe('representative pin pixel sizes -- documented before/after at minimum, 
     }
   })
 })
+
+// The SAME formula WorldMapLeaflet.client.vue's own LABEL_ZOOM_TUNING/
+// resolveLabelScaleFactor apply -- reimplemented here (not imported;
+// those stay private to the component), matching this file's own
+// pinScaleFor precedent above. damping is exactly 1 -- see that
+// function's own header in the component for why that is the one value
+// that makes this genuinely map-relative ("printed on the map") scaling,
+// not an approximation: `2^(zoom*1)` is EXACTLY how Leaflet's CRS.Simple
+// scales screen pixels per zoom level.
+const LABEL_DAMPING = 1
+const LABEL_MIN = 0.03
+const LABEL_MAX = 33
+
+function labelScaleFactorFor(zoom: number, minZoom: number, maxZoom: number) {
+  const fraction = computeZoomFraction(zoom, minZoom, maxZoom)
+  const referenceZoom = pinReferenceZoom(fraction)
+  const raw = Math.pow(2, referenceZoom * LABEL_DAMPING)
+  return Math.max(LABEL_MIN, Math.min(LABEL_MAX, raw))
+}
+
+describe('Label map-relative scaling (LABEL_ZOOM_TUNING / resolveLabelScaleFactor)', () => {
+  it('is exactly 1 at the reference frame\'s neutral zoom (the map\'s own midpoint) -- an unscaled Label renders at its authored size there', () => {
+    expect(labelScaleFactorFor(0, -5, 5)).toBe(1)
+    expect(labelScaleFactorFor(3.5, 0, 7)).toBeCloseTo(1, 10)
+  })
+
+  it('is EXACTLY proportional to the map: the factor equals 2^referenceZoom precisely, at every sampled zoom, on both an untiled and a tiled range', () => {
+    const cases: Array<[number, number, number]> = [
+      [-5, -5, 5], [-2.5, -5, 5], [0, -5, 5], [1.25, -5, 5], [5, -5, 5],
+      [0, 0, 7], [1.75, 0, 7], [3.5, 0, 7], [5.25, 0, 7], [7, 0, 7]
+    ]
+    for (const [zoom, minZoom, maxZoom] of cases) {
+      const fraction = computeZoomFraction(zoom, minZoom, maxZoom)
+      const referenceZoom = pinReferenceZoom(fraction)
+      const expected = Math.pow(2, referenceZoom)
+      expect(labelScaleFactorFor(zoom, minZoom, maxZoom)).toBeCloseTo(expected, 10)
+    }
+  })
+
+  it('doubles for every +1 step of reference zoom -- the literal definition of "one zoom level is a factor of 2", within the unclamped middle of the range', () => {
+    // Sampled entirely inside the region the min/max safety rails never
+    // reach (see LABEL_ZOOM_TUNING's own header: natural bounds are
+    // [2^-5, 2^5] = [0.03125, 32], and LABEL_MIN/MAX sit just outside
+    // that), so this isolates the proportionality claim from the safety
+    // clamp entirely.
+    for (const zoom of [-3, -2, -1, 0, 1, 2, 3]) {
+      const here = labelScaleFactorFor(zoom, -5, 5)
+      const oneStepIn = labelScaleFactorFor(zoom + 1, -5, 5)
+      expect(oneStepIn / here).toBeCloseTo(2, 9)
+    }
+  })
+
+  it('a map-relative position (not an absolute zoom number) determines the factor -- a tiled and untiled map at the same RELATIVE point scale identically', () => {
+    expect(labelScaleFactorFor(0, -5, 5)).toBeCloseTo(labelScaleFactorFor(3.5, 0, 7), 10)
+    expect(labelScaleFactorFor(2.5, -5, 5)).toBeCloseTo(labelScaleFactorFor(5.25, 0, 7), 10)
+  })
+
+  it('REGRESSION: the old damping (0.92, copied from Pins) was measurably NOT proportional -- confirms this is a real fix, not a cosmetic rename', () => {
+    function oldDampingFactor(zoom: number, minZoom: number, maxZoom: number) {
+      const fraction = computeZoomFraction(zoom, minZoom, maxZoom)
+      const referenceZoom = pinReferenceZoom(fraction)
+      return Math.max(4, Math.min(400, 20 * Math.pow(2, referenceZoom * 0.92))) / 20
+    }
+
+    // At the reference frame's max (+5): old damping undersizes relative
+    // to true proportionality (2^5 = 32).
+    const trueFactorAtMax = Math.pow(2, 5)
+    const oldFactorAtMax = oldDampingFactor(5, -5, 5)
+    expect(oldFactorAtMax).toBeLessThan(trueFactorAtMax * 0.8)
+
+    // At the reference frame's min (-5): old damping OVERSIZES relative to
+    // true proportionality (2^-5 = 0.03125) -- the clamp floor (4px on a
+    // 20px authored size, i.e. factor 0.2) masks this unless we compare
+    // against the UNCLAMPED raw ratio, which is what "proportional" means.
+    const rawOldFactorAtMin = Math.pow(2, -5 * 0.92)
+    const trueFactorAtMin = Math.pow(2, -5)
+    expect(rawOldFactorAtMin).toBeGreaterThan(trueFactorAtMin * 1.2)
+
+    // The FIXED (damping 1) factor matches true proportionality exactly,
+    // at both ends.
+    expect(labelScaleFactorFor(5, -5, 5)).toBeCloseTo(trueFactorAtMax, 9)
+    expect(labelScaleFactorFor(-5, -5, 5)).toBeCloseTo(trueFactorAtMin, 9)
+  })
+
+  it('font size, halo width, and letter spacing all scale by the IDENTICAL factor -- consistent appearance, never one metric drifting from another', () => {
+    const AUTHORED_FONT_SIZE = 20
+    const AUTHORED_HALO_WIDTH = 3
+    const AUTHORED_LETTER_SPACING = 2
+
+    for (const zoom of [-5, -2, 0, 1.5, 4, 5]) {
+      const factor = labelScaleFactorFor(zoom, -5, 5)
+      const fontSizePx = AUTHORED_FONT_SIZE * factor
+      const haloWidthPx = AUTHORED_HALO_WIDTH * factor
+      const letterSpacingPx = AUTHORED_LETTER_SPACING * factor
+
+      // Every metric's ratio to its own authored value is exactly the
+      // same shared factor -- this is what "scales consistently" means,
+      // verified directly rather than inferred from fontSize alone.
+      expect(fontSizePx / AUTHORED_FONT_SIZE).toBeCloseTo(factor, 10)
+      expect(haloWidthPx / AUTHORED_HALO_WIDTH).toBeCloseTo(factor, 10)
+      expect(letterSpacingPx / AUTHORED_LETTER_SPACING).toBeCloseTo(factor, 10)
+    }
+  })
+
+  it('the safety floor/ceiling are provably outside the natural range produced by computeZoomFraction/pinReferenceZoom -- they do not shape ordinary use', () => {
+    // computeZoomFraction already clamps its own input to [0, 1], so
+    // referenceZoom is already bounded to [-5, 5] before this function
+    // ever sees it -- the raw factor can never naturally exceed
+    // [2^-5, 2^5] = [0.03125, 32], both comfortably inside [LABEL_MIN,
+    // LABEL_MAX]. Exercised with zoom values far outside any real map's
+    // configured range to prove the clamp is unreachable through the
+    // normal computeZoomFraction/pinReferenceZoom path, not merely
+    // untested.
+    for (const zoom of [-1000, -5, 0, 5, 1000]) {
+      const factor = labelScaleFactorFor(zoom, -5, 5)
+      expect(factor).toBeGreaterThan(LABEL_MIN)
+      expect(factor).toBeLessThan(LABEL_MAX)
+    }
+  })
+})

@@ -3,7 +3,7 @@
 // (primary interaction, finish, cancel, undo). Every future Build Tool
 // (Regions, Lighting, Walls, Fog, Tokens, ...) should add an entry to
 // `copyByTool` below rather than introducing a parallel HUD.
-type BuildToolId = 'select' | 'pin' | 'image-overlay' | 'road'
+type BuildToolId = 'select' | 'pin' | 'image-overlay' | 'road' | 'text'
 
 type BuildToolHudCopy = {
   label: string
@@ -40,6 +40,12 @@ const copyByTool: Record<BuildToolId, BuildToolHudCopy> = {
     finish: 'Double-click to finish.',
     cancel: 'Esc to cancel.',
     undo: 'Backspace removes the previous vertex.',
+  },
+  text: {
+    label: 'Text Tool',
+    description: 'Places a text label on the map.',
+    primary: 'Click to place a label.',
+    cancel: 'Esc to cancel.',
   },
 }
 

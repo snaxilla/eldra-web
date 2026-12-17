@@ -133,6 +133,16 @@ async function findRow(mapId: string, objectId: string): Promise<any | null> {
   return Array.isArray(res?.data) ? res.data[0] || null : null
 }
 
+// Read-only lookup of a single object, by the same (mapId, objectId) key
+// updateLayerObject/deleteLayerObject already scope their own lookups by.
+// Used by write routes that need to see the EXISTING object before
+// deciding how to validate a patch (see map-label-validation.ts) without
+// duplicating findRow's own query.
+export async function getLayerObject(mapId: string, objectId: string): Promise<StoredLayerObject | null> {
+  const row = await findRow(mapId, objectId)
+  return row ? fromPersistenceRow(row) : null
+}
+
 export async function listLayerObjects(mapId: string, layerId?: string): Promise<StoredLayerObject[]> {
   const filter: Record<string, any> = {
     map_id: { _eq: mapId }

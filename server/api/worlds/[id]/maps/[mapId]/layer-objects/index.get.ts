@@ -28,16 +28,34 @@ export default defineEventHandler(async (event) => {
 
   const objects = await listLayerObjects(mapId, layerId)
 
-  // GM Visibility Controls pass: the key checked here is each object's
-  // OWN `objectId`, not the shared Scene-layer bucket id
-  // ('image-overlays'/'roads') every overlay/road on a map shares --
-  // see server/utils/map-visibility.ts's own header for why that
-  // distinction is load-bearing (keying on the bucket id could only
-  // ever hide or reveal every overlay, or every road, together, never
-  // "an individual overlay or road"). A map/object combination with no
-  // override at all (every existing map today) passes every object
-  // through unchanged, inheriting the map's own visibility.
-  const readableObjects = objects.filter((entry) => isLayerReadable(principal, mapInfo, entry.object.objectId))
+  // GM Visibility Controls pass: per-OBJECT override, keyed by each
+  // object's own `objectId` -- see map-visibility.ts's own header for why
+  // that distinction is load-bearing (keying on the bucket id alone could
+  // only ever hide or reveal every overlay/road/label together, never
+  // "an individual" one). A map/object combination with no override at
+  // all (every existing map today) passes every object through
+  // unchanged, inheriting the map's own visibility.
+  //
+  // Text/Labels layer pass -- found while verifying the new 'labels'
+  // layer actually participates in shared layer-level visibility: this
+  // filter previously checked ONLY the per-object key above, never the
+  // shared Scene-layer BUCKET id ('image-overlays' | 'roads' | 'labels')
+  // every object of that type shares -- even though `layer_visibility` is
+  // a generic `Record<string, visibility>` that `layer-visibility.post.ts`
+  // already lets a GM set to ANY string key (including a bucket id, not
+  // only a real objectId), and `isLayerReadable` itself has never cared
+  // what its `layerId` argument means, only whether an entry exists for
+  // it. The data model and write route were already generic enough for a
+  // shared "hide this whole layer from Players" override -- this read
+  // side simply never consulted it. Fixed by ALSO checking the object's
+  // own `layerId` (the bucket it belongs to), ANDed with the existing
+  // per-object check -- closes this gap for every object type this route
+  // serves (image-overlay, road, label), not only Labels, since they all
+  // share this one filter.
+  const readableObjects = objects.filter((entry) =>
+    isLayerReadable(principal, mapInfo, entry.layerId) &&
+    isLayerReadable(principal, mapInfo, entry.object.objectId)
+  )
 
   // Rewrite any persisted image-overlay artwork URL to the map-scoped
   // gated route (server/utils/map-visibility.ts), not whatever the

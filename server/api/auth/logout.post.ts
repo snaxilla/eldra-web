@@ -3,7 +3,7 @@
 // also revokes the OIDC session, security-critical logic with no prior
 // test coverage -- is directly unit-testable under plain Vitest.
 import { defineEventHandler, deleteCookie, getCookie } from 'h3'
-import { directusRequest, getSessionToken } from '../../utils/directus'
+import { directusRequest, getSessionToken, invalidateRefreshRotationGrace } from '../../utils/directus'
 import { clearEldraSessionCookie, getEldraSessionToken, revokeEldraSession } from '../../utils/eldra-sessions'
 import { clearLocalSessionCookie, getLocalSessionToken, resolveLocalSession, revokeLocalSession } from '../../utils/local-sessions'
 
@@ -48,6 +48,17 @@ export default defineEventHandler(async (event) => {
   const refreshToken = getCookie(event, 'eldra_refresh') || ''
 
   if (refreshToken) {
+    // Purged BEFORE the (best-effort, catch-swallowed) Directus call below
+    // -- a remembered rotation for this session must not outlive the
+    // caller's explicit logout even if the Directus call itself fails or
+    // the process crashes between the two. See
+    // server/utils/directus.ts's refreshDirectusSession header ("REUSABLE
+    // WITHIN THE WINDOW, NOT SINGLE-USE") for why this matters: without
+    // it, a straggler request still holding this session's pre-rotation
+    // cookie could be handed a working session back within the grace
+    // window even after the user explicitly logged out.
+    invalidateRefreshRotationGrace(refreshToken)
+
     try {
       // `unauthenticated: true` for the same reason as
       // server/api/auth/login.post.ts: `/auth/logout` authenticates by

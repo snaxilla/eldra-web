@@ -3,7 +3,7 @@
 // tests are as much about what must be REJECTED as what is accepted.
 
 import { describe, expect, it } from 'vitest'
-import { buildLoginRedirect, resolvePostLoginDestination, safeRedirectTarget } from '../../app/utils/safeRedirect'
+import { buildLoginRedirect, resolvePostLoginDestination, safeRedirectTarget, shouldRedirectToLoginAfterSessionLoss } from '../../app/utils/safeRedirect'
 
 describe('safeRedirectTarget -- accepts internal paths', () => {
   it('accepts the world admin route that triggered this fix', () => {
@@ -131,5 +131,30 @@ describe('buildLoginRedirect', () => {
   it('round-trips cleanly through resolvePostLoginDestination', () => {
     const location = buildLoginRedirect('/worlds/12/admin')
     expect(resolvePostLoginDestination(location.query.redirect)).toBe('/worlds/12/admin')
+  })
+})
+
+// app/plugins/auth-init.client.ts -- production regression, 2026-12-17
+// (auth-loss bug, kept separate from the Campaign/Party stale-read fix).
+// A session that dies MID-SPA-session, after route-entry middleware
+// already let the visitor onto a guarded page, must still redirect to
+// sign-in rather than leaving the workspace shell mounted over a stream of
+// 401s. Extracted as a pure function so this decision is directly testable
+// without mocking Nuxt's `#app`/plugin runtime.
+describe('shouldRedirectToLoginAfterSessionLoss', () => {
+  it('redirects on a genuine was-authenticated -> now-not transition', () => {
+    expect(shouldRedirectToLoginAfterSessionLoss({ wasAuthenticated: true, isAuthenticated: false, currentPath: '/worlds/12' })).toBe(true)
+  })
+
+  it('does not redirect when the visitor was never authenticated in the first place -- that is route-entry middleware\'s own job', () => {
+    expect(shouldRedirectToLoginAfterSessionLoss({ wasAuthenticated: false, isAuthenticated: false, currentPath: '/worlds/12' })).toBe(false)
+  })
+
+  it('does not redirect when the session is (still) authenticated', () => {
+    expect(shouldRedirectToLoginAfterSessionLoss({ wasAuthenticated: true, isAuthenticated: true, currentPath: '/worlds/12' })).toBe(false)
+  })
+
+  it('never redirects while already on the login page, to avoid a redirect loop', () => {
+    expect(shouldRedirectToLoginAfterSessionLoss({ wasAuthenticated: true, isAuthenticated: false, currentPath: '/login' })).toBe(false)
   })
 })

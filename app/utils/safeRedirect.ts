@@ -78,3 +78,23 @@ export function resolvePostLoginDestination(redirectQuery: unknown, fallback: st
 export function buildLoginRedirect(path: string): { path: string; query: { redirect: string } } {
   return { path: '/login', query: { redirect: path } }
 }
+
+// Extracted as a pure function, same reasoning server/utils/directus.ts's
+// resolveUserRequestCredential documents for its own decision logic, so
+// the one new rule app/plugins/auth-init.client.ts needs (production
+// regression, 2026-12-17: "a session that dies MID-SPA-session, after
+// route-entry middleware already let the visitor in, must still redirect
+// to sign-in") is directly testable without mocking Nuxt's `#app`/plugin
+// runtime, which no test in this repo currently does.
+//
+// True only on a genuine was-authenticated -> now-not transition, never on
+// "was never authenticated in the first place" (middleware/auth.ts's own
+// job at route entry, not this plugin's) -- and never on the login route
+// itself, so this can never redirect-loop against its own navigation.
+export function shouldRedirectToLoginAfterSessionLoss(input: {
+  wasAuthenticated: boolean
+  isAuthenticated: boolean
+  currentPath: string
+}): boolean {
+  return input.wasAuthenticated && !input.isAuthenticated && input.currentPath !== '/login'
+}

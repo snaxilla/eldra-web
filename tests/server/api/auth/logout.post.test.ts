@@ -13,9 +13,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { H3Event } from 'h3'
 
-const { directusRequestMock, getSessionTokenMock, clearEldraSessionCookieMock, getEldraSessionTokenMock, revokeEldraSessionMock } = vi.hoisted(() => ({
+const { directusRequestMock, getSessionTokenMock, invalidateRefreshRotationGraceMock, clearEldraSessionCookieMock, getEldraSessionTokenMock, revokeEldraSessionMock } = vi.hoisted(() => ({
   directusRequestMock: vi.fn(),
   getSessionTokenMock: vi.fn(),
+  invalidateRefreshRotationGraceMock: vi.fn(),
   clearEldraSessionCookieMock: vi.fn(),
   getEldraSessionTokenMock: vi.fn(),
   revokeEldraSessionMock: vi.fn()
@@ -23,7 +24,8 @@ const { directusRequestMock, getSessionTokenMock, clearEldraSessionCookieMock, g
 
 vi.mock('../../../../server/utils/directus', () => ({
   directusRequest: directusRequestMock,
-  getSessionToken: getSessionTokenMock
+  getSessionToken: getSessionTokenMock,
+  invalidateRefreshRotationGrace: invalidateRefreshRotationGraceMock
 }))
 
 vi.mock('../../../../server/utils/eldra-sessions', () => ({
@@ -78,6 +80,7 @@ function clearedCookieNames(event: H3Event): string[] {
 beforeEach(() => {
   directusRequestMock.mockReset()
   getSessionTokenMock.mockReset()
+  invalidateRefreshRotationGraceMock.mockReset()
   clearEldraSessionCookieMock.mockReset()
   getEldraSessionTokenMock.mockReset()
   revokeEldraSessionMock.mockReset()
@@ -132,6 +135,32 @@ describe('POST /api/auth/logout', () => {
     await handler(fakeEvent())
 
     expect(directusRequestMock).not.toHaveBeenCalled()
+  })
+
+  // Auth-loss follow-up, 2026-12-17: a remembered refresh-token rotation
+  // must not survive an explicit logout -- see
+  // server/utils/directus.ts's refreshDirectusSession header ("LOGOUT/
+  // REVOCATION MUST STILL WIN") and
+  // tests/server/utils/directus-refresh-rotation-race.test.ts for the
+  // underlying mechanism this wiring feeds.
+  it('purges the refresh-rotation grace window for this session\'s refresh token when one is present', async () => {
+    await handler(fakeEvent({ eldra_refresh: 'refresh-token-to-purge' }))
+
+    expect(invalidateRefreshRotationGraceMock).toHaveBeenCalledWith('refresh-token-to-purge')
+  })
+
+  it('purges the grace window even when the Directus /auth/logout call itself fails', async () => {
+    directusRequestMock.mockRejectedValue(new Error('Directus unreachable'))
+
+    await handler(fakeEvent({ eldra_refresh: 'refresh-token-to-purge-2' }))
+
+    expect(invalidateRefreshRotationGraceMock).toHaveBeenCalledWith('refresh-token-to-purge-2')
+  })
+
+  it('does not attempt to purge anything when there is no refresh token to purge', async () => {
+    await handler(fakeEvent())
+
+    expect(invalidateRefreshRotationGraceMock).not.toHaveBeenCalled()
   })
 
   it('still clears cookies and returns ok even when Directus /auth/logout itself fails', async () => {

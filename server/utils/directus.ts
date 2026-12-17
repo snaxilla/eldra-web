@@ -99,6 +99,14 @@ export async function revokeDirectusSession(event: H3Event): Promise<void> {
 
   if (!refreshToken) return
 
+  // Purged regardless of whether the Directus call below succeeds or
+  // fails -- the refresh-rotation grace window (see
+  // invalidateRefreshRotationGrace's own header) must not survive the
+  // caller's INTENT to revoke this session even if Directus itself is
+  // unreachable, same "best-effort, but this side effect still happens"
+  // posture this function already documents for everything else.
+  invalidateRefreshRotationGrace(refreshToken)
+
   try {
     await directusRequest('/auth/logout', {
       method: 'POST',
@@ -151,6 +159,125 @@ export async function revokeDirectusSession(event: H3Event): Promise<void> {
 // network call at all, and again around the catch so an abort that
 // arrives WHILE the request is in flight is never swallowed into the
 // pre-existing "clear cookies, return null" branch below.
+// REFRESH-TOKEN-ROTATION RACE, GRACE WINDOW (production regression,
+// 2026-12-17). Directus rotates (invalidates) a refresh token on every
+// successful use. Two requests from the SAME browser that both still carry
+// the PRE-rotation cookie pair -- e.g. two page loads fired moments apart,
+// each dispatched over the wire before either had a chance to pick up the
+// other's Set-Cookie response -- independently call this function with the
+// IDENTICAL stale refresh token. `resolvePrincipal`'s in-flight coalescing
+// (authorization.ts) only shares a resolution across requests that overlap
+// WHILE one is still running; it does nothing for a second request that
+// arrives after the first has already settled and rotated the token at
+// Directus. Confirmed by direct reproduction on a disposable instance:
+// request 1 refreshes successfully; request 2, presenting the same
+// now-already-spent refresh token, gets rejected by Directus and this
+// function's own catch cleared ITS caller's cookies -- destroying a
+// perfectly good, freshly-rotated session the user had just re-established
+// a moment earlier. This is the confirmed mechanism behind "both the
+// Campaigns page and World Map began returning Authentication required"
+// during a single walkthrough, with re-login being the only way out.
+//
+// Fix: remember the (oldRefreshToken -> new tokens) outcome of every
+// successful rotation for a short grace window. A refresh call that fails
+// AND whose spent refresh token matches a recent successful rotation reuses
+// that rotation's result instead of clearing cookies -- the caller gets the
+// SAME fresh tokens the other request already obtained, rather than being
+// logged out for presenting a token that was valid until a few hundred
+// milliseconds ago. This does not extend any session's actual lifetime
+// (the underlying Directus session was already extended by the rotation
+// that already happened) and does not weaken revocation: a refresh token
+// that was NEVER successfully rotated (genuinely expired/revoked, or never
+// valid) still has no cache entry and fails exactly as before --
+// `clearSessionCookies` still runs for every real failure. Keyed by the
+// RAW refresh token value in memory only (never persisted, never logged),
+// bounded by the TTL below, so the window an attacker who somehow captured
+// an already-spent token could exploit this is both short and requires the
+// same token value a legitimate retry would also need.
+//
+// REUSABLE WITHIN THE WINDOW, NOT SINGLE-USE (correction, same day). A
+// burst of more than two requests sharing the same stale cookie pair --
+// reproduced directly with 4+ requests, deliberately staggered so each
+// later one arrives after the previous has already settled -- is NOT
+// one request racing one follower: it is one leader and MULTIPLE
+// followers, all presenting the identical spent token. An earlier version
+// of this fix deleted the grace entry on its first reuse, which recovered
+// exactly one follower and logged every subsequent one out -- the
+// burst-of-4+ case this correction closes. The entry now lives until its
+// TTL expires (still bounded -- see the sweep in rememberRotation below),
+// not until its first read, so every legitimate follower within the window
+// recovers, not only the first.
+//
+// LOGOUT/REVOCATION MUST STILL WIN. A entry surviving multiple reads is
+// only safe if it cannot outlive the session it belongs to --
+// invalidateRefreshRotationGrace (below) is called from the two real
+// revocation call sites (server/api/auth/logout.post.ts,
+// revokeDirectusSession's OIDC-displacement case) with whatever refresh
+// token is CURRENT at that moment, and purges that token's entire rotation
+// lineage (not just the one entry keyed by the exact token revoked -- an
+// EARLIER entry in the same chain, e.g. from a straggler that has not yet
+// consulted the cache, still points FORWARD to the now-revoked token and
+// must be purged too, or a late straggler could still receive it). Once
+// purged, a later straggler presenting any token in that lineage gets a
+// genuine cache miss and is logged out -- exactly as if no grace mechanism
+// existed. See this file's own test (directus-refresh-rotation-race.test.ts)
+// for both the burst-recovery and the post-logout-purge guarantees.
+//
+// RESIDUAL, PRE-EXISTING, NOT THIS MECHANISM'S DOING: Directus's own
+// ACCESS tokens are not individually revocable -- confirmed directly
+// against a disposable instance, an already-issued, not-yet-expired access
+// token still passed `/users/me` immediately after `/auth/logout` revoked
+// its refresh token/session. This grace cache never worsens that window:
+// it only ever replays an access token that Directus had ALREADY legitimately
+// issued before logout, for exactly as long as that token's own natural
+// TTL already allowed (unaffected by whether this mechanism exists at all)
+// -- never a new exchange with Directus performed on a revoked session's
+// behalf. The REFRESH half is what this mechanism actually guards, and the
+// purge above closes it.
+const REFRESH_ROTATION_GRACE_MS = 10_000
+type RotationGraceEntry = { accessToken: string; refreshToken: string; expiresAt: number }
+const refreshRotationGrace = new Map<string, RotationGraceEntry>()
+
+function rememberRotation(oldRefreshToken: string, accessToken: string, refreshToken: string): void {
+  refreshRotationGrace.set(oldRefreshToken, { accessToken, refreshToken, expiresAt: Date.now() + REFRESH_ROTATION_GRACE_MS })
+  // Opportunistic sweep -- this map is only ever written one entry at a
+  // time, right here, so an unbounded-growth scenario would require an
+  // unbounded number of concurrent logins between sweeps; a sweep on every
+  // write keeps it bounded by the login rate, not left to accumulate.
+  const now = Date.now()
+  for (const [key, entry] of refreshRotationGrace) {
+    if (entry.expiresAt <= now) refreshRotationGrace.delete(key)
+  }
+}
+
+// Exported so the two real revocation call sites (server/api/auth/
+// logout.post.ts, this file's own revokeDirectusSession) can purge a
+// session's rotation lineage the moment they revoke it at Directus --
+// see the "LOGOUT/REVOCATION MUST STILL WIN" note above for why a single
+// key-match delete is not enough. Walks the chain forward (a purged
+// token's own cached NEW refresh token is purged too, and so on) so a
+// multi-step rotation chain -- however it arose -- cannot leave a later
+// link reachable after an earlier one's session was revoked. Cheap: this
+// map is bounded by REFRESH_ROTATION_GRACE_MS and ordinary login volume,
+// never by anything attacker-controlled.
+export function invalidateRefreshRotationGrace(refreshToken: string): void {
+  if (!refreshToken) return
+
+  const toPurge = new Set<string>([refreshToken])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const [key, entry] of refreshRotationGrace) {
+      if (!toPurge.has(key) && toPurge.has(entry.refreshToken)) {
+        toPurge.add(key)
+        grew = true
+      }
+    }
+  }
+
+  for (const key of toPurge) refreshRotationGrace.delete(key)
+}
+
 export async function refreshDirectusSession(event: H3Event, signal?: AbortSignal): Promise<string | null> {
   const refreshToken = getRefreshToken(event)
   if (!refreshToken) {
@@ -181,6 +308,7 @@ export async function refreshDirectusSession(event: H3Event, signal?: AbortSigna
     }
 
     setSessionCookies(event, newAccessToken, newRefreshToken)
+    rememberRotation(refreshToken, newAccessToken, newRefreshToken)
     return newAccessToken
   } catch (error: any) {
     // Same precision as fetchDirectusMe's own identical check: only an
@@ -195,6 +323,19 @@ export async function refreshDirectusSession(event: H3Event, signal?: AbortSigna
       // cookies for it.
       throw error
     }
+
+    // The exact token we just tried was already rotated away by ANOTHER
+    // request's own successful refresh within the last few seconds -- reuse
+    // ITS result rather than treating this as a genuine failure. NOT
+    // deleted on this read -- see "REUSABLE WITHIN THE WINDOW, NOT
+    // SINGLE-USE" above: every follower in a burst sharing this same stale
+    // token must be able to recover, not only the first one to ask.
+    const graced = refreshRotationGrace.get(refreshToken)
+    if (graced && graced.expiresAt > Date.now()) {
+      setSessionCookies(event, graced.accessToken, graced.refreshToken)
+      return graced.accessToken
+    }
+
     // The refresh token itself is invalid/expired/already used -- the
     // session cannot be recovered. Clear both cookies rather than leaving
     // a stale, unusable pair behind (mirrors me.get.ts's existing

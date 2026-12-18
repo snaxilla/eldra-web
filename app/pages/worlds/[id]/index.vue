@@ -26,6 +26,17 @@ import {
   resolveMapPinTypeLabel,
   type MapPinSettings
 } from '~/lib/eldra/map-pin-styles'
+// Text/Labels layer -- same reasoning as the two header comments above:
+// a genuinely NEW import should not add to the pre-existing "imports
+// after definePageMeta" debt count (the import/first lint findings this
+// would otherwise introduce).
+import MapLabelEditor from '~/components/world/map/MapLabelEditor.vue'
+import {
+  MAP_LABEL_STYLE_DEFAULTS,
+  normalizeMapLabelStyle,
+  validateMapLabelText,
+  type MapLabelStyle
+} from '~/lib/eldra/map-label'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -46,13 +57,6 @@ import { resolveMapVisibilityRefetchPlan } from '~/lib/eldra/map-visibility-refe
 import type { Audience, AudienceMember } from '~/lib/eldra/audience'
 import { audienceFromPinRow, audienceToPinRow } from '~/lib/eldra/map-pin-audience'
 import type { LayerObject, SceneModel } from '~/lib/eldra/scene'
-import MapLabelEditor from '~/components/world/map/MapLabelEditor.vue'
-import {
-  MAP_LABEL_STYLE_DEFAULTS,
-  normalizeMapLabelStyle,
-  validateMapLabelText,
-  type MapLabelStyle
-} from '~/lib/eldra/map-label'
 
 const route = useRoute()
 const router = useRouter()

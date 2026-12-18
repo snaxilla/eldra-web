@@ -6,7 +6,7 @@ import { computeCoverZoom, computeZoomFraction, pinReferenceZoom, shouldRefitOnR
 import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
 import type { MapPinArtworkAdjustment } from '~/lib/eldra/map-pin-styles'
-import { cssFontFamilyFor, normalizeMapLabelStyle } from '~/lib/eldra/map-label'
+import { makeLabelHtml, nativeResolutionZoomFor, resolveLabelScaleFactor } from './mapLabelRender'
 
 type Pin = {
   id: string
@@ -166,150 +166,13 @@ const PIN_ZOOM_TUNING = {
   max: 1.15,
 }
 
-// Text/Labels layer -- reuses the IDENTICAL map-relative reference-zoom
-// machinery the Map Starting View / Pin Scaling fix established for Pins
-// (computeZoomFraction + pinReferenceZoom's fixed -5..5 reference frame),
-// not a new absolute-zoom formula. `damping` MUST be exactly 1 for this
-// to be genuine map-relative ("printed on the map") scaling:
-// zoomScaleFactor's own `2^((zoom - 0) * damping)` is EXACTLY how
-// Leaflet's CRS.Simple scales screen pixels per zoom level -- one zoom
-// level is defined as a factor of 2 -- so damping 1 makes a label's
-// rendered size grow/shrink by PRECISELY the same ratio the underlying
-// map image/tiles do. An earlier draft of this feature copied Pins' own
-// damping (0.92, PIN_ZOOM_TUNING above) by analogy, which is NOT this: it
-// is Pins' deliberate UNDER-proportional "stay close to a stable click
-// target" compromise, correct for a navigation marker, wrong for
-// authored content that is meant to look printed on the map. Confirmed
-// drift at 0.92: ~24% undersized at the reference frame's max zoom (+5),
-// ~32% oversized at its min zoom (-5), relative to true proportionality --
-// see worldMapViewport.test.ts's own proportional-scaling assertions.
-//
-// min/max here are a defensive floor/ceiling on the raw SCALE FACTOR
-// itself (not on any one rendered metric) -- and, with damping exactly 1,
-// provably almost never engage: computeZoomFraction already clamps its
-// 0..1 input before pinReferenceZoom expands it, so the reference zoom
-// fed into zoomScaleFactor is ALREADY bounded to [-5, 5], making the raw
-// factor already bounded to [2^-5, 2^5] = [0.03125, 32] by construction,
-// with no extra clamping needed for correctness. These bounds sit just
-// outside that natural range purely as a safety net against a
-// degenerate zoom/minZoom/maxZoom combination reaching this function by
-// some path other than the normal map-driven call site below -- they are
-// not a shaping curve across ordinary use, unlike the old per-field
-// min/max (4px/400px) this replaces, which actively clamped a
-// default-sized Label well inside the practical zoom range.
-const LABEL_ZOOM_TUNING = {
-  damping: 1,
-  min: 0.03,
-  max: 33,
-}
-
-// ONE scale factor, reused for every zoom-dependent facet of a Label's
-// rendered appearance (font size, halo width, letter spacing) -- never a
-// separate formula per metric, so they cannot drift out of proportion
-// with each other as the map zooms (this feature's own explicit
-// requirement: a halo/spacing that stayed a fixed pixel width while the
-// text itself grew or shrank would look wrong at both ends of the zoom
-// range). 1 at the reference frame's own zoom 0, i.e. an unscaled Label
-// renders at exactly its authored size there.
-function resolveLabelScaleFactor(zoom: number, minZoom: number, maxZoom: number): number {
-  const fraction = computeZoomFraction(zoom, minZoom, maxZoom)
-  const referenceZoom = pinReferenceZoom(fraction)
-  const raw = zoomScaleFactor(referenceZoom, LABEL_ZOOM_TUNING.damping)
-  return Math.max(LABEL_ZOOM_TUNING.min, Math.min(LABEL_ZOOM_TUNING.max, raw))
-}
-
-// Labels are plain text, never interpreted as HTML/SVG by any renderer
-// (this feature's own explicit requirement) -- L.divIcon's `html` option
-// is always raw innerHTML, so user-authored text is escaped here BEFORE
-// it is interpolated into that string. Line breaks are real `\n`
-// characters in the stored properties.text (see
-// app/lib/eldra/map-label.ts's validateMapLabelText); this is the one
-// place a line break becomes a literal `<br>` -- always AFTER escaping,
-// never by trusting raw text as markup.
-function escapeLabelHtml(text: string): string {
-  return String(text ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
-
-function labelHtmlLines(text: string): string {
-  return String(text ?? '')
-    .split('\n')
-    .map((line) => escapeLabelHtml(line))
-    .join('<br>')
-}
-
-function labelHaloTextShadow(haloColor: string | null, haloWidth: number): string {
-  if (!haloColor || !(haloWidth > 0)) return 'none'
-
-  // A halo/outline effect for arbitrary-weight text in CSS (no native
-  // "text outline" property with reliable cross-browser anti-aliasing):
-  // stack text-shadow copies of the glyph in a ring of directions at the
-  // authored width, all in the halo color. 12 directions is enough to
-  // read as a continuous outline rather than visible facets at the halo
-  // widths this feature allows (<= 12 px authored).
-  const steps = 12
-  const shadows: string[] = []
-  for (let i = 0; i < steps; i++) {
-    const angle = (i / steps) * Math.PI * 2
-    const x = (Math.cos(angle) * haloWidth).toFixed(2)
-    const y = (Math.sin(angle) * haloWidth).toFixed(2)
-    shadows.push(`${x}px ${y}px 0 ${haloColor}`)
-  }
-  return shadows.join(', ')
-}
-
-function makeLabelHtml(labelObject: LayerObject, selected: boolean, scaleFactor: number): string {
-  const style = normalizeMapLabelStyle(labelObject.style)
-  const text = String(labelObject.properties?.text || '')
-
-  // Font size, halo width, and letter spacing all multiply by the SAME
-  // scaleFactor -- see LABEL_ZOOM_TUNING/resolveLabelScaleFactor's own
-  // header for why a single shared factor (not one per metric) is what
-  // keeps a Label's whole appearance scaling consistently with the map,
-  // rather than only the glyphs themselves.
-  const fontSizePx = style.fontSize * scaleFactor
-  const letterSpacingPx = style.letterSpacing * scaleFactor
-  const haloWidthPx = style.haloWidth * scaleFactor
-
-  const css = [
-    `font-family: ${cssFontFamilyFor(style.fontFamily)}`,
-    `font-size: ${fontSizePx}px`,
-    `font-weight: ${style.bold ? 700 : 400}`,
-    `font-style: ${style.italic ? 'italic' : 'normal'}`,
-    `color: ${style.color}`,
-    `text-align: ${style.align}`,
-    `letter-spacing: ${letterSpacingPx}px`,
-    `opacity: ${style.opacity}`,
-    `text-shadow: ${labelHaloTextShadow(style.haloColor, haloWidthPx)}`,
-    'white-space: pre',
-    'line-height: 1.25',
-    'pointer-events: none',
-    'user-select: none',
-  ].join('; ')
-
-  // Position/anchor via a pure CSS transform (translate to center the
-  // box on the marker's lat/lng point, THEN rotate) rather than Leaflet's
-  // own iconSize/iconAnchor pixel math -- a text label has no fixed
-  // authoring size to measure in advance (unlike a pin's fixed glyph),
-  // and rotating around the label's own center (= the anchored map
-  // point) is what makes "selection bounds/handles follow the rendered
-  // label, including rotation" and "drag calculations remain correct at
-  // different zoom levels" both true for free: the anchor point never
-  // moves, only this transform's rotate() term, which is a pure visual
-  // angle independent of zoom/pixel size.
-  const transform = `translate(-50%, -50%) rotate(${Number(style.rotation) || 0}deg)`
-  const selectionOutline = selected ? 'outline: 1px dashed #f5e7bd; outline-offset: 4px;' : ''
-
-  return `
-    <div style="position: absolute; left: 0; top: 0; transform: ${transform}; ${css} ${selectionOutline}">
-      ${labelHtmlLines(text)}
-    </div>
-  `
-}
+// Text/Labels layer scaling/markup -- LABEL_ZOOM_TUNING, resolveLabelScaleFactor,
+// nativeResolutionZoomFor, labelReferenceZoom, makeLabelHtml, labelHaloStyle,
+// etc. now live in the pure, directly-unit-tested ./mapLabelRender module
+// (Text/Labels rendering-bugs fix -- see that module's own header for the
+// two confirmed defects fixed there: a reference zoom wrongly borrowed
+// from Pins' own stretched zoom frame, and a halo technique that broke
+// down once the shared scaleFactor made its radius large).
 
 function roadDashArray(pattern: unknown): string | undefined {
   if (pattern === 'dashed') return '8 6'
@@ -390,12 +253,23 @@ const props = defineProps<{
   viewportInsets?: { left?: number; right?: number } | null
 }>()
 
+// Named-tuple defineEmits syntax (this repo's own established convention --
+// see e.g. AdminSectionRail.vue's `select: [key: string]`), not the legacy
+// overloaded-call-signature style this previously used: three emits
+// ('select-pin'/'select-road'/'select-label') share an identical `(id:
+// string): void` shape, which the overload style triggers
+// @typescript-eslint/unified-signatures on (signatures differing only in
+// their literal first-arg type should be one signature with a union type)
+// -- a genuinely new lint finding once 'select-label' became the third such
+// overload, not just cosmetic. The named-tuple style has no overloaded call
+// signatures at all, so the rule does not apply, with no change to any
+// `emit(...)` call site.
 const emit = defineEmits<{
-  (e: 'select-pin', id: string): void
-  (e: 'select-road', id: string): void
-  (e: 'select-label', id: string): void
-  (e: 'map-click', coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }): void
-  (e: 'map-double-click', coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }): void
+  'select-pin': [id: string]
+  'select-road': [id: string]
+  'select-label': [id: string]
+  'map-click': [coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }]
+  'map-double-click': [coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }]
 }>()
 
 const rootEl = ref<HTMLDivElement | null>(null)
@@ -407,7 +281,15 @@ let tileLayer: any = null
 let markerLayer: any = null
 let overlayLayer: any = null
 let roadLayer: any = null
-let labelLayer: any = null
+// Leaflet itself ships no type declarations this project depends on (no
+// @types/leaflet, nothing bundled -- every other Leaflet-touching variable
+// above is `any` for that reason), so labelLayer/the Label marker click
+// handler below use a minimal, locally-declared shape covering exactly
+// what this feature's own code calls, rather than widening the existing
+// any-typed surface area further.
+type LeafletLayerGroupLike = { clearLayers: () => void }
+type LeafletMouseEventLike = { originalEvent?: { stopPropagation: () => void } | null }
+let labelLayer: LeafletLayerGroupLike | null = null
 let roadRubberBandLine: any = null
 let roadDraftLastVertex: any = null
 let roadSnapHighlightMarker: any = null
@@ -1138,12 +1020,20 @@ function renderLabels() {
   }
 
   const zoom = map.getZoom()
-  const minZoom = map.getMinZoom()
-  const maxZoom = map.getMaxZoom()
+  // Deliberately NOT map.getMinZoom()/getMaxZoom() -- those are this map
+  // instance's configured VIEWING range, which for a tiled map commonly
+  // differs from its own native-resolution point, and reading them here
+  // would reintroduce exactly the "normalize against configured/viewport-
+  // fit bounds" problem this fix was told to avoid. nativeResolutionZoomFor
+  // instead derives the reference zoom from each map CONVENTION's own
+  // fixed bounds-construction fact (see mapLabelRender.ts's own header):
+  // tileMaxZoomValue() for a tiled map, 0 for an untiled one.
+  const nativeResolutionZoom = nativeResolutionZoomFor(usingTiles(), tileMaxZoomValue())
   // Same scale factor for every Label at this zoom -- computed once per
-  // render pass, not per label, since it depends only on zoom/minZoom/
-  // maxZoom, never on an individual Label's own authored style.
-  const scaleFactor = resolveLabelScaleFactor(zoom, minZoom, maxZoom)
+  // render pass, not per label, since it depends only on zoom/
+  // nativeResolutionZoom, never on an individual Label's own authored
+  // style.
+  const scaleFactor = resolveLabelScaleFactor(zoom, nativeResolutionZoom)
 
   for (const labelObject of resolvedLabels.value || []) {
     const coordinates = labelObject.geometry?.coordinates
@@ -1168,7 +1058,7 @@ function renderLabels() {
     })
 
     if (props.labelInteractive !== false) {
-      marker.on('click', (e: any) => {
+      marker.on('click', (e: LeafletMouseEventLike) => {
         e.originalEvent?.stopPropagation()
         emit('select-label', String(labelObject.objectId))
       })

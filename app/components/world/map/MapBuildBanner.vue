@@ -3,7 +3,7 @@
 // (primary interaction, finish, cancel, undo). Every future Build Tool
 // (Regions, Lighting, Walls, Fog, Tokens, ...) should add an entry to
 // `copyByTool` below rather than introducing a parallel HUD.
-type BuildToolId = 'select' | 'pin' | 'image-overlay' | 'road' | 'text'
+type BuildToolId = 'select' | 'move' | 'pin' | 'image-overlay' | 'road' | 'text'
 
 type BuildToolHudCopy = {
   label: string
@@ -23,6 +23,12 @@ const copyByTool: Record<BuildToolId, BuildToolHudCopy> = {
   select: {
     label: 'Select Tool',
     description: 'Click an object to select it.',
+  },
+  move: {
+    label: 'Move Tool',
+    description: 'Drag a pin, label, or road to reposition it.',
+    primary: 'Pointer-down on an object and drag.',
+    cancel: 'Esc cancels an active drag.',
   },
   pin: {
     label: 'Pin Tool',

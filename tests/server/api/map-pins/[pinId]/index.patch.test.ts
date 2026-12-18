@@ -27,6 +27,19 @@ vi.mock('../../../../../server/utils/map-pins', () => ({
   updatePin: updatePinMock
 }))
 
+// Universal Move tool -- this route previously had NO realtime broadcast
+// at all (only visibility.post.ts did); mocked here (matching that file's
+// own convention) so the new call can be asserted directly rather than
+// relying on the real in-process bridge being a no-op with zero connected
+// clients.
+const { broadcastMapVisibilityChangedMock } = vi.hoisted(() => ({
+  broadcastMapVisibilityChangedMock: vi.fn()
+}))
+
+vi.mock('../../../../../server/utils/map-realtime-bridge', () => ({
+  broadcastMapVisibilityChanged: broadcastMapVisibilityChangedMock
+}))
+
 vi.hoisted(() => Object.assign(globalThis as any, {
   defineEventHandler: (handler: any) => handler,
   getRouterParam: (event: any, name: string) => event?.context?.params?.[name],
@@ -57,6 +70,7 @@ function event(p: Principal | null, body: any = {}): H3Event {
 beforeEach(() => {
   directusServiceRequestMock.mockReset()
   updatePinMock.mockReset().mockResolvedValue({ id: PIN_ID })
+  broadcastMapVisibilityChangedMock.mockReset()
 })
 
 describe('PATCH /api/map-pins/:pinId -- authorization boundary preserved, principal forwarded', () => {
@@ -148,6 +162,34 @@ describe('PATCH /api/map-pins/:pinId -- authorization boundary preserved, princi
       expect.objectContaining({ artworkAdjustment: { zoom: 80, offsetX: -10, offsetY: 10, trim: false } }),
       p
     )
+  })
+
+  // Universal Move tool -- a pin move (or any other pin edit) must reach
+  // another authorized viewer's own map in realtime, the same way Label/
+  // Road moves already do via the layer-objects PATCH route's own
+  // broadcast. Scope is 'pins', matching visibility.post.ts's existing,
+  // already-wired scope -- the client's resolveMapVisibilityRefetchPlan
+  // already knows how to handle it.
+  it('a successful update broadcasts a "pins" scope realtime invalidation for this pin\'s World', async () => {
+    const p = principal({ [WORLD_ID]: ['world.map.edit'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: { id: PIN_ID, map_id: MAP_ID } })
+      .mockResolvedValueOnce({ data: { id: MAP_ID, world: Number(WORLD_ID) } })
+
+    await handler(event(p, { x: 120, y: 80 }))
+
+    expect(broadcastMapVisibilityChangedMock).toHaveBeenCalledWith(WORLD_ID, 'pins')
+  })
+
+  it('a failed update never broadcasts', async () => {
+    const p = principal({ [WORLD_ID]: ['world.map.edit'] })
+    directusServiceRequestMock
+      .mockResolvedValueOnce({ data: { id: PIN_ID, map_id: MAP_ID } })
+      .mockResolvedValueOnce({ data: { id: MAP_ID, world: Number(WORLD_ID) } })
+    updatePinMock.mockRejectedValueOnce(new Error('db error'))
+
+    await expect(handler(event(p, { x: 120, y: 80 }))).rejects.toThrow()
+    expect(broadcastMapVisibilityChangedMock).not.toHaveBeenCalled()
   })
 
   it('updatePin\'s own rejection (unreadable re-linked entity) propagates through the route unchanged', async () => {

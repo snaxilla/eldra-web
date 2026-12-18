@@ -39,7 +39,6 @@ const props = defineProps<{
   editingLabel: LabelDraft | null
   saving: boolean
   saveError?: string
-  moveActive: boolean
   // GM Visibility Controls pass -- see MapRoadEditor.vue's identical
   // props for the full rationale (effective value computed by the
   // parent; Owner/GM-only gate).
@@ -52,9 +51,10 @@ const emit = defineEmits<{
   (e: 'save'): void
   (e: 'delete'): void
   (e: 'duplicate'): void
+  // Universal Move tool -- activates the shared Build-toolbar Move tool
+  // (see index.vue's setActiveBuildTool); this editor stays open and
+  // follows the drag, with no separate confirm/cancel step here.
   (e: 'start-move'): void
-  (e: 'cancel-move'): void
-  (e: 'confirm-move'): void
   (e: 'set-visibility', value: 'world' | 'private'): void
 }>()
 
@@ -108,26 +108,6 @@ const haloEnabled = computed({
         class="mb-3 rounded-none border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-200"
       >
         {{ saveError }}
-      </div>
-
-      <div v-if="moveActive" class="mb-3 rounded-none border border-eldra-accent/30 bg-eldra-accent/10 px-3 py-2 text-xs text-eldra-accent-text">
-        Click the map to move this label.
-        <div class="mt-2 flex gap-2">
-          <button
-            type="button"
-            class="rounded-none border border-eldra-accent/22 bg-eldra-panel/50 px-2 py-1 text-xs"
-            @click="emit('cancel-move')"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            class="eldra-button rounded-none px-2 py-1 text-xs"
-            @click="emit('confirm-move')"
-          >
-            Done
-          </button>
-        </div>
       </div>
 
       <div>
@@ -298,12 +278,9 @@ const haloEnabled = computed({
       </div>
 
       <!--
-        Click-based Move, not native pointer-drag -- this pass deliberately
-        did not implement drag-to-move; it reuses Pins' existing
-        click-"Move"-then-click-the-map convention (see startMoveLabel in
-        index.vue) to match every other object type's interaction model in
-        this renderer, rather than introducing the first native-drag
-        interaction for just Labels.
+        Universal Move tool -- activates the shared Build-toolbar Move
+        tool (native pointer-drag on the map itself); this editor stays
+        open and follows the drag.
       -->
       <div v-if="!isNew" class="mt-4 border-t border-eldra-accent/22 pt-4">
         <button

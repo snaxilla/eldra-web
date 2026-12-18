@@ -1,6 +1,7 @@
 import { updatePin } from '../../../utils/map-pins'
 import { directusServiceRequest } from '../../../utils/directus'
 import { requireCapability } from '../../../utils/authorization'
+import { broadcastMapVisibilityChanged } from '../../../utils/map-realtime-bridge'
 import type { MapPinArtworkAdjustment } from '../../../../app/lib/eldra/map-pin-styles'
 
 function normalizeEntityId(value: any): number | null | undefined {
@@ -62,7 +63,7 @@ export default defineEventHandler(async (event) => {
 
   // READ-VISIBILITY POLICY pass, Round F follow-up correction -- see
   // index.post.ts's own identical comment.
-  return await updatePin(pinId, {
+  const updated = await updatePin(pinId, {
     title: normalizeString(body.title),
     x: body.x !== undefined ? Number(body.x) : undefined,
     y: body.y !== undefined ? Number(body.y) : undefined,
@@ -76,4 +77,14 @@ export default defineEventHandler(async (event) => {
     inheritFromEntity: body.inheritFromEntity !== undefined ? body.inheritFromEntity === true : undefined,
     artworkAdjustment: normalizeArtworkAdjustmentInput(body.artworkAdjustment),
   }, principal)
+
+  // Universal Move tool -- this route had no realtime broadcast at all
+  // before (only visibility.post.ts did, scope 'pins'); without it, a
+  // Move-tool drag's saved position would never reach another authorized
+  // viewer's own map until their next unrelated refetch. Applied to every
+  // Pin PATCH, not a move-only special case, so all pin edits stay
+  // consistently real-time rather than forking behavior by caller.
+  broadcastMapVisibilityChanged(worldId, 'pins')
+
+  return updated
 })

@@ -37,6 +37,10 @@ import {
   validateMapLabelText,
   type MapLabelStyle
 } from '~/lib/eldra/map-label'
+// Universal Move tool -- same reasoning as the three header comments
+// above: a genuinely NEW import should not add to the pre-existing
+// "imports after definePageMeta" debt count.
+import MapObjectOverlapChooser, { type OverlapCandidate } from '~/components/world/map/MapObjectOverlapChooser.vue'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -63,7 +67,12 @@ const router = useRouter()
 const worldId = computed(() => String(route.params.id || ''))
 const selectedMapSlug = computed(() => String(route.query.map || ''))
 
-type BuildTool = 'select' | 'pin' | 'image-overlay' | 'road' | 'text'
+// Universal Move tool -- 'move' is a genuinely new tool (image-editor-style:
+// pointerdown on an object selects it, drag previews/commits a translation,
+// click-without-drag just selects), not a rename of 'select'. See
+// WorldMapLeaflet.client.vue's own "Universal Move tool" section header for
+// why Pins/Labels/Roads are movable and Image Overlays are not.
+type BuildTool = 'select' | 'move' | 'pin' | 'image-overlay' | 'road' | 'text'
 
 // nodeRef/junctionRef are only ever set on the first or last vertex of a
 // Road -- Transportation Node (Pin) and Transportation Junction
@@ -857,8 +866,6 @@ const editingLabelDraft = ref<MapLabelDraft | null>(null)
 const isNewLabelDraft = ref(false)
 const savingLabel = ref(false)
 const labelSaveError = ref('')
-const moveLabelActive = ref(false)
-const labelMoveOriginalPosition = ref<{ x: number; y: number } | null>(null)
 
 // A small, fixed, visible nudge -- not proportional to zoom/map scale --
 // so "Duplicate" always lands clearly offset from the source label
@@ -943,8 +950,6 @@ function closeLabelEditor() {
   selectedLabelId.value = null
   isNewLabelDraft.value = false
   labelSaveError.value = ''
-  moveLabelActive.value = false
-  labelMoveOriginalPosition.value = null
 }
 
 // Mirrors openNewPinEditor's click-to-place convention exactly: a map
@@ -957,8 +962,6 @@ function openNewLabelDraft(coords: { x: number; y: number }) {
   if (mode.value !== 'build' || activeBuildTool.value !== 'text') return
 
   labelSaveError.value = ''
-  moveLabelActive.value = false
-  labelMoveOriginalPosition.value = null
   selectedLabelId.value = null
   isNewLabelDraft.value = true
 
@@ -971,11 +974,16 @@ function openNewLabelDraft(coords: { x: number; y: number }) {
   }
 }
 
-function selectLabel(id: string) {
-  if (mode.value !== 'build' || activeBuildTool.value !== 'select') return
+// Universal Move tool -- `force` (used only by the overlap chooser's
+// explicit pick, and by the renderer's "re-grab an already-selected
+// underlying object at an ambiguous point" case) always selects, never
+// toggles off -- the ordinary click-to-select/click-again-to-deselect
+// toggle below is unchanged for every other caller.
+function selectLabel(id: string, options?: { force?: boolean }) {
+  if (mode.value !== 'build' || (activeBuildTool.value !== 'select' && activeBuildTool.value !== 'move')) return
 
   isNewLabelDraft.value = false
-  selectedLabelId.value = selectedLabelId.value === id ? null : id
+  selectedLabelId.value = options?.force ? id : (selectedLabelId.value === id ? null : id)
 
   if (selectedLabelId.value) {
     selectedPinId.value = null
@@ -1057,37 +1065,6 @@ async function duplicateSelectedLabel() {
   selectedLabelId.value = duplicate.objectId
 }
 
-// Native pointer-drag was explicitly NOT implemented for this pass --
-// Pin Repositioning's own click-based "Move" convention is reused
-// instead, matching every other draggable-feeling object this renderer
-// has (nothing in WorldMapLeaflet.client.vue sets Leaflet's own
-// `draggable` marker option anywhere, confirmed by inspection, not just
-// Pins -- see its resolvedPins/renderPins for the identical pattern):
-// click "Move" in the editor, then the next map click relocates the
-// draft; Escape restores the snapshot taken when Move started. A future
-// pass could add real drag-to-move, but this one deliberately keeps
-// parity with the existing tools instead of introducing the first
-// native-drag interaction in this renderer for just one object type.
-function startMoveLabel() {
-  if (!editingLabelDraft.value) return
-  labelMoveOriginalPosition.value = { x: editingLabelDraft.value.x, y: editingLabelDraft.value.y }
-  moveLabelActive.value = true
-}
-
-function cancelMoveLabel() {
-  if (labelMoveOriginalPosition.value && editingLabelDraft.value) {
-    editingLabelDraft.value.x = labelMoveOriginalPosition.value.x
-    editingLabelDraft.value.y = labelMoveOriginalPosition.value.y
-  }
-  moveLabelActive.value = false
-  labelMoveOriginalPosition.value = null
-}
-
-function confirmMoveLabel() {
-  moveLabelActive.value = false
-  labelMoveOriginalPosition.value = null
-}
-
 // Hydrates the draft from the selected, PERSISTED label only -- an
 // in-progress NEW draft (isNewLabelDraft) owns editingLabelDraft itself
 // and must not be clobbered by this (selectedLabel is null for it
@@ -1128,16 +1105,11 @@ function isPinVisible(pin: any) {
   return true
 }
 
-// Pin Repositioning: while movePinActive is true, the Pin being edited is
-// previewed at editingPin's live x/y instead of its persisted position.
-// This deliberately reuses editingPin as the only source of truth for the
-// draft position (the same field the rest of the Pin editor already
-// mutates for title/color/etc.) rather than introducing a second,
-// duplicate coordinate ref -- consistent with how Roads resolve a
-// Transportation Node's position from the live Pin instead of a cached
-// copy. Because this feeds pinLayerObjects -> the 'pins' scene layer,
-// connected Road endpoints already re-resolve through the existing
-// Transportation Node renderer with no renderer changes required.
+// Universal Move tool: a drag's live preview is applied directly to the
+// Leaflet marker instance by the renderer itself (see mapObjectMove.ts /
+// WorldMapLeaflet.client.vue's beginObjectDrag), never through this
+// computed -- so visiblePins only ever needs to reflect each pin's own
+// PERSISTED position, same as every other object type.
 // Map Pin Configuration pass -- resolves each pin's stored Marker Style/
 // Color option id into the renderer's expected glyph-key/raw-hex fields
 // HERE, once, before either consumer (the `:pins="visiblePins"` prop
@@ -1174,9 +1146,6 @@ const visiblePins = computed(() => {
         // resolveMapPinMarkerArtworkAdjustment's own header for why this
         // is the one place that precedence is expressed.
         artworkAdjustment: resolveMapPinMarkerArtworkAdjustment(settings.markerStyles, pin.icon, pin.artworkAdjustment)
-      }
-      if (movePinActive.value && editingPin.value?.id && String(pin.id) === String(editingPin.value.id)) {
-        return { ...resolved, x: Number(editingPin.value.x), y: Number(editingPin.value.y) }
       }
       return resolved
     })
@@ -1497,8 +1466,8 @@ async function handleMapVisibilityStreamEvent(streamEvent: MapVisibilityStreamEv
 
 useWorldMapVisibilityStream(worldId, handleMapVisibilityStreamEvent)
 
-function selectPin(id: string) {
-  selectedPinId.value = selectedPinId.value === id ? null : id
+function selectPin(id: string, options?: { force?: boolean }) {
+  selectedPinId.value = options?.force ? id : (selectedPinId.value === id ? null : id)
   if (selectedPinId.value) {
     selectedRoadId.value = null
     searchSelectedEntity.value = null
@@ -1506,9 +1475,9 @@ function selectPin(id: string) {
   }
 }
 
-function selectRoad(id: string) {
-  if (mode.value !== 'build' || activeBuildTool.value !== 'select') return
-  selectedRoadId.value = selectedRoadId.value === id ? null : id
+function selectRoad(id: string, options?: { force?: boolean }) {
+  if (mode.value !== 'build' || (activeBuildTool.value !== 'select' && activeBuildTool.value !== 'move')) return
+  selectedRoadId.value = options?.force ? id : (selectedRoadId.value === id ? null : id)
   if (selectedRoadId.value) {
     selectedPinId.value = null
     closeLabelEditor()
@@ -1551,14 +1520,6 @@ const createEntityError = ref('')
 const createEntitySuccess = ref('')
 const editingPin = ref<any | null>(null)
 
-// Pin Repositioning. movePinActive gates whether a map click updates
-// editingPin's position instead of opening a new pin editor (see
-// onMapClick). pinMoveOriginalPosition is a snapshot taken only to support
-// Cancel/Escape reverting the move -- not a second live copy of the
-// position (editingPin.x/y remains the only draft position while moving).
-const movePinActive = ref(false)
-const pinMoveOriginalPosition = ref<{ x: number; y: number } | null>(null)
-
 const showLayerPanel = ref(false)
 
 const MAP_RELEVANT_ENTITY_TYPES = new Set([
@@ -1595,12 +1556,19 @@ function setActiveBuildTool(tool: BuildTool) {
   if (activeBuildTool.value === tool) return
 
   activeBuildTool.value = tool
+  closeOverlapChooser()
 
   if (tool !== 'image-overlay') {
     closeImageOverlayEditor(tool)
   }
 
-  if (tool !== 'pin') {
+  // Universal Move tool -- switching TO Move must not close whichever
+  // editor is already open for the selected object; Move is meant to be
+  // reached either directly from the toolbar OR via that editor's own
+  // "Move" button, with the editor staying open and following the drag
+  // either way (see the Pin/Label/Road editor `:open` bindings below,
+  // which all now include 'move' alongside 'select'/'pin'/'text').
+  if (tool !== 'pin' && tool !== 'move') {
     closePinEditor()
   }
 
@@ -1691,50 +1659,11 @@ function undoLastRoadVertex() {
   roadDraftVertices.value = roadDraftVertices.value.slice(0, -1)
 }
 
-// Pin Repositioning. Mirrors the Road draft's Escape-to-cancel pattern
-// (cancelRoadDraft/onBuildKeydown below) -- same editing philosophy, no
-// new interaction model. startMovePin snapshots the current position only
-// so cancelMovePin/onBuildKeydown's Escape handler can restore it;
-// confirmMovePin leaves whatever position is currently in editingPin (set
-// live by onMapClick while movePinActive) for the editor's existing Save
-// button to persist, same as any other edited field.
-function startMovePin() {
-  if (!editingPin.value?.id) return
-  pinMoveOriginalPosition.value = { x: Number(editingPin.value.x), y: Number(editingPin.value.y) }
-  movePinActive.value = true
-}
-
-function cancelMovePin() {
-  if (pinMoveOriginalPosition.value && editingPin.value) {
-    editingPin.value.x = pinMoveOriginalPosition.value.x
-    editingPin.value.y = pinMoveOriginalPosition.value.y
-  }
-  movePinActive.value = false
-  pinMoveOriginalPosition.value = null
-}
-
-function confirmMovePin() {
-  movePinActive.value = false
-  pinMoveOriginalPosition.value = null
-}
-
 function onBuildKeydown(event: KeyboardEvent) {
-  if (mode.value === 'build' && activeBuildTool.value === 'pin' && movePinActive.value) {
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      cancelMovePin()
-    }
-    return
-  }
-
   if (mode.value === 'build' && activeBuildTool.value === 'text' && editingLabelDraft.value) {
     if (event.key === 'Escape') {
       event.preventDefault()
-      if (moveLabelActive.value) {
-        cancelMoveLabel()
-      } else {
-        closeLabelEditor()
-      }
+      closeLabelEditor()
     }
     return
   }
@@ -1765,8 +1694,6 @@ function openNewPinEditor(coords: { x: number; y: number }) {
   saveError.value = ''
   createEntityError.value = ''
   createEntitySuccess.value = ''
-  movePinActive.value = false
-  pinMoveOriginalPosition.value = null
 
   editingPin.value = {
     title: '',
@@ -1801,17 +1728,6 @@ function onMapClick(coords: { x: number; y: number; nodeRef?: string | null; jun
   if (mode.value !== 'build') return
 
   if (activeBuildTool.value === 'pin') {
-    // While repositioning the Pin currently open in the editor, a map
-    // click updates its draft position instead of opening a new pin
-    // editor -- the same "clicking the map means something different
-    // right now" pattern the Road tool already uses while a draft is in
-    // progress.
-    if (movePinActive.value && editingPin.value) {
-      editingPin.value.x = Number(coords.x)
-      editingPin.value.y = Number(coords.y)
-      return
-    }
-
     openNewPinEditor(coords)
     return
   }
@@ -1822,15 +1738,6 @@ function onMapClick(coords: { x: number; y: number; nodeRef?: string | null; jun
   }
 
   if (activeBuildTool.value === 'text') {
-    // While repositioning the Label currently open in the editor, a map
-    // click updates its draft position instead of starting a new one --
-    // same pattern as Pin repositioning above.
-    if (moveLabelActive.value && editingLabelDraft.value) {
-      editingLabelDraft.value.x = Number(coords.x)
-      editingLabelDraft.value.y = Number(coords.y)
-      return
-    }
-
     openNewLabelDraft(coords)
   }
 }
@@ -1840,6 +1747,199 @@ function onMapDoubleClick(coords: { x: number; y: number; nodeRef?: string | nul
   void onRoadMapDoubleClick(coords)
 }
 
+// Universal Move tool, section 4 (overlapping objects). Fired by the
+// renderer's startMoveGesture only when a pointerdown resolved to several
+// equally-valid movable candidates and none of them was already selected
+// (resolveHitDecision's 'ambiguous' case) -- a compact chooser, not a
+// Layers-panel redesign. Choosing a candidate selects it with `force`
+// (never toggles it off) so the very next gesture on it starts a real
+// drag, matching "choosing an underlying object, then dragging that
+// chosen object without immediately switching back to the topmost one."
+const overlapChooserCandidates = ref<OverlapCandidate[]>([])
+const overlapChooserPosition = ref<{ x: number; y: number } | null>(null)
+
+function handleOverlapCandidates(payload: { candidates: OverlapCandidate[]; clientX: number; clientY: number }) {
+  overlapChooserCandidates.value = payload.candidates
+  overlapChooserPosition.value = { x: payload.clientX, y: payload.clientY }
+}
+
+function closeOverlapChooser() {
+  overlapChooserCandidates.value = []
+  overlapChooserPosition.value = null
+}
+
+function chooseOverlapCandidate(candidate: OverlapCandidate) {
+  if (candidate.kind === 'pin') selectPin(candidate.objectId, { force: true })
+  if (candidate.kind === 'label') selectLabel(candidate.objectId, { force: true })
+  if (candidate.kind === 'road') selectRoad(candidate.objectId, { force: true })
+  closeOverlapChooser()
+}
+
+// Conflict/failure recovery, shared by handleMoveObject's catch blocks and
+// handleMoveConflict below. Deliberately NEVER restores a locally-held
+// pre-drag snapshot on failure -- that snapshot can be STALE relative to
+// a concurrent remote change (the exact scenario a conflict is), and
+// writing it back over newer server state would silently undo someone
+// else's edit or resurrect a deleted object. Instead this always re-fetches
+// the authoritative state through the SAME existing full-refetch paths
+// already used elsewhere (fetchPins/loadSceneLayerObjectsForMap), then
+// reconciles: if the object is gone, close/clear anything pointing at it;
+// if it still exists, nothing further is needed -- the fresh fetch already
+// replaced the cache, and the renderer's own reactive watchers repaint
+// from it. `message` is shown via the SAME error ref each object type's
+// editor panel already displays, same as any other failed save.
+async function reconcileAfterPinMoveFailure(pinId: string, message: string) {
+  await fetchPins()
+  const stillExists = pins.value.some((p) => String(p.id) === String(pinId))
+
+  if (!stillExists) {
+    if (editingPin.value?.id != null && String(editingPin.value.id) === String(pinId)) {
+      closePinEditor()
+    }
+    if (String(selectedPinId.value || '') === String(pinId)) {
+      selectedPinId.value = null
+    }
+  }
+
+  saveError.value = message
+}
+
+async function reconcileAfterLabelMoveFailure(objectId: string, message: string) {
+  const mapId = currentMapId.value
+  if (!mapId) return
+
+  await loadSceneLayerObjectsForMap(mapId)
+  const stillExists = currentLabelObjects.value.some((label) => String(label.objectId) === String(objectId))
+
+  if (!stillExists && String(selectedLabelId.value || '') === String(objectId)) {
+    closeLabelEditor()
+  }
+
+  labelSaveError.value = message
+}
+
+async function reconcileAfterRoadMoveFailure(objectId: string, message: string) {
+  const mapId = currentMapId.value
+  if (!mapId) return
+
+  await loadSceneLayerObjectsForMap(mapId)
+  const stillExists = currentRoadObjects.value.some((road) => String(road.objectId) === String(objectId))
+
+  if (!stillExists && String(selectedRoadId.value || '') === String(objectId)) {
+    closeRoadEditor()
+  }
+
+  roadEditorSaveError.value = message
+}
+
+// Universal Move tool, remote-conflict handling. Fired instead of a save
+// attempt when WorldMapLeaflet.client.vue's own checkActiveDragForRemoteConflict
+// detected (WHILE the drag was still active, before any local write was
+// ever attempted) that the dragged object had already changed or been
+// deleted remotely. Nothing optimistic to roll back here -- the local
+// cache was never touched mid-drag -- but the authoritative refetch still
+// runs, for the SAME reason handleMoveObject's own failure path does: the
+// renderer's own cancel already restored ITS preview from a snapshot, and
+// a fresh fetch is what makes the rest of the page (any open editor,
+// `pins`/currentLabelObjects/currentRoadObjects) agree with that, too.
+async function handleMoveConflict(payload: { kind: 'pin' | 'label' | 'road'; objectId: string }) {
+  const message = 'This object changed or was deleted by someone else while you were moving it. Your move was not saved; the latest version has been reloaded.'
+
+  if (payload.kind === 'pin') {
+    await reconcileAfterPinMoveFailure(payload.objectId, message)
+  } else if (payload.kind === 'label') {
+    await reconcileAfterLabelMoveFailure(payload.objectId, message)
+  } else {
+    await reconcileAfterRoadMoveFailure(payload.objectId, message)
+  }
+}
+
+// Universal Move tool, sections 2/3/6. Fired by the renderer only once a
+// drag genuinely exceeded the click-vs-drag threshold and the pointer was
+// released -- never on every pointer movement (preview is purely local,
+// via direct Leaflet layer mutation in WorldMapLeaflet.client.vue). Carries
+// the FINAL, absolute, already-resolved geometry (never a delta), so this
+// handler never does its own coordinate math. Mutates the local cache
+// optimistically first (so the renderer's own reactive watchers repaint
+// with no visible flicker), then persists through the EXACT SAME minimal
+// per-type endpoint every other editor already uses for this object type
+// -- no new persistence path. On failure, see
+// reconcileAfterPinMoveFailure/reconcileAfterLabelMoveFailure/
+// reconcileAfterRoadMoveFailure above: this refetches authoritative state
+// rather than restoring the pre-drag snapshot, since that snapshot can be
+// stale relative to a concurrent remote change.
+async function handleMoveObject(
+  payload:
+    | { kind: 'pin' | 'label'; objectId: string; x: number; y: number }
+    | { kind: 'road'; objectId: string; coordinates: Array<{ x: number; y: number }> }
+) {
+  if (payload.kind === 'pin') {
+    const idx = pins.value.findIndex((p) => String(p.id) === String(payload.objectId))
+    if (idx === -1) return
+    const snapshot = pins.value[idx]
+
+    pins.value[idx] = { ...snapshot, x: payload.x, y: payload.y }
+    if (editingPin.value?.id != null && String(editingPin.value.id) === String(payload.objectId)) {
+      editingPin.value.x = payload.x
+      editingPin.value.y = payload.y
+    }
+
+    try {
+      const updated = await $fetch(`/api/map-pins/${payload.objectId}`, {
+        method: 'PATCH',
+        body: { x: payload.x, y: payload.y },
+      })
+      const freshIdx = pins.value.findIndex((p) => String(p.id) === String(payload.objectId))
+      if (freshIdx !== -1) pins.value[freshIdx] = updated
+    } catch (error) {
+      console.error('Failed to move pin', error)
+      await reconcileAfterPinMoveFailure(payload.objectId, 'Failed to move pin. The latest version has been reloaded.')
+    }
+    return
+  }
+
+  if (payload.kind === 'label') {
+    const mapId = currentMapId.value
+    if (!mapId) return
+    const snapshot = currentLabelObjects.value.find((label) => String(label.objectId) === String(payload.objectId))
+    if (!snapshot) return
+
+    const geometry = { ...snapshot.geometry, coordinates: { x: payload.x, y: payload.y } }
+    const moved: LayerObject = { ...snapshot, geometry }
+    applySceneLayerObjectsToCache(mapId, {
+      labels: currentLabelObjects.value.map((label) => (label.objectId === moved.objectId ? moved : label)),
+    })
+
+    try {
+      await updateLayerObjectOnServer(mapId, payload.objectId, { geometry })
+    } catch (error) {
+      console.error('Failed to move label', error)
+      await reconcileAfterLabelMoveFailure(payload.objectId, 'Failed to move label. The latest version has been reloaded.')
+    }
+    return
+  }
+
+  if (payload.kind === 'road') {
+    const mapId = currentMapId.value
+    if (!mapId) return
+    const snapshot = currentRoadObjects.value.find((road) => String(road.objectId) === String(payload.objectId))
+    if (!snapshot) return
+
+    const geometry = { ...snapshot.geometry, coordinates: payload.coordinates }
+    const moved: LayerObject = { ...snapshot, geometry }
+    applySceneLayerObjectsToCache(mapId, {
+      roads: currentRoadObjects.value.map((road) => (road.objectId === moved.objectId ? moved : road)),
+    })
+
+    try {
+      await updateLayerObjectOnServer(mapId, payload.objectId, { geometry })
+    } catch (error) {
+      console.error('Failed to move road', error)
+      await reconcileAfterRoadMoveFailure(payload.objectId, 'Failed to move road. The latest version has been reloaded.')
+    }
+  }
+}
+
 function editPin(pin: any) {
   if (mode.value !== 'build' || activeBuildTool.value === 'image-overlay') return
   activeBuildTool.value = 'pin'
@@ -1847,8 +1947,6 @@ function editPin(pin: any) {
   saveError.value = ''
   createEntityError.value = ''
   createEntitySuccess.value = ''
-  movePinActive.value = false
-  pinMoveOriginalPosition.value = null
 
   editingPin.value = {
     id: pin.id,
@@ -1879,8 +1977,6 @@ function closePinEditor() {
   saveError.value = ''
   createEntityError.value = ''
   createEntitySuccess.value = ''
-  movePinActive.value = false
-  pinMoveOriginalPosition.value = null
 }
 
 // Player World Map pass -- GM pin visibility control. Mirrors
@@ -2317,6 +2413,7 @@ watch(pendingSearchSelection, async (selection) => {
         :editing-road-style="editingRoadStylePreview"
         :build-mode="mode === 'build' && (activeBuildTool === 'pin' || activeBuildTool === 'road' || activeBuildTool === 'text')"
         :road-mode="mode === 'build' && activeBuildTool === 'road'"
+        :move-mode="mode === 'build' && activeBuildTool === 'move'"
         :label-interactive="mode === 'build'"
         :viewport-insets="mapViewportInsets"
         @select-pin="selectPin"
@@ -2324,6 +2421,9 @@ watch(pendingSearchSelection, async (selection) => {
         @select-label="selectLabel"
         @map-click="onMapClick"
         @map-double-click="onMapDoubleClick"
+        @move-object="handleMoveObject"
+        @move-conflict="handleMoveConflict"
+        @overlap-candidates="handleOverlapCandidates"
       />
     </div>
 
@@ -2406,6 +2506,16 @@ watch(pendingSearchSelection, async (selection) => {
         v-if="mode === 'build'"
         type="button"
         class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        :aria-pressed="activeBuildTool === 'move'"
+        @click="setActiveBuildTool('move')"
+      >
+        Move
+      </button>
+
+      <button
+        v-if="mode === 'build'"
+        type="button"
+        class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
         :aria-pressed="activeBuildTool === 'pin'"
         @click="setActiveBuildTool('pin')"
       >
@@ -2479,7 +2589,7 @@ watch(pendingSearchSelection, async (selection) => {
     />
 
     <MapRoadEditor
-      :open="mode === 'build' && activeBuildTool === 'select' && !!selectedRoad"
+      :open="mode === 'build' && (activeBuildTool === 'select' || activeBuildTool === 'move') && !!selectedRoad"
       :editing-road="editingRoadDraft"
       :vertex-count="Array.isArray(selectedRoad?.geometry?.coordinates) ? selectedRoad.geometry.coordinates.length : 0"
       :saving="savingRoad"
@@ -2489,25 +2599,23 @@ watch(pendingSearchSelection, async (selection) => {
       @close="closeRoadEditor"
       @save="saveRoadEditor"
       @delete="deleteSelectedRoad"
+      @start-move="setActiveBuildTool('move')"
       @set-visibility="(value) => selectedRoad && setObjectVisibility(selectedRoad.objectId, value)"
     />
 
     <MapLabelEditor
-      :open="Boolean(editingLabelDraft) && (activeBuildTool === 'text' || activeBuildTool === 'select')"
+      :open="Boolean(editingLabelDraft) && (activeBuildTool === 'text' || activeBuildTool === 'select' || activeBuildTool === 'move')"
       :is-new="isNewLabelDraft"
       :editing-label="editingLabelDraft"
       :saving="savingLabel"
       :save-error="labelSaveError"
-      :move-active="moveLabelActive"
       :can-manage-visibility="canManageVisibility"
       :visibility="selectedLabel ? effectiveObjectVisibility(selectedLabel.objectId) : 'world'"
       @close="closeLabelEditor"
       @save="saveLabelEditor"
       @delete="deleteSelectedLabel"
       @duplicate="duplicateSelectedLabel"
-      @start-move="startMoveLabel"
-      @cancel-move="cancelMoveLabel"
-      @confirm-move="confirmMoveLabel"
+      @start-move="setActiveBuildTool('move')"
       @set-visibility="(value) => selectedLabel && setObjectVisibility(selectedLabel.objectId, value)"
     />
 
@@ -2522,7 +2630,6 @@ watch(pendingSearchSelection, async (selection) => {
       :create-entity-success="createEntitySuccess"
       :entity-options="entityOptions"
       :map-options="mapOptions"
-      :move-active="movePinActive"
       :can-manage-visibility="canManageVisibility"
       :audience="editingPin ? effectivePinAudience(editingPin) : { mode: 'inherit' }"
       :world-members="worldMembersForAudience"
@@ -2538,9 +2645,7 @@ watch(pendingSearchSelection, async (selection) => {
       @save="savePin"
       @create-article="createArticleFromPin"
       @upload-image="uploadPinImage"
-      @start-move="startMovePin"
-      @confirm-move="confirmMovePin"
-      @cancel-move="cancelMovePin"
+      @start-move="setActiveBuildTool('move')"
       @set-audience="(value) => editingPin?.id && setPinAudience(editingPin.id, value)"
       @add-pin-type="addPinType"
       @select-added-pin-type="(id) => { if (editingPin) editingPin.pinType = id }"
@@ -2559,6 +2664,15 @@ watch(pendingSearchSelection, async (selection) => {
       @save="saveImageOverlay"
       @remove="removeImageOverlay"
       @set-visibility="(value) => editingImageOverlay?.objectId && setObjectVisibility(editingImageOverlay.objectId, value)"
+    />
+
+    <MapObjectOverlapChooser
+      v-if="overlapChooserPosition && overlapChooserCandidates.length"
+      :candidates="overlapChooserCandidates"
+      :client-x="overlapChooserPosition.x"
+      :client-y="overlapChooserPosition.y"
+      @choose="chooseOverlapCandidate"
+      @close="closeOverlapChooser"
     />
 
     <UModal

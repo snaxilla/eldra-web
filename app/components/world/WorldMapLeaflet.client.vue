@@ -7,6 +7,21 @@ import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
 import type { MapPinArtworkAdjustment } from '~/lib/eldra/map-pin-styles'
 import { makeLabelHtml, nativeResolutionZoomFor, resolveLabelScaleFactor } from './mapLabelRender'
+import {
+  MOVE_LINE_HIT_RADIUS_PX,
+  MOVE_POINT_HIT_RADIUS_PX,
+  canDragObject,
+  distanceBetweenPoints,
+  distanceToPolyline,
+  hasExceededDragThreshold,
+  hasRemoteAnchorChanged,
+  hasRemotePolylineChanged,
+  resolveHitDecision,
+  translatePosition,
+  translatePositions,
+  type MoveCandidate,
+  type MovableObjectKind
+} from './mapObjectMove'
 
 type Pin = {
   id: string
@@ -236,6 +251,12 @@ const props = defineProps<{
   editingRoadStyle?: { color?: string; width?: number; opacity?: number; dashPattern?: string } | null
   buildMode?: boolean
   roadMode?: boolean
+  // Universal Move tool -- true only while the Move tool itself is the
+  // active Build tool (mirrors roadMode's own "this renderer needs to know
+  // which specific tool is active, not just buildMode" precedent). Gates
+  // whether a Pin/Label/Road's own rendered element gets a pointerdown
+  // drag-start listener at all; see attachMoveDragHandlers.
+  moveMode?: boolean
   // Text/Labels layer -- Play mode renders labels display-only
   // (non-interactive, same posture Image Overlays already have): a label
   // must not intercept ordinary map panning/clicks when nobody can edit
@@ -265,11 +286,48 @@ const props = defineProps<{
 // signatures at all, so the rule does not apply, with no change to any
 // `emit(...)` call site.
 const emit = defineEmits<{
-  'select-pin': [id: string]
-  'select-road': [id: string]
-  'select-label': [id: string]
+  // Universal Move tool -- the optional `options.force` second argument
+  // lets startMoveGesture's "preferred-but-different-element" branch keep
+  // an already-selected underlying object selected (never toggle it off)
+  // when re-grabbing it at a point another, topmost object's DOM element
+  // actually received the pointerdown on. Every other existing call site
+  // (plain clicks) omits it, which is unchanged toggle-select behavior.
+  'select-pin': [id: string, options?: { force?: boolean }]
+  'select-road': [id: string, options?: { force?: boolean }]
+  'select-label': [id: string, options?: { force?: boolean }]
   'map-click': [coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }]
   'map-double-click': [coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }]
+  // Universal Move tool -- fired once, on pointerup, only when the pointer
+  // actually moved past the drag threshold (a plain click never reaches
+  // this; see beginObjectDrag/endObjectDrag). Carries the FINAL, absolute,
+  // already-resolved map-coordinate geometry -- never a delta -- so the
+  // parent (which owns persistence) can write it straight through the
+  // existing per-type endpoint with no further geometry math of its own.
+  // Roads report every vertex (nodeRef/junctionRef already resolved to
+  // concrete coordinates by this renderer, the only place that CAN resolve
+  // them) since only this renderer knows how to walk that chain.
+  'move-object': [
+    payload:
+      | { kind: 'pin' | 'label'; objectId: string; x: number; y: number }
+      | { kind: 'road'; objectId: string; coordinates: Array<{ x: number; y: number }> }
+  ]
+  // Universal Move tool, overlapping objects -- fired instead of starting a
+  // drag when a pointerdown's hit-test finds MULTIPLE eligible objects at
+  // the same point and none of them is already selected (see
+  // resolveHitDecision's 'ambiguous' case). clientX/clientY are raw
+  // viewport coordinates (not map/container-relative) so the parent can
+  // position a fixed-positioned chooser popover with no coordinate
+  // translation of its own.
+  'overlap-candidates': [payload: { candidates: MoveCandidate[]; clientX: number; clientY: number }]
+  // Universal Move tool, remote-conflict handling -- fired instead of
+  // 'move-object' when a drag was cancelled because the object it was
+  // dragging changed or was deleted remotely WHILE the gesture was still
+  // active (see checkActiveDragForRemoteConflict's own header). The
+  // parent has already received a fresh authoritative render by the time
+  // this arrives (this renderer's own resolvedPins/resolvedLabels/
+  // resolvedRoads already reflect it); this is purely a "tell the user
+  // why their drag just vanished" signal, not a request to resync data.
+  'move-conflict': [payload: { kind: MovableObjectKind; objectId: string }]
 }>()
 
 const rootEl = ref<HTMLDivElement | null>(null)
@@ -289,6 +347,16 @@ let roadLayer: any = null
 // any-typed surface area further.
 type LeafletLayerGroupLike = { clearLayers: () => void }
 type LeafletMouseEventLike = { originalEvent?: { stopPropagation: () => void } | null }
+// Universal Move tool -- the only two methods beginObjectDrag/
+// handleObjectDragPointerMove ever call on a dragged Leaflet layer
+// (L.Marker has setLatLng; L.Polyline has setLatLngs). `unknown`, not
+// `any`, for the latlng argument itself -- callers always pass mapPointFor's
+// own (unavoidably `any`, no @types/leaflet) return value, which is
+// assignable to `unknown` with no cast needed.
+type LeafletPositionableLayer = {
+  setLatLng?: (latlng: unknown) => void
+  setLatLngs?: (latlngs: unknown[]) => void
+}
 let labelLayer: LeafletLayerGroupLike | null = null
 let roadRubberBandLine: any = null
 let roadDraftLastVertex: any = null
@@ -333,6 +401,18 @@ const inputLayers = computed(() => {
   if (Array.isArray(props.layers)) return props.layers
   return []
 })
+
+// Universal Move tool -- "respect locked layers": mirrors index.vue's own
+// toggleSceneLayer `if (!layer || layer.locked) return` convention, read
+// here (not duplicated) since this is the one place that already resolves
+// a layer id/type to its SceneLayer.
+function findSceneLayer(layerId: string) {
+  return inputLayers.value.find((layer) => {
+    const id = String(layer?.id || '').trim().toLowerCase()
+    const type = String(layer?.type || '').trim().toLowerCase()
+    return id === layerId || type === layerId
+  })
+}
 
 const resolvedPins = computed<Pin[]>(() => {
   const pinsLayer = inputLayers.value.find((layer) => {
@@ -504,6 +584,19 @@ function mapPointFor(position: { x: number; y: number }) {
   return L.latLng(lat, lng)
 }
 
+// The exact inverse of mapPointFor -- was previously duplicated inline in
+// BOTH the 'click' and 'dblclick' map handlers below; the Universal Move
+// tool needs this same conversion for every pointermove during a drag, so
+// it is now one shared function instead of a third copy.
+function coordsFromLatLng(latlng: { lat: number; lng: number }): { x: number; y: number } {
+  const scale = mapCoordinateScale()
+  const { lat, lng } = latlng
+  return {
+    x: usingTiles() ? lng * scale : lng,
+    y: usingTiles() ? -lat * scale : lat,
+  }
+}
+
 // Finds the closest snap target -- a Pin (Transportation Node) or another
 // Road's endpoint (Transportation Junction) -- within snapping distance of
 // a click/hover point, in screen pixels. Used both to decide whether a
@@ -651,32 +744,18 @@ async function ensureMap() {
 
   map.on('click', (e: any) => {
     if (!props.buildMode) return
-    const { lat, lng } = e.latlng
-    const scale = mapCoordinateScale()
     const snapTarget = props.roadMode ? findNearbySnapTarget(e.latlng) : null
 
-    emit('map-click', snapTarget
-      ? snapTargetToCoords(snapTarget)
-      : {
-          x: usingTiles() ? lng * scale : lng,
-          y: usingTiles() ? -lat * scale : lat
-        })
+    emit('map-click', snapTarget ? snapTargetToCoords(snapTarget) : coordsFromLatLng(e.latlng))
   })
 
   map.on('dblclick', (e: any) => {
     if (!props.roadMode) return
 
     e.originalEvent?.preventDefault?.()
-    const { lat, lng } = e.latlng
-    const scale = mapCoordinateScale()
     const snapTarget = findNearbySnapTarget(e.latlng)
 
-    emit('map-double-click', snapTarget
-      ? snapTargetToCoords(snapTarget)
-      : {
-          x: usingTiles() ? lng * scale : lng,
-          y: usingTiles() ? -lat * scale : lat
-        })
+    emit('map-double-click', snapTarget ? snapTargetToCoords(snapTarget) : coordsFromLatLng(e.latlng))
   })
 
   map.on('mousemove', (e: any) => {
@@ -745,8 +824,471 @@ function clearMap() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Universal Move tool
+//
+// ONE shared pointer-drag controller for every movable object type (Pin,
+// Label, Road -- see mapObjectMove.ts's own header for why Image Overlays
+// are excluded). A pointerdown on an eligible object's own rendered DOM
+// element (`marker.getElement()`/`polyline.getElement()` -- both exist on
+// every Leaflet Marker/Path layer, confirmed in leaflet-src.js, no plugin
+// needed) starts tracking; pointermove previews by mutating that SAME
+// Leaflet layer directly (`setLatLng`/`setLatLngs` -- cheap, incremental,
+// does not recreate the DOM element, so pointer capture survives);
+// pointerup commits. Nothing is written to the Scene Graph or persisted
+// until release -- see commitObjectDrag.
+//
+// Native Pointer Events (not mouse/touch separately) unify mouse, touch,
+// and pen in one event stream and support explicit capture
+// (setPointerCapture) -- "use pointer capture where supported" directly,
+// rather than leaning on Leaflet's own Marker `draggable` option (which
+// only exists for Markers, not Polylines, and would mean two different
+// drag mechanisms for Pins/Labels vs. Roads instead of one shared one).
+//
+// map.dragging.disable()/.enable() is called explicitly on every
+// start/end path (not relied upon implicitly via event propagation
+// quirks) -- see endObjectDrag, the single function every exit path
+// (commit, cancel, pointercancel, Escape, tool-switch-away, unmount) funnels
+// through, so panning is restored exactly once per gesture no matter how it
+// ends.
+type ActiveObjectDrag = {
+  kind: MovableObjectKind
+  objectId: string
+  pointerId: number
+  element: HTMLElement
+  layer: LeafletPositionableLayer
+  startClientX: number
+  startClientY: number
+  startMapPoint: { x: number; y: number }
+  moved: boolean
+  // Pin/Label: the object's own anchor at drag start. Road: every vertex's
+  // RESOLVED position at drag start (nodeRef/junctionRef already walked --
+  // see resolveRoadCoordinateXY -- since only this renderer can do that).
+  // A fixed snapshot, never re-derived mid-drag, so repeated pointermoves
+  // cannot compound rounding drift (every preview frame computes snapshot
+  // + delta from scratch, not snapshot + delta + delta + ...).
+  basePosition?: { x: number; y: number }
+  basePositions?: Array<{ x: number; y: number } | null>
+}
+
+let activeObjectDrag: ActiveObjectDrag | null = null
+
+// Overlapping objects, "usable on the next gesture" fix: every movable
+// object currently rendered registers its own element/layer/base here,
+// keyed `${kind}:${objectId}`, regardless of which object's element a
+// future pointerdown physically lands on. startMoveGesture resolves WHICH
+// object to drag first (resolveHitDecision), then looks up and drags
+// THAT object's own registered entry -- never the firing element's own
+// element/layer/base, which would only be correct for the 'single' case.
+// Without this, re-grabbing an already-chosen underlying object (the
+// 'preferred' case) could only ever re-select it -- the SAME topmost
+// element keeps receiving the native pointerdown at that screen point, so
+// a "fresh gesture" could never actually reach a different element to
+// drag from. Rebuilt by each render function alongside its own
+// clearLayers() (skipped, like the render itself, while that kind's own
+// drag is active -- see the early-return guards below).
+const moveTargets = new Map<string, {
+  element: HTMLElement
+  layer: LeafletPositionableLayer
+  base: { basePosition?: { x: number; y: number }; basePositions?: Array<{ x: number; y: number } | null> }
+}>()
+
+function moveTargetKey(kind: MovableObjectKind, objectId: string): string {
+  return `${kind}:${objectId}`
+}
+
+function registerMoveTarget(
+  kind: MovableObjectKind,
+  objectId: string,
+  element: HTMLElement,
+  layer: LeafletPositionableLayer,
+  base: { basePosition?: { x: number; y: number }; basePositions?: Array<{ x: number; y: number } | null> }
+) {
+  moveTargets.set(moveTargetKey(kind, objectId), { element, layer, base })
+}
+
+function clearMoveTargetsForKind(kind: MovableObjectKind) {
+  const prefix = `${kind}:`
+  for (const key of Array.from(moveTargets.keys())) {
+    if (key.startsWith(prefix)) moveTargets.delete(key)
+  }
+}
+
+// Set on every pointerup this controller handles (both a plain click and a
+// real drag release) and checked at the top of the PRE-EXISTING native
+// 'click' handlers (marker.on('click', ...)/polyline.on('click', ...)) --
+// this renderer now owns click-vs-drag detection itself whenever the Move
+// tool is active, so the browser's own (unreliable, implementation-
+// dependent) post-drag click suppression is never relied upon. A short,
+// fixed window is enough to swallow the one synthetic click that may follow
+// this SAME gesture's pointerup; it is not a general cooldown.
+let suppressNextClickUntil = 0
+const SUPPRESS_CLICK_WINDOW_MS = 400
+
+function shouldSuppressClick(): boolean {
+  return Date.now() < suppressNextClickUntil
+}
+
+function armClickSuppression() {
+  suppressNextClickUntil = Date.now() + SUPPRESS_CLICK_WINDOW_MS
+}
+
+// Every exit path for a drag gesture funnels through here exactly once --
+// releases pointer capture, detaches the move/up/cancel listeners this
+// SAME beginObjectDrag attached, and unconditionally restores map panning.
+function endObjectDrag() {
+  const drag = activeObjectDrag
+  if (!drag) return
+
+  if (typeof drag.element.releasePointerCapture === 'function') {
+    try {
+      drag.element.releasePointerCapture(drag.pointerId)
+    } catch {
+      // Already released (e.g. by a pointercancel) -- nothing to do.
+    }
+  }
+
+  drag.element.removeEventListener('pointermove', handleObjectDragPointerMove)
+  drag.element.removeEventListener('pointerup', handleObjectDragPointerUp)
+  drag.element.removeEventListener('pointercancel', handleObjectDragPointerCancel)
+
+  activeObjectDrag = null
+  if (map) map.dragging.enable()
+}
+
+// Restores the dragged layer's own on-screen position to its pre-drag
+// snapshot -- used by both Escape-cancel and pointercancel (this module's
+// documented, consistent behavior for lost pointer capture: cancel and
+// restore, never try to guess/resume). Never touches the Scene Graph --
+// nothing was ever written there mid-drag, so there is nothing to revert
+// server-side either.
+function restoreObjectDragPreview(drag: ActiveObjectDrag) {
+  if (drag.kind === 'road') {
+    const positions = drag.basePositions || []
+    drag.layer.setLatLngs?.(positions.filter((p) => p != null).map((p) => mapPointFor(p)))
+    return
+  }
+
+  if (drag.basePosition) {
+    drag.layer.setLatLng?.(mapPointFor(drag.basePosition))
+  }
+}
+
+function cancelObjectDrag() {
+  const drag = activeObjectDrag
+  if (!drag) return
+
+  restoreObjectDragPreview(drag)
+  endObjectDrag()
+
+  if (drag.kind === 'pin') renderPins()
+  if (drag.kind === 'label') renderLabels()
+  if (drag.kind === 'road') renderRoads()
+}
+
+function pointerEventMapPoint(e: PointerEvent): { x: number; y: number } {
+  return coordsFromLatLng(map.mouseEventToLatLng(e))
+}
+
+function handleObjectDragPointerMove(e: PointerEvent) {
+  const drag = activeObjectDrag
+  if (!drag || e.pointerId !== drag.pointerId) return
+
+  if (!drag.moved) {
+    const exceeded = hasExceededDragThreshold(e.clientX - drag.startClientX, e.clientY - drag.startClientY)
+    if (!exceeded) return
+    drag.moved = true
+  }
+
+  e.preventDefault()
+  const current = pointerEventMapPoint(e)
+  const dx = current.x - drag.startMapPoint.x
+  const dy = current.y - drag.startMapPoint.y
+
+  if (drag.kind === 'road') {
+    const translated = translatePositions(drag.basePositions || [], dx, dy)
+    drag.layer.setLatLngs?.(translated.map((p) => mapPointFor(p)))
+    return
+  }
+
+  if (drag.basePosition) {
+    drag.layer.setLatLng?.(mapPointFor(translatePosition(drag.basePosition, dx, dy)))
+  }
+}
+
+function handleObjectDragPointerUp(e: PointerEvent) {
+  const drag = activeObjectDrag
+  if (!drag || e.pointerId !== drag.pointerId) return
+
+  armClickSuppression()
+
+  if (!drag.moved) {
+    // A plain click/tap -- no geometry write, just the ordinary
+    // click-to-select path (toggling included), reusing the EXACT same
+    // emits the native 'click' handlers already use for Select tool.
+    endObjectDrag()
+    if (drag.kind === 'pin') emit('select-pin', drag.objectId)
+    if (drag.kind === 'label') emit('select-label', drag.objectId)
+    if (drag.kind === 'road') emit('select-road', drag.objectId)
+    return
+  }
+
+  const current = pointerEventMapPoint(e)
+  const dx = current.x - drag.startMapPoint.x
+  const dy = current.y - drag.startMapPoint.y
+
+  if (drag.kind === 'road') {
+    const coordinates = translatePositions(drag.basePositions || [], dx, dy)
+    endObjectDrag()
+    emit('move-object', { kind: 'road', objectId: drag.objectId, coordinates })
+    return
+  }
+
+  if (drag.basePosition) {
+    const final = translatePosition(drag.basePosition, dx, dy)
+    endObjectDrag()
+    emit('move-object', { kind: drag.kind as 'pin' | 'label', objectId: drag.objectId, x: final.x, y: final.y })
+    return
+  }
+
+  endObjectDrag()
+}
+
+// Lost capture / browser-initiated cancellation (e.g. a touch gesture the
+// OS decided was a scroll instead) -- this module's documented, consistent
+// behavior is the SAME as Escape: cancel and restore, never silently commit
+// a possibly-incomplete gesture.
+function handleObjectDragPointerCancel(e: PointerEvent) {
+  const drag = activeObjectDrag
+  if (!drag || e.pointerId !== drag.pointerId) return
+  cancelObjectDrag()
+}
+
+function beginObjectDrag(
+  kind: MovableObjectKind,
+  objectId: string,
+  element: HTMLElement,
+  layer: LeafletPositionableLayer,
+  nativeEvent: PointerEvent,
+  base: { basePosition?: { x: number; y: number }; basePositions?: Array<{ x: number; y: number } | null> }
+) {
+  if (!map) return
+
+  // Only one gesture at a time -- a second pointerdown while one is already
+  // active (e.g. a second finger) is ignored outright rather than stealing
+  // the first gesture's tracking.
+  if (activeObjectDrag) return
+
+  nativeEvent.stopPropagation()
+  map.dragging.disable()
+
+  if (typeof element.setPointerCapture === 'function') {
+    try {
+      element.setPointerCapture(nativeEvent.pointerId)
+    } catch {
+      // Unsupported/already captured elsewhere -- the window-less
+      // element-scoped listeners below still work for an ordinary,
+      // uninterrupted gesture; only the "pointer leaves the element"
+      // edge case degrades, not the core interaction.
+    }
+  }
+
+  activeObjectDrag = {
+    kind,
+    objectId,
+    pointerId: nativeEvent.pointerId,
+    element,
+    layer,
+    startClientX: nativeEvent.clientX,
+    startClientY: nativeEvent.clientY,
+    startMapPoint: pointerEventMapPoint(nativeEvent),
+    moved: false,
+    ...base,
+  }
+
+  element.addEventListener('pointermove', handleObjectDragPointerMove)
+  element.addEventListener('pointerup', handleObjectDragPointerUp)
+  element.addEventListener('pointercancel', handleObjectDragPointerCancel)
+}
+
+// Overlapping objects: every CURRENTLY RENDERED (i.e. already
+// visible-layer-and-object, never hidden -- see resolvedPins/
+// resolvedLabels/resolvedRoads's own visibility filtering, reused here
+// as-is) candidate whose on-screen hit area covers `containerPoint`. Pure
+// screen-pixel hit-testing; the actual decision (single/preferred/
+// ambiguous/none) is resolveHitDecision's job, not this function's.
+function findMovableHitCandidates(containerPoint: { x: number; y: number }): MoveCandidate[] {
+  const candidates: MoveCandidate[] = []
+
+  for (const pin of resolvedPins.value || []) {
+    const point = map.latLngToContainerPoint(pinToLatLng(pin))
+    const distancePx = distanceBetweenPoints(containerPoint, point)
+    if (distancePx <= MOVE_POINT_HIT_RADIUS_PX) {
+      candidates.push({ kind: 'pin', objectId: String(pin.id), label: pin.title || 'Pin', distancePx })
+    }
+  }
+
+  for (const labelObject of resolvedLabels.value || []) {
+    const coordinates = labelObject.geometry?.coordinates
+    const x = Number(coordinates?.x)
+    const y = Number(coordinates?.y)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue
+
+    const point = map.latLngToContainerPoint(mapPointFor({ x, y }))
+    const distancePx = distanceBetweenPoints(containerPoint, point)
+    if (distancePx <= MOVE_POINT_HIT_RADIUS_PX) {
+      const text = String(labelObject.properties?.text || '').split('\n')[0] || 'Label'
+      candidates.push({ kind: 'label', objectId: String(labelObject.objectId), label: text, distancePx })
+    }
+  }
+
+  for (const roadObject of resolvedRoads.value || []) {
+    if (roadObject?.properties?.isDraft === true) continue
+
+    const coordinates = Array.isArray(roadObject.geometry?.coordinates) ? roadObject.geometry.coordinates : []
+    const positions = coordinates
+      .map((coordinate) => resolveRoadCoordinateXY(coordinate))
+      .filter((position) => position != null)
+      .map((position) => map.latLngToContainerPoint(mapPointFor(position)))
+
+    const distancePx = distanceToPolyline(containerPoint, positions)
+    if (distancePx <= MOVE_LINE_HIT_RADIUS_PX) {
+      const name = String(roadObject.name || roadObject.properties?.name || 'Road')
+      candidates.push({ kind: 'road', objectId: String(roadObject.objectId), label: name, distancePx })
+    }
+  }
+
+  return candidates
+}
+
+// Whichever single movable object is currently selected, any kind -- the
+// three selectedXId props are mutually exclusive by construction (see
+// selectPin/selectLabel/selectRoad in index.vue, each clearing the other
+// two's selection), so checking all three here (rather than requiring
+// each call site to know its own kind's selectedId prop) is what lets
+// resolveHitDecision's 'preferred' case work across kinds, e.g. a Label
+// already selected underneath a Road/Pin cluster.
+function currentSelection(): { kind: MovableObjectKind; objectId: string } | null {
+  if (props.selectedPinId) return { kind: 'pin', objectId: String(props.selectedPinId) }
+  if (props.selectedLabelId) return { kind: 'label', objectId: String(props.selectedLabelId) }
+  if (props.selectedRoadId) return { kind: 'road', objectId: String(props.selectedRoadId) }
+  return null
+}
+
+// The single pointerdown entry point for every movable object type's own
+// rendered element (attached conditionally in renderPins/renderLabels/
+// renderRoads). Runs the overlap decision FIRST, every time, rather than
+// trusting "this element received the event" -- a topmost Label visually
+// covering a Pin would otherwise always win, which is exactly the problem
+// section 4 of this feature exists to solve. `kind`/`objectId` here are
+// only the ELEMENT THAT RECEIVED THE EVENT's own identity, used solely to
+// detect whether the resolved target is that same object (the common,
+// unambiguous case) -- the actual drag always begins from the resolved
+// TARGET's own registered element/layer/base (via moveTargets), never
+// from this pointerdown's own element/layer, since those two can differ
+// (the 'preferred' case).
+function startMoveGesture(kind: MovableObjectKind, objectId: string, nativeEvent: PointerEvent) {
+  if (!map) return
+
+  const containerPoint = map.mouseEventToContainerPoint(nativeEvent)
+  const candidates = findMovableHitCandidates(containerPoint)
+  const decision = resolveHitDecision(candidates, currentSelection())
+
+  if (decision.decision === 'ambiguous') {
+    nativeEvent.stopPropagation()
+    nativeEvent.preventDefault()
+    emit('overlap-candidates', {
+      candidates: decision.candidates,
+      clientX: nativeEvent.clientX,
+      clientY: nativeEvent.clientY,
+    })
+    return
+  }
+
+  if (decision.decision === 'none') return
+
+  const target = decision.candidate
+  const registered = moveTargets.get(moveTargetKey(target.kind, target.objectId))
+  if (!registered) return
+
+  nativeEvent.stopPropagation()
+
+  // Only when the resolved target differs from the element this
+  // pointerdown physically landed on (the 'preferred' case: re-grabbing
+  // an already-chosen underlying object through a topmost one) -- keep
+  // the rest of the UI (selection highlight, open editor panel) in sync
+  // with what's actually about to move. `force: true` because the target
+  // may already BE the current selection (that is exactly what
+  // 'preferred' means); a plain toggle-select would wrongly deselect it.
+  if (target.kind !== kind || target.objectId !== objectId) {
+    armClickSuppression()
+    if (target.kind === 'pin') emit('select-pin', target.objectId, { force: true })
+    if (target.kind === 'label') emit('select-label', target.objectId, { force: true })
+    if (target.kind === 'road') emit('select-road', target.objectId, { force: true })
+  }
+
+  // Begins the drag on THIS SAME gesture, using the target's own
+  // registered element/layer/base -- no second "fresh gesture" is
+  // required, and re-grabbing an underlying object at the same ambiguous
+  // point can never get permanently stuck re-selecting it instead of
+  // moving it.
+  beginObjectDrag(target.kind, target.objectId, registered.element, registered.layer, nativeEvent, registered.base)
+}
+
+// Mid-drag remote-conflict detection. While a drag is active, this
+// renderer deliberately SUPPRESSES rebuilding the dragged object's own
+// layer (see the early-return guards in renderPins/renderLabels/
+// renderRoads) so a full re-render can't destroy the DOM element pointer
+// capture is attached to. But resolvedPins/resolvedLabels/resolvedRoads
+// themselves are plain computeds over props, unaffected by that guard --
+// and nothing in THIS component's own code touches that data mid-drag
+// (the optimistic cache write happens in the PARENT only AFTER the
+// gesture already ended, see handleMoveObject in index.vue). So any
+// change here while a drag is active is, by construction, a remote one --
+// another viewer's edit/delete, or a realtime refetch's own catch-up.
+// Detecting and cancelling here (not just reacting to a failed save) is
+// what "cancel the local move... if the dragged object changes remotely
+// or is deleted" requires.
+function checkActiveDragForRemoteConflict(kind: MovableObjectKind) {
+  const drag = activeObjectDrag
+  if (!drag || drag.kind !== kind) return
+
+  let changed: boolean
+
+  if (kind === 'pin') {
+    const live = (resolvedPins.value || []).find((p) => String(p.id) === drag.objectId)
+    changed = hasRemoteAnchorChanged(drag.basePosition, live ? { x: live.x, y: live.y } : null)
+  } else if (kind === 'label') {
+    const live = (resolvedLabels.value || []).find((l) => String(l.objectId) === drag.objectId)
+    const coordinates = live?.geometry?.coordinates
+    const livePosition = Number.isFinite(Number(coordinates?.x)) && Number.isFinite(Number(coordinates?.y))
+      ? { x: Number(coordinates.x), y: Number(coordinates.y) }
+      : null
+    changed = hasRemoteAnchorChanged(drag.basePosition, livePosition)
+  } else {
+    const live = (resolvedRoads.value || []).find((r) => String(r.objectId) === drag.objectId)
+    const livePositions = Array.isArray(live?.geometry?.coordinates)
+      ? live.geometry.coordinates.map((coordinate: any) => resolveRoadCoordinateXY(coordinate))
+      : null
+    changed = hasRemotePolylineChanged(drag.basePositions, livePositions)
+  }
+
+  if (!changed) return
+
+  cancelObjectDrag()
+  emit('move-conflict', { kind, objectId: drag.objectId })
+}
+
 function renderRoads() {
   if (!L || !map || !currentBounds) return
+  // Universal Move tool -- a Road actively being dragged is previewed by
+  // direct, incremental layer mutation (setLatLngs), never by a full
+  // teardown/rebuild; rebuilding here mid-drag would replace the exact DOM
+  // element pointer capture is attached to, silently ending the gesture.
+  // The drag's own endObjectDrag path always triggers one final, normal
+  // render once it clears activeObjectDrag.
+  if (activeObjectDrag?.kind === 'road') return
+  clearMoveTargetsForKind('road')
 
   if (!roadLayer) {
     roadLayer = L.layerGroup().addTo(map)
@@ -858,12 +1400,31 @@ function renderRoads() {
 
     if (!isDraft) {
       polyline.on('click', (e: any) => {
+        if (shouldSuppressClick()) return
         e.originalEvent?.stopPropagation?.()
         emit('select-road', String(roadObject?.objectId || ''))
       })
     }
 
+    // getElement() only returns a real DOM node once the Path has been
+    // added to the map (Leaflet creates `_path` in Path.onAdd) -- must
+    // come after addTo, not before.
     polyline.addTo(roadLayer)
+
+    // Universal Move tool -- only while the Move tool is active, and only
+    // when the Road and its layer are both unlocked (see canDragObject).
+    // Draft (in-progress, not-yet-saved) Roads are never eligible -- they
+    // have no stable id to drag yet.
+    if (!isDraft && props.moveMode && canDragObject(roadObject, findSceneLayer('roads'))) {
+      const element = polyline.getElement()
+      if (element) {
+        const basePositions = coordinates.map((coordinate: any) => resolveRoadCoordinateXY(coordinate))
+        registerMoveTarget('road', String(roadObject.objectId), element, polyline, { basePositions })
+        element.addEventListener('pointerdown', (e: PointerEvent) => {
+          startMoveGesture('road', String(roadObject.objectId), e)
+        })
+      }
+    }
   }
 }
 
@@ -962,6 +1523,9 @@ function renderImageOverlays() {
 
 function renderPins() {
   if (!L || !map || !markerLayer) return
+  // Universal Move tool -- see renderRoads's identical guard above.
+  if (activeObjectDrag?.kind === 'pin') return
+  clearMoveTargetsForKind('pin')
 
   markerLayer.clearLayers()
 
@@ -993,6 +1557,7 @@ function renderPins() {
     })
 
     marker.on('click', (e: any) => {
+      if (shouldSuppressClick()) return
       e.originalEvent?.stopPropagation()
       emit('select-pin', pin.id)
     })
@@ -1007,11 +1572,28 @@ function renderPins() {
     }
 
     marker.addTo(markerLayer)
+
+    // Universal Move tool -- Pins have no `locked` field at all (legacy
+    // map_pins collection); canDragObject(null, ...) is always "not
+    // locked" for them, so this only ever gates on the Pins layer itself
+    // and whether the Move tool is active.
+    if (props.moveMode && canDragObject(null, findSceneLayer('pins'))) {
+      const element = marker.getElement()
+      if (element) {
+        registerMoveTarget('pin', String(pin.id), element, marker, { basePosition: { x: pin.x, y: pin.y } })
+        element.addEventListener('pointerdown', (e: PointerEvent) => {
+          startMoveGesture('pin', String(pin.id), e)
+        })
+      }
+    }
   }
 }
 
 function renderLabels() {
   if (!L || !map) return
+  // Universal Move tool -- see renderRoads's identical guard above.
+  if (activeObjectDrag?.kind === 'label') return
+  clearMoveTargetsForKind('label')
 
   if (!labelLayer) {
     labelLayer = L.layerGroup().addTo(map)
@@ -1065,12 +1647,26 @@ function renderLabels() {
 
     if (interactive) {
       marker.on('click', (e: LeafletMouseEventLike) => {
+        if (shouldSuppressClick()) return
         e.originalEvent?.stopPropagation()
         emit('select-label', String(labelObject.objectId))
       })
     }
 
     marker.addTo(labelLayer)
+
+    // Universal Move tool -- only while the Move tool is active (implies
+    // Build mode, so `interactive`/labelInteractive is already true too),
+    // and only when the Label and its layer are both unlocked.
+    if (props.moveMode && canDragObject(labelObject, findSceneLayer('labels'))) {
+      const element = marker.getElement()
+      if (element) {
+        registerMoveTarget('label', String(labelObject.objectId), element, marker, { basePosition: { x, y } })
+        element.addEventListener('pointerdown', (e: PointerEvent) => {
+          startMoveGesture('label', String(labelObject.objectId), e)
+        })
+      }
+    }
   }
 }
 
@@ -1382,6 +1978,12 @@ watch(
 watch(
   () => resolvedPins.value,
   () => {
+    // Universal Move tool -- see checkActiveDragForRemoteConflict's own
+    // header. Must run BEFORE renderPins(), not after: cancelling nulls
+    // activeObjectDrag, so the render guard below no longer suppresses
+    // the rebuild, and this same renderPins() call already reflects the
+    // fresh authoritative state.
+    checkActiveDragForRemoteConflict('pin')
     renderPins()
     // A Pin moving must move every Road endpoint referencing it as a
     // Transportation Node (see resolvePinPosition in renderRoads) --
@@ -1404,6 +2006,7 @@ watch(
 watch(
   () => resolvedRoads.value,
   () => {
+    checkActiveDragForRemoteConflict('road')
     renderRoads()
   },
   { deep: true }
@@ -1412,6 +2015,7 @@ watch(
 watch(
   () => resolvedLabels.value,
   () => {
+    checkActiveDragForRemoteConflict('label')
     renderLabels()
   },
   { deep: true }
@@ -1496,7 +2100,24 @@ watch(
   }
 )
 
+// Universal Move tool -- switching the Build tool away from Move while a
+// drag is still active (e.g. a keyboard shortcut, or clicking a different
+// tool button mid-gesture) must not leave the pointer holding a capture
+// map.dragging never got re-enabled from, or a Scene object silently
+// mid-translated with no further input ever arriving. Same documented
+// behavior as Escape/pointercancel: cancel and restore.
+watch(
+  () => props.moveMode,
+  (active) => {
+    if (!active) cancelObjectDrag()
+  }
+)
 
+function handleMoveToolKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !activeObjectDrag) return
+  event.preventDefault()
+  cancelObjectDrag()
+}
 
 // Container-resize observation -- set up once per mount (never per
 // renderMap() call, so switching maps without a remount, if that ever
@@ -1525,10 +2146,18 @@ onMounted(async () => {
   await nextTick()
   setupResizeObserver()
   await renderMap()
+  document.addEventListener('keydown', handleMoveToolKeydown)
 })
 
 
 onBeforeUnmount(() => {
+  document.removeEventListener('keydown', handleMoveToolKeydown)
+  // A drag mid-gesture at unmount time (e.g. navigating away) must still
+  // release pointer capture and re-enable panning on whatever `map`
+  // instance it holds, even though that instance is about to be removed
+  // anyway -- endObjectDrag (via cancelObjectDrag) is the only path that
+  // does both, so it runs before map.remove() below, not after.
+  cancelObjectDrag()
   if (resizeObserver) {
     resizeObserver.disconnect()
     resizeObserver = null

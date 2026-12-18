@@ -79,6 +79,12 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'save'): void
   (e: 'delete'): void
+  // Universal Move tool -- activates the shared Build-toolbar Move tool
+  // (see index.vue's setActiveBuildTool), which whole-line-translates
+  // every vertex together. Separate from vertex editing, which this
+  // editor doesn't expose at all (see vertexCount's own header -- it's
+  // read-only here by design).
+  (e: 'start-move'): void
   (e: 'set-visibility', value: 'world' | 'private'): void
 }>()
 
@@ -224,6 +230,16 @@ function onPresetChange() {
             </select>
           </div>
         </div>
+      </div>
+
+      <div class="mt-4 border-t border-eldra-accent/22 pt-4">
+        <button
+          type="button"
+          class="w-full rounded-none border border-eldra-accent/18 bg-eldra-panel/50 px-3 py-2 text-xs font-medium text-eldra-text-faint transition hover:bg-eldra-accent/8"
+          @click="emit('start-move')"
+        >
+          Move
+        </button>
       </div>
 
       <div v-if="canManageVisibility" class="mt-4 border-t border-eldra-accent/22 pt-4">

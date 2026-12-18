@@ -32,11 +32,6 @@ const props = defineProps<{
   createEntitySuccess: string
   entityOptions: any[]
   mapOptions: any[]
-  // Pin Repositioning: true while the parent page is capturing map clicks
-  // to update editingPin's position instead of opening a new pin editor.
-  // Purely a display flag here -- this component never touches
-  // editingPin.x/y itself, same as it never touches persistence.
-  moveActive: boolean
   // Player World Map pass -- mirrors MapImageOverlayEditor.vue/
   // MapRoadEditor.vue's own identically-named prop exactly: Owner/GM only
   // (see canManageMapVisibility's own header), hidden from a Worldbuilder
@@ -85,9 +80,12 @@ const emit = defineEmits<{
   (e: 'save'): void
   (e: 'create-article'): void
   (e: 'upload-image', event: Event): void
+  // Universal Move tool -- activates the shared Build-toolbar Move tool
+  // (see index.vue's setActiveBuildTool) rather than this component's own
+  // old click-one-place-then-click-another relocation flow. The editor
+  // stays open and follows the drag; there is no separate confirm/cancel
+  // step here any more (Escape/release own that, in the map renderer).
   (e: 'start-move'): void
-  (e: 'confirm-move'): void
-  (e: 'cancel-move'): void
   (e: 'set-audience', value: Audience): void
   // Both carry a single string payload, so @typescript-eslint/
   // unified-signatures requires one merged overload -- 'add-pin-type's
@@ -740,10 +738,7 @@ watch(
                 x: {{ editingPin.x.toFixed(1) }} &nbsp; y: {{ editingPin.y.toFixed(1) }}
               </div>
 
-              <div
-                v-if="!moveActive"
-                class="mt-2"
-              >
+              <div class="mt-2">
                 <button
                   type="button"
                   class="eldra-button w-full rounded-none py-2 text-xs font-semibold uppercase tracking-[0.2em]"
@@ -751,33 +746,6 @@ watch(
                 >
                   Move Pin
                 </button>
-              </div>
-
-              <div
-                v-else
-                class="mt-2 space-y-2"
-              >
-                <p class="text-xs text-eldra-text-faint">
-                  Click the map to reposition this pin. Esc cancels.
-                </p>
-
-                <div class="flex gap-2">
-                  <button
-                    type="button"
-                    class="eldra-button flex-1 rounded-none py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-                    @click="emit('cancel-move')"
-                  >
-                    Cancel
-                  </button>
-
-                  <button
-                    type="button"
-                    class="eldra-button flex-1 rounded-none py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-                    @click="emit('confirm-move')"
-                  >
-                    Done
-                  </button>
-                </div>
               </div>
             </div>
 

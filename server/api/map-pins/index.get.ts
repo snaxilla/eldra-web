@@ -33,8 +33,10 @@
 // lookup) so it can filter out any pin this principal may not read,
 // exactly mirroring how `layer-objects/index.get.ts` filters overlays/
 // roads.
-import { requireMapReadAccess } from '../../utils/map-visibility'
+import { isLayerReadable, requireMapReadAccess } from '../../utils/map-visibility'
 import { listPinsForMap } from '../../utils/map-pins'
+import { loadMapLayerStack } from '../../utils/map-layer-stack'
+import { resolvePlacements } from '../../../app/lib/eldra/map-layer-stack'
 
 export default defineEventHandler(async (event) => {
   const query = getQuery(event)
@@ -50,5 +52,25 @@ export default defineEventHandler(async (event) => {
   }
   const mapInfo = await requireMapReadAccess(principal, mapId)
 
-  return await listPinsForMap(mapId, principal, mapInfo)
+  const pins = await listPinsForMap(mapId, principal, mapInfo)
+
+  // AUTHORED LAYER STACK. A pin's layer and its order within it come from
+  // the map's layer stack (see app/lib/eldra/map-layer-stack.ts); the pin row
+  // itself is untouched. A map that never used the stack editor resolves all
+  // pins into the default 'pins' layer, exactly as before. Access is
+  // map -> LAYER -> pin: the pin's own audience was already applied by
+  // listPinsForMap, and a pin in a layer this principal cannot read is
+  // dropped here (never returned with a placeholder).
+  const stack = await loadMapLayerStack(mapId)
+  const placements = resolvePlacements(
+    stack.layers,
+    pins.map((pin) => ({ id: String(pin.id), contentType: 'pins' as const }))
+  )
+
+  return pins
+    .map((pin) => {
+      const placed = placements.byObject.get(String(pin.id))
+      return { ...pin, layerId: placed?.layerId ?? 'pins', layerOrder: placed?.index ?? 0 }
+    })
+    .filter((pin) => isLayerReadable(principal, mapInfo, pin.layerId))
 })

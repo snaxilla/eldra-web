@@ -9,6 +9,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { H3Event } from 'h3'
 import type { Principal, WorldCapability } from '../../../../server/utils/authorization'
 
+// Stack storage is part of every layer read. These tests are about the
+// authorization rules, not storage, so a working in-memory store (a successful
+// read that finds no stack row => legacy default stack) stands in. Storage
+// FAILURE is covered by maps-layer-stack.failclosed.test.ts.
+import { __setMapLayerStackStoreForTesting, createInMemoryMapLayerStackStore } from '../../../../server/utils/map-layer-stack-atomic'
+beforeEach(() => { __setMapLayerStackStoreForTesting(createInMemoryMapLayerStackStore()) })
+
+
 const { directusServiceRequestMock } = vi.hoisted(() => ({
   directusServiceRequestMock: vi.fn()
 }))
@@ -96,7 +104,7 @@ describe('POST /api/worlds/:id/maps/:mapId/layer-objects -- write authorization'
   })
 
   it('holds world.scene.edit in a DIFFERENT World than the target map: 404, nothing created', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow(999)
     await expect(postHandler(event(p, { layerId: 'labels', object: { objectId: 'x', objectType: 'pin' } })))
       .rejects.toMatchObject({ statusCode: 404 })
@@ -104,26 +112,64 @@ describe('POST /api/worlds/:id/maps/:mapId/layer-objects -- write authorization'
   })
 
   it('authorized create broadcasts a layer-objects realtime signal', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow()
     await postHandler(event(p, {
-      layerId: 'image-overlays',
-      object: { objectId: 'overlay-1', objectType: 'image-overlay', properties: {}, style: {} }
+      layerId: 'roads',
+      object: { objectId: 'road-1', objectType: 'road', properties: {}, style: {} }
     }))
     expect(createLayerObjectMock).toHaveBeenCalledTimes(1)
     expect(broadcastMapVisibilityChangedMock).toHaveBeenCalledWith(WORLD_ID, 'layer-objects')
   })
 
-  it('non-label object types are created unvalidated, exactly as before (image-overlay regression)', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+  it('roads (not yet server-validated) are still created exactly as before', async () => {
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow()
-    const garbageOverlay = { objectId: 'overlay-1', objectType: 'image-overlay', properties: { anything: 'goes' }, style: { whatever: 123456 } }
-    await postHandler(event(p, { layerId: 'image-overlays', object: garbageOverlay }))
-    expect(createLayerObjectMock).toHaveBeenCalledWith(MAP_ID, 'image-overlays', garbageOverlay)
+    const road = { objectId: 'road-1', objectType: 'road', properties: { anything: 'goes' }, style: { whatever: 123456 } }
+    await postHandler(event(p, { layerId: 'roads', object: road }))
+    expect(createLayerObjectMock).toHaveBeenCalledWith(MAP_ID, 'roads', road)
+  })
+
+  const FILE = '0f8a6c1e-7d3b-4a52-9c1e-2b6f5a8d9e01'
+  const overlay = (extra: Record<string, unknown> = {}) => ({
+    objectId: 'overlay-1',
+    objectType: 'image-overlay',
+    geometry: { type: 'rect', coordinates: { x: 10, y: 20, width: 300, height: 150 } },
+    properties: { imageFileId: FILE, imageUrl: 'https://evil.example/x.svg', html: '<script>1</script>' },
+    style: { opacity: 7 },
+    ...extra
+  })
+
+  it('image overlays: only a media FILE REFERENCE persists -- arbitrary URLs/HTML are dropped and opacity is clamped', async () => {
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
+    mockMapRow()
+    await postHandler(event(p, { layerId: 'image-overlays', object: overlay() }))
+    const created = createLayerObjectMock.mock.calls[0][2]
+    expect(created.properties).toEqual({ imageFileId: FILE })
+    expect(created.style.opacity).toBe(1)
+    expect(created.geometry.coordinates).toEqual({ x: 10, y: 20, width: 300, height: 150 })
+  })
+
+  it('image overlays: a missing/non-uuid file reference or a degenerate rect is a 400, nothing created', async () => {
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
+    mockMapRow()
+    await expect(postHandler(event(p, { layerId: 'image-overlays', object: overlay({ properties: { imageUrl: 'https://x/y.png' } }) }))).rejects.toMatchObject({ statusCode: 400 })
+    mockMapRow()
+    await expect(postHandler(event(p, { layerId: 'image-overlays', object: overlay({ geometry: { type: 'rect', coordinates: { x: 0, y: 0, width: 0, height: 5 } } }) }))).rejects.toMatchObject({ statusCode: 400 })
+    expect(createLayerObjectMock).not.toHaveBeenCalled()
+  })
+
+  it('creating into a layer of the wrong type, or a layer that does not exist, is refused -- never silently redirected', async () => {
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
+    mockMapRow()
+    await expect(postHandler(event(p, { layerId: 'roads', object: overlay() }))).rejects.toMatchObject({ statusCode: 400 })
+    mockMapRow()
+    await expect(postHandler(event(p, { layerId: 'no-such-layer', object: overlay() }))).rejects.toMatchObject({ statusCode: 404 })
+    expect(createLayerObjectMock).not.toHaveBeenCalled()
   })
 
   it('rejects a label with empty text: 400, nothing created', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow()
     const badLabel = { objectId: 'label-1', objectType: 'label', geometry: { type: 'point', coordinates: { x: 1, y: 2 } }, properties: { text: '' }, style: {} }
     await expect(postHandler(event(p, { layerId: 'labels', object: badLabel }))).rejects.toMatchObject({ statusCode: 400 })
@@ -131,7 +177,7 @@ describe('POST /api/worlds/:id/maps/:mapId/layer-objects -- write authorization'
   })
 
   it('a valid label is normalized before being created', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow()
     const label = {
       objectId: 'label-1',
@@ -171,7 +217,7 @@ describe('PATCH /api/worlds/:id/maps/:mapId/layer-objects/:objectId -- write aut
   })
 
   it('cross-World map id: 404, nothing updated', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow(999)
     await expect(patchHandler(event(p, { properties: { text: 'New Text' } }, MAP_ID, 'label-1')))
       .rejects.toMatchObject({ statusCode: 404 })
@@ -179,7 +225,7 @@ describe('PATCH /api/worlds/:id/maps/:mapId/layer-objects/:objectId -- write aut
   })
 
   it('patching a label with an invalid merged result (empty text) is rejected: 400', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow()
     getLayerObjectMock.mockResolvedValueOnce(existingLabel())
     await expect(patchHandler(event(p, { properties: { text: '   ' } }, MAP_ID, 'label-1')))
@@ -188,7 +234,7 @@ describe('PATCH /api/worlds/:id/maps/:mapId/layer-objects/:objectId -- write aut
   })
 
   it('a valid label patch is normalized and broadcasts a realtime signal', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow()
     getLayerObjectMock.mockResolvedValueOnce(existingLabel())
     await patchHandler(event(p, { properties: { text: 'New Text' } }, MAP_ID, 'label-1'))
@@ -199,7 +245,7 @@ describe('PATCH /api/worlds/:id/maps/:mapId/layer-objects/:objectId -- write aut
   })
 
   it('non-label patches are applied unvalidated, exactly as before (road regression)', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow()
     getLayerObjectMock.mockResolvedValueOnce({
       layerId: 'roads',
@@ -218,14 +264,14 @@ describe('DELETE /api/worlds/:id/maps/:mapId/layer-objects/:objectId -- write au
   })
 
   it('cross-World map id: 404, nothing deleted', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow(999)
     await expect(deleteHandler(event(p, {}, MAP_ID, 'label-1'))).rejects.toMatchObject({ statusCode: 404 })
     expect(deleteLayerObjectMock).not.toHaveBeenCalled()
   })
 
   it('authorized delete broadcasts a realtime signal', async () => {
-    const p = principal({ [WORLD_ID]: ['world.scene.edit'] })
+    const p = principal({ [WORLD_ID]: ['world.read', 'world.scene.edit'] })
     mockMapRow()
     await deleteHandler(event(p, {}, MAP_ID, 'label-1'))
     expect(deleteLayerObjectMock).toHaveBeenCalledWith(MAP_ID, 'label-1')

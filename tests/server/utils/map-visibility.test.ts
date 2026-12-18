@@ -31,6 +31,14 @@ import {
   type MapVisibilityInfo
 } from '../../../server/utils/map-visibility'
 
+// Stack storage is part of every layer read. These tests are about the
+// authorization rules, not storage, so a working in-memory store (a successful
+// read that finds no stack row => legacy default stack) stands in. Storage
+// FAILURE is covered by maps-layer-stack.failclosed.test.ts.
+import { __setMapLayerStackStoreForTesting, createInMemoryMapLayerStackStore } from '../../../server/utils/map-layer-stack-atomic'
+beforeEach(() => { __setMapLayerStackStoreForTesting(createInMemoryMapLayerStackStore()) })
+
+
 const { directusServiceRequestMock } = vi.hoisted(() => ({ directusServiceRequestMock: vi.fn() }))
 vi.mock('../../../server/utils/directus', () => ({ directusServiceRequest: directusServiceRequestMock }))
 
@@ -366,7 +374,10 @@ describe('classifyMapOwnedAsset', () => {
         return { data: row ? [row] : [] }
       }
       if (path === '/items/scene_layer_objects') {
-        return { data: options.overlays ?? [] }
+        // Both the file-owner scan (filter: object_type) and the per-map
+        // placement index (filter: map_id) read this collection.
+        const rows = (options.overlays ?? []).map((row) => ({ object_type: 'image-overlay', ...row }))
+        return { data: filter.map_id ? rows.filter((row) => row.map_id === filter.map_id._eq) : rows }
       }
       if (path === '/items/map_pins' && filter.icon) {
         return { data: options.pinsByMarkerStyle ?? [] }
@@ -441,21 +452,64 @@ describe('classifyMapOwnedAsset', () => {
     })
   })
 
-  it('the shared Scene-layer bucket id is never consulted -- hiding one overlay does not key off \'image-overlays\'', async () => {
-    // Regression guard for the exact bug this pass's write-side design
-    // decision warns about: if this ever again checked the bucket id
-    // instead of the object's own id, a `layer_visibility` override
-    // keyed by a bucket id would incorrectly hide every overlay sharing
-    // it. Here the override is (incorrectly, hypothetically) keyed by
-    // the bucket id itself -- it must be ignored.
+  it('hiding the LAYER an overlay resolves to hides its artwork (legacy overlays resolve to their bucket layer)', async () => {
+    // Authored layer stack: an overlay's layer is where the stack places it
+    // (here, with no stack stored, the default layer named by its creation
+    // hint). Hiding that layer must hide the artwork even though the
+    // overlay's own key has no override -- the old object-key-only check
+    // left it servable through the generic asset routes.
     mockDirectus({
       overlays: [{ map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-obj-1', properties: { imageFileId: 'overlay-file' } }],
       mapsById: { 'map-1': { id: 'map-1', world: WORLD_ID, visibility: null, layer_visibility: { 'image-overlays': 'private' } } }
+    })
+    checkFileUsageMock.mockResolvedValue({ status: 'none', places: [] })
+    await expect(classifyMapOwnedAsset(player, 'overlay-file')).resolves.toEqual({
+      mapOwned: true,
+      hidden: true
+    })
+  })
+
+  it('a hidden layer that does NOT contain the overlay does not hide it', async () => {
+    mockDirectus({
+      overlays: [{ map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-obj-1', properties: { imageFileId: 'overlay-file' } }],
+      mapsById: { 'map-1': { id: 'map-1', world: WORLD_ID, visibility: null, layer_visibility: { roads: 'private' } } }
     })
     await expect(classifyMapOwnedAsset(player, 'overlay-file')).resolves.toEqual({
       mapOwned: true,
       hidden: false
     })
+  })
+
+  it('finds EVERY overlay holding the file across multiple pages and multiple overlays on one map', async () => {
+    const filler = Array.from({ length: 500 }, (_, i) => ({ map_id: 'map-9', layer_id: 'image-overlays', object_id: `x-${i}`, properties: { imageFileId: 'other' } }))
+    const calls: number[] = []
+    directusServiceRequestMock.mockImplementation(async (path: string, init: any) => {
+      const filter = init?.query?.filter ?? {}
+      if (path === '/items/maps' && filter.image_file) return { data: [] }
+      if (path === '/items/maps' && filter.id) return { data: [{ id: 'map-1', world: WORLD_ID, visibility: null, layer_visibility: { 'overlay-hidden': 'private' } }] }
+      if (path === '/items/scene_layer_objects' && filter.map_id) {
+        return { data: [
+          { object_type: 'image-overlay', map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-hidden', properties: { imageFileId: 'shared' } },
+          { object_type: 'image-overlay', map_id: 'map-1', layer_id: 'image-overlays', object_id: 'overlay-ok', properties: { imageFileId: 'shared' } }
+        ] }
+      }
+      if (path === '/items/scene_layer_objects') {
+        const page = Number(init.query.page)
+        calls.push(page)
+        if (page === 1) return { data: filler }
+        return { data: [
+          { map_id: 'map-1', object_id: 'overlay-hidden', properties: { imageFileId: 'shared' } },
+          { map_id: 'map-1', object_id: 'overlay-ok', properties: { imageFileId: 'shared' } }
+        ] }
+      }
+      if (path === '/items/map_pins') return { data: [] }
+      if (path === '/items/world_map_pin_settings') return { data: [] }
+      throw new Error(`unexpected ${path}`)
+    })
+    // The owner on page 2 is only reachable if pagination continues; one
+    // of the two overlays is readable, so the shared file is servable.
+    await expect(classifyMapOwnedAsset(player, 'shared')).resolves.toEqual({ mapOwned: true, hidden: false })
+    expect(calls).toEqual([1, 2])
   })
 
   it('a pin on a map the viewer CAN read keeps a hidden map\'s shared file renderable', async () => {

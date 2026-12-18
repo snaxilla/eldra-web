@@ -306,6 +306,14 @@
   position: fixed;
 }
 
+/* Same reasoning as .fixed above: the unlayered `position: relative` on
+   .eldra-ornate-panel otherwise beats Tailwind's (layered) `absolute`
+   utility, so an ornate panel meant to float over the map (Layers panel,
+   its notice banner, the overlap chooser) was laid out in normal flow. */
+.eldra-ornate-panel.absolute {
+  position: absolute;
+}
+
 /* Phase 3C: a fixed ornate panel is a context inspector (L4) -- the same
    smoky glass as WorldEntityContextDrawer and the World Map chrome. */
 .eldra-ornate-panel.fixed:not(.eldra-glass-surface) {

@@ -50,4 +50,10 @@ describe('resolveMapVisibilityRefetchPlan', () => {
       resolveMapVisibilityRefetchPlan({ mapIdBefore: 'map-1', mapIdAfter: 'map-1', reason: 'catch-up', scope: 'pins' })
     ).toEqual({ refreshLayerObjects: true, refreshPins: true })
   })
+
+  it('broadcast scope "layer-stack" refreshes both pins and layer objects (placement moved)', () => {
+    expect(
+      resolveMapVisibilityRefetchPlan({ mapIdBefore: 'map-1', mapIdAfter: 'map-1', reason: 'broadcast', scope: 'layer-stack' })
+    ).toEqual({ refreshLayerObjects: true, refreshPins: true })
+  })
 })

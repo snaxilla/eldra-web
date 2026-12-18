@@ -1,4 +1,8 @@
-import { createPin } from '../../utils/map-pins'
+import { createPin, deletePin } from '../../utils/map-pins'
+import { appendObjectToLayer, assertCreatableIn, loadMapLayerStack } from '../../utils/map-layer-stack'
+import { buildStackViewer, requireStackWriteAccess } from '../../utils/map-layer-stack-access'
+import { broadcastMapVisibilityChanged } from '../../utils/map-realtime-bridge'
+import { isDefaultLayerId } from '../../../app/lib/eldra/map-layer-stack'
 import { directusServiceRequest } from '../../utils/directus'
 import { requireCapability } from '../../utils/authorization'
 import type { MapPinArtworkAdjustment } from '../../../app/lib/eldra/map-pin-styles'
@@ -55,7 +59,18 @@ export default defineEventHandler(async (event) => {
   // see -- `world.map.edit` authorizes editing THIS pin, never reading a
   // DIFFERENT record. See map-pins.ts's own `assertEntityLinkReadable`
   // and `resolvePin`.
-  return await createPin({
+  const layerId = typeof body.layerId === 'string' && body.layerId.trim() ? body.layerId.trim() : null
+
+  // Optional destination layer: must be a real, visible, unlocked layer of
+  // type 'pins' -- never silently placed somewhere else.
+  let stack: Awaited<ReturnType<typeof loadMapLayerStack>> | null = null
+  if (layerId) {
+    const mapInfo = await requireStackWriteAccess(principal, worldId, String(body.mapId), 'pins')
+    stack = await loadMapLayerStack(String(body.mapId))
+    assertCreatableIn(stack, layerId, 'pins', buildStackViewer(principal, mapInfo))
+  }
+
+  const created = await createPin({
     mapId: String(body.mapId),
     title: String(body.title || 'Untitled Pin'),
     x: Number(body.x),
@@ -70,4 +85,22 @@ export default defineEventHandler(async (event) => {
     inheritFromEntity: body.inheritFromEntity !== false,
     artworkAdjustment: normalizeArtworkAdjustmentInput(body.artworkAdjustment),
   }, principal)
+
+  // Name the pin in its layer's ordered members. All-or-nothing: if the layer
+  // vanished or changed meanwhile, the pin row THIS request just created is
+  // removed again (never a linked entity -- createPin does not create one)
+  // rather than landing in a surprising layer.
+  if (layerId && stack && (stack.persisted || !isDefaultLayerId(layerId))) {
+    try {
+      await appendObjectToLayer(String(body.mapId), { layerId, objectId: String(created.id), contentType: 'pins' })
+    } catch (error) {
+      await deletePin(String(created.id)).catch(() => {})
+      throw error
+    }
+    broadcastMapVisibilityChanged(worldId, 'layer-stack')
+  }
+
+  broadcastMapVisibilityChanged(worldId, 'pins')
+
+  return layerId ? { ...created, layerId } : created
 })

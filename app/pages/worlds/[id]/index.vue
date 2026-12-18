@@ -49,18 +49,29 @@ definePageMeta({
 import WorldEntityContextDrawer from '~/components/world/WorldEntityContextDrawer.vue'
 import MapBreadcrumbs from '~/components/world/map/MapBreadcrumbs.vue'
 import MapImageOverlayEditor from '~/components/world/map/MapImageOverlayEditor.vue'
+import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 import MapLayerPanel from '~/components/world/map/MapLayerPanel.vue'
 import MapSelectedPinCard from '~/components/world/map/MapSelectedPinCard.vue'
 import MapPinEditor from '~/components/world/map/MapPinEditor.vue'
 import MapBuildBanner from '~/components/world/map/MapBuildBanner.vue'
 import MapRoadEditor from '~/components/world/map/MapRoadEditor.vue'
 import MapEmptyState from '~/components/world/map/MapEmptyState.vue'
-import { canEditWorldMaps, canManageMapPinSettings, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
+import { canEditMapScene, canEditWorldMaps, canManageMapPinSettings, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
 import { useWorldMapVisibilityStream, type MapVisibilityStreamEvent } from '~/composables/useWorldMapVisibilityStream'
 import { resolveMapVisibilityRefetchPlan } from '~/lib/eldra/map-visibility-refetch'
 import type { Audience, AudienceMember } from '~/lib/eldra/audience'
 import { audienceFromPinRow, audienceToPinRow } from '~/lib/eldra/map-pin-audience'
-import type { LayerObject, SceneModel } from '~/lib/eldra/scene'
+import type { LayerObject, SceneLayer, SceneModel } from '~/lib/eldra/scene'
+import { useMapLayerStack } from '~/composables/useMapLayerStack'
+import { buildDefaultStack, type LayerContentType } from '~/lib/eldra/map-layer-stack'
+import {
+  fitOverlayRectToExtent,
+  initialOverlayRect,
+  overlayGeometryFromRect,
+  overlayRectFromGeometry,
+  translateOverlayRect,
+  type MapExtent
+} from '~/lib/eldra/image-overlay'
 
 const route = useRoute()
 const router = useRouter()
@@ -89,44 +100,6 @@ type RoadVertex = { x: number; y: number; nodeRef?: string | null; junctionRef?:
 const mode = useState<'play' | 'build'>('world-workspace-mode', () => 'play')
 const activeBuildTool = useState<BuildTool>('world-map-active-build-tool', () => 'select')
 const showPins = useState<boolean>('world-map-show-pins', () => true)
-const scene = ref<SceneModel>({
-  id: 'world-map-scene',
-  title: 'World Map',
-  layers: [
-    {
-      id: 'base-map',
-      label: 'Base Map',
-      visible: true,
-      locked: true,
-      objects: [],
-    },
-    {
-      id: 'pins',
-      label: 'Pins',
-      visible: showPins.value,
-      objects: [],
-    },
-    {
-      id: 'image-overlays',
-      label: 'Image Overlays',
-      visible: true,
-      objects: [],
-    },
-    {
-      id: 'roads',
-      label: 'Roads',
-      visible: true,
-      objects: [],
-    },
-    {
-      id: 'labels',
-      label: 'Text / Labels',
-      visible: true,
-      objects: [],
-    },
-  ],
-})
-
 const { data: world } = await useFetch(() => `/api/worlds/${worldId.value}`)
 const { data: worldEntities, refresh: refreshWorldEntities } = await useFetch(() => `/api/worlds/${worldId.value}/entities?summary=1`, {
   default: () => []
@@ -194,6 +167,8 @@ const canManageVisibility = computed(() => canManageMapVisibility(world.value?.c
 // visibility-bypass control, so there is no reason to narrow it to
 // Owner/GM the way canManageVisibility above does.
 const canManageMaps = computed(() => canEditWorldMaps(world.value?.capabilities))
+// Layer-stack authoring controls (build mode only: Play/Build is map-only).
+const canEditStack = computed(() => canEditMapScene(world.value?.capabilities) && mode.value === 'build')
 
 async function loadMaps() {
   mapsLoading.value = true
@@ -369,6 +344,42 @@ const ancestorMaps = computed(() => {
 const mapImageUrl = computed(() => activeMap.value?.imageUrl || '')
 const currentMapId = computed(() => String(activeMap.value?.id || ''))
 
+// Layer stack (Photoshop-style panel). See app/composables/useMapLayerStack.ts.
+const layerStack = useMapLayerStack(worldId, currentMapId)
+// One plain-language place for stack-level notices that are not errors in an
+// editor: a refused destination, a stale stack that was refreshed, a selected
+// object that was removed or moved by someone else.
+const stackNotice = ref('')
+// Objects (all types) -> the stack layer the server resolved them into.
+const placementsByMapId = ref<Record<string, Record<string, { layerId: string; order: number }>>>({})
+// The map's extent in object space, reported by the renderer.
+const mapExtent = ref<MapExtent | null>(null)
+
+// A create may not silently land somewhere surprising: it goes to the
+// chosen/default layer of its type, or is refused with the reason.
+function ensureDestination(contentType: LayerContentType): boolean {
+  if (!layerStack.loaded.value) return true
+  const result = layerStack.destinationFor(contentType)
+  if (result.ok) {
+    stackNotice.value = ''
+    return true
+  }
+  stackNotice.value = result.message
+  return false
+}
+
+function destinationLayerIdFor(contentType: LayerContentType): string {
+  // Stack not loaded (storage unavailable/unconfigured): the legacy bucket id
+  // IS the default layer id, so this keeps working exactly as before.
+  if (!layerStack.loaded.value) return contentType
+  const result = layerStack.destinationFor(contentType)
+  if (!result.ok) throw new Error(result.message)
+  return result.layer.layerId
+}
+
+// Overlays selected on the map/panel (movable via the Move tool).
+const selectedOverlayId = ref<string | null>(null)
+
 const imageOverlayObjectsByMapId = useState<Record<string, LayerObject[]>>('world-map-image-overlay-objects', () => ({}))
 const roadObjectsByMapId = useState<Record<string, LayerObject[]>>('world-map-road-objects', () => ({}))
 const labelObjectsByMapId = useState<Record<string, LayerObject[]>>('world-map-label-objects', () => ({}))
@@ -482,6 +493,18 @@ async function deleteLayerObjectOnServer(mapId: string, objectId: string) {
   })
 }
 
+// Duplicate/Move-to-layer pick the layer a created object must land in.
+const explicitCreateLayer = new Map<string, string>()
+
+function recordPlacement(mapId: string, objectId: string, layerId: string) {
+  const current = placementsByMapId.value[mapId] || {}
+  placementsByMapId.value = {
+    ...placementsByMapId.value,
+    // Newly created objects land on top of their layer.
+    [mapId]: { ...current, [objectId]: { layerId, order: Number.MAX_SAFE_INTEGER } },
+  }
+}
+
 async function syncLayerObjectsToServer(
   mapId: string,
   layerId: string,
@@ -497,7 +520,15 @@ async function syncLayerObjectsToServer(
   for (const [objectId, object] of nextById) {
     const existing = previousById.get(objectId)
     if (!existing) {
-      await createLayerObjectOnServer(mapId, layerId, object)
+      // `layerId` here is the legacy bucket id == the content type. The
+      // actual destination is the chosen/default stack layer of that type
+      // (or an explicit target set by Duplicate), refused when locked.
+      const targetLayerId = explicitCreateLayer.get(objectId)
+        ?? destinationLayerIdFor(layerId as LayerContentType)
+      explicitCreateLayer.delete(objectId)
+      const created = await createLayerObjectOnServer(mapId, targetLayerId, object)
+      void created
+      recordPlacement(mapId, objectId, targetLayerId)
     } else if (JSON.stringify(existing) !== JSON.stringify(object)) {
       await updateLayerObjectOnServer(mapId, objectId, object)
     }
@@ -511,13 +542,32 @@ async function syncLayerObjectsToServer(
 }
 
 async function loadSceneLayerObjectsForMap(mapId: string) {
-  const objects = await fetchLayerObjectsForMap(mapId)
+  const entries = await fetchLayerObjectsForMap(mapId) as Array<{ layerId: string; order?: number; object: LayerObject }>
+  const typeOf = (entry: { object: LayerObject }) => String(entry.object?.objectType || '').trim().toLowerCase()
+
+  // Placement is whatever the server resolved through the layer stack (an
+  // object's layer is no longer implied by its type).
+  const placements: Record<string, { layerId: string; order: number }> = {}
+  for (const entry of entries) {
+    placements[String(entry.object.objectId)] = { layerId: String(entry.layerId), order: Number(entry.order) || 0 }
+  }
+  placementsByMapId.value = { ...placementsByMapId.value, [mapId]: placements }
 
   applySceneLayerObjectsToCache(mapId, {
-    imageOverlays: objects.filter((entry) => entry.layerId === 'image-overlays').map((entry) => entry.object),
-    roads: objects.filter((entry) => entry.layerId === 'roads').map((entry) => entry.object),
-    labels: objects.filter((entry) => entry.layerId === 'labels').map((entry) => entry.object),
+    imageOverlays: entries.filter((entry) => typeOf(entry) === 'image-overlay').map((entry) => entry.object),
+    roads: entries.filter((entry) => typeOf(entry) === 'road').map((entry) => entry.object),
+    labels: entries.filter((entry) => typeOf(entry) === 'label').map((entry) => entry.object),
   })
+}
+
+// Pin placements live on the pin rows themselves (/api/map-pins carries
+// layerId/layerOrder), not in the layer-objects response.
+function pinPlacementsFor(_mapId: string) {
+  const out: Record<string, { layerId: string; order: number }> = {}
+  for (const pin of pins.value || []) {
+    if (pin?.layerId) out[String(pin.id)] = { layerId: String(pin.layerId), order: Number(pin.layerOrder) || 0 }
+  }
+  return out
 }
 
 async function writeSceneLayerObjectsForMap(
@@ -549,10 +599,6 @@ async function writeSceneLayerObjectsForMap(
 const currentImageOverlayObjects = computed<LayerObject[]>(() => {
   if (!currentMapId.value) return []
   return readSceneLayerObjectsForMap(currentMapId.value).imageOverlays
-})
-
-const currentImageOverlayObject = computed(() => {
-  return currentImageOverlayObjects.value.find((object) => String(object?.objectType || '').trim().toLowerCase() === 'image-overlay') || null
 })
 
 const currentRoadObjects = computed<LayerObject[]>(() => {
@@ -758,47 +804,64 @@ function buildRoadObjectFromVertices(vertices: RoadVertex[]) {
   }
 }
 
+function generateOverlayObjectId() {
+  const random = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  return `image-overlay-${random}`
+}
+
 function buildImageOverlayObjectFromDraft(draft: any, existing: LayerObject | null) {
   const now = new Date().toISOString()
   const imageUrl = String(draft?.imageUrl || '').trim()
   const nextOpacity = Number(draft?.opacity)
+  const rect = {
+    x: Number(draft?.x) || 0,
+    y: Number(draft?.y) || 0,
+    width: Number(draft?.width) || 0,
+    height: Number(draft?.height) || 0,
+  }
 
   return {
-    objectId: String(existing?.objectId || draft?.objectId || `image-overlay-${currentMapId.value}`),
+    objectId: String(existing?.objectId || draft?.objectId || `image-overlay-draft`),
     objectType: 'image-overlay',
     objectSchemaVersion: '1',
     visible: true,
-    geometry: {
-      type: 'bounds',
-      coordinates: {
-        anchor: 'map',
-      },
-    },
+    geometry: overlayGeometryFromRect(rect, existing?.geometry as any) as LayerObject['geometry'],
     properties: {
       name: String(draft?.name || 'Image Overlay'),
       imageFileId: String(draft?.imageFileId || '').trim() || null,
       imageUrl,
     },
     style: {
-      opacity: Number.isFinite(nextOpacity) ? Math.max(0, Math.min(1, nextOpacity)) : 0.65,
+      opacity: Number.isFinite(nextOpacity) ? Math.max(0, Math.min(1, nextOpacity)) : 1,
     },
+    locked: existing?.locked,
     createdAt: String(existing?.createdAt || now),
     updatedAt: now,
     name: String(draft?.name || 'Image Overlay'),
   }
 }
 
+// Live preview while the editor is open: the in-progress draft replaces its
+// own saved overlay (or is appended, for a brand new one) -- every OTHER
+// overlay keeps rendering untouched.
 const runtimeImageOverlayObjects = computed<LayerObject[]>(() => {
   if (!showImageOverlayEditor.value || !editingImageOverlay.value) {
     return currentImageOverlayObjects.value
   }
 
-  const previewImageUrl = String(editingImageOverlay.value.imageUrl || '').trim()
-  if (!previewImageUrl) {
+  const draft = editingImageOverlay.value
+  if (!String(draft.imageUrl || '').trim() || !(Number(draft.width) > 0)) {
     return currentImageOverlayObjects.value
   }
 
-  return [buildImageOverlayObjectFromDraft(editingImageOverlay.value, currentImageOverlayObject.value)]
+  const existing = currentImageOverlayObjects.value.find((o) => String(o.objectId) === String(draft.objectId)) || null
+  const preview = buildImageOverlayObjectFromDraft(draft, existing)
+
+  return existing
+    ? currentImageOverlayObjects.value.map((o) => (o.objectId === existing.objectId ? preview : o))
+    : [...currentImageOverlayObjects.value, preview]
 })
 
 async function syncCurrentImageOverlayObjects(objects: LayerObject[]) {
@@ -1012,6 +1075,10 @@ async function saveLabelEditor() {
     )
 
     if (isNewLabelDraft.value) {
+      if (!ensureDestination('labels')) {
+        labelSaveError.value = stackNotice.value
+        return
+      }
       await syncCurrentLabelObjects([...currentLabelObjects.value, builtObject])
     } else {
       await syncCurrentLabelObjects(
@@ -1188,49 +1255,85 @@ const pinLayerObjects = computed<LayerObject[]>(() => {
   }))
 })
 
-watch(
-  runtimeImageOverlayObjects,
-  (objects) => {
-    const overlayLayer = scene.value.layers.find((layer) => layer.id === 'image-overlays')
-    if (!overlayLayer) return
-    overlayLayer.objects = objects
-  },
-  { immediate: true, deep: true }
-)
+// ---- Scene composition from the layer stack ------------------------------
+// The renderer receives `scene.layers` ordered BOTTOM -> TOP (the array index
+// is the rendering rank): the locked Base Map first, then every stack layer.
+// Each layer carries only the objects the stack places in it, in authored
+// order. Until the stack has loaded (or if its storage is unavailable) the
+// virtual default stack -- the four legacy buckets -- is used, which renders
+// exactly as before the stack existed.
+const stackLayersForScene = computed(() => {
+  if (layerStack.loaded.value) return layerStack.layers.value
+  return buildDefaultStack().map((layer) => ({
+    layerId: layer.layerId,
+    name: layer.name,
+    contentType: layer.contentType,
+    locked: false,
+    opacity: 1,
+  }))
+})
 
-watch(
-  pinLayerObjects,
-  (objects) => {
-    const pinsLayer = scene.value.layers.find((layer) => layer.id === 'pins')
-    if (!pinsLayer) return
-    pinsLayer.objects = objects
-  },
-  { immediate: true }
-)
+const stackObjectSources = computed<Record<LayerContentType, LayerObject[]>>(() => ({
+  'pins': pinLayerObjects.value,
+  'image-overlays': runtimeImageOverlayObjects.value,
+  'roads': runtimeRoadObjects.value,
+  'labels': runtimeLabelObjects.value,
+}))
 
-watch(
-  runtimeRoadObjects,
-  (objects) => {
-    const roadsLayer = scene.value.layers.find((layer) => layer.id === 'roads')
-    if (!roadsLayer) return
-    roadsLayer.objects = objects
-  },
-  { immediate: true, deep: true }
-)
+const scene = computed<SceneModel>(() => {
+  const layers = stackLayersForScene.value
+  const placements = placementsByMapId.value[currentMapId.value] || {}
+  const pinPlacements = pinPlacementsFor(currentMapId.value)
 
-watch(
-  runtimeLabelObjects,
-  (objects) => {
-    const labelsLayer = scene.value.layers.find((layer) => layer.id === 'labels')
-    if (!labelsLayer) return
-    labelsLayer.objects = objects
-  },
-  { immediate: true, deep: true }
-)
+  // Objects with no recorded placement yet (a just-drawn draft, an object
+  // created a moment ago) render in the topmost layer of their type, which is
+  // also where the server resolves them.
+  const topmostOfType = (type: LayerContentType) => {
+    for (let i = layers.length - 1; i >= 0; i--) if (layers[i]!.contentType === type) return layers[i]!.layerId
+    return ''
+  }
+  const placementFor = (object: LayerObject, type: LayerContentType) => {
+    const id = String(object.objectId)
+    return (type === 'pins' ? pinPlacements[id] : placements[id]) || null
+  }
+
+  const stackLayers: SceneLayer[] = layers.map((layer) => {
+    const type = layer.contentType as LayerContentType
+    const members = (stackObjectSources.value[type] || [])
+      .map((object) => ({ object, placement: placementFor(object, type) }))
+      .filter(({ placement }) => (placement ? placement.layerId : topmostOfType(type)) === layer.layerId)
+      .sort((a, b) => (a.placement?.order ?? Number.MAX_SAFE_INTEGER) - (b.placement?.order ?? Number.MAX_SAFE_INTEGER))
+      .map(({ object }) => object)
+
+    return {
+      id: layer.layerId,
+      label: layer.name,
+      contentType: type,
+      // Personal eye toggle (this viewer's display only). Pins additionally
+      // honour the workspace-wide "show pins" switch.
+      visible: !layerStack.hiddenLayerIds.value.includes(layer.layerId) && (type !== 'pins' || showPins.value),
+      locked: layer.locked,
+      opacity: layer.opacity,
+      objects: members,
+    }
+  })
+
+  return {
+    id: 'world-map-scene',
+    title: 'World Map',
+    layers: [
+      { id: 'base-map', label: 'Base Map', visible: true, locked: true, objects: [] },
+      ...stackLayers,
+    ],
+  }
+})
 
 const selectedPinId = ref<string | null>(null)
 
 watch(currentMapId, () => {
+  selectedOverlayId.value = null
+  stackNotice.value = ''
+  mapExtent.value = null
   showImageOverlayEditor.value = false
   editingImageOverlay.value = null
   imageOverlaySaveError.value = ''
@@ -1263,25 +1366,18 @@ watch(mode, (value) => {
 })
 
 watch(showPins, (value) => {
-  const pinsLayer = scene.value.layers.find((layer) => layer.id === 'pins')
-  if (pinsLayer && pinsLayer.visible !== value) {
-    pinsLayer.visible = value
-  }
-
   if (!value) {
     selectedPinId.value = null
   }
 })
 
+// Personal eye toggle: this viewer's display only. Never sent to the server;
+// the shared audience (Owner/GM only) is a separate control below.
 function toggleSceneLayer(payload: { layerId: string; visible: boolean }) {
-  const layer = scene.value.layers.find((entry) => entry.id === payload.layerId)
-  if (!layer || layer.locked) return
-
-  layer.visible = payload.visible
-
-  if (payload.layerId === 'pins') {
-    showPins.value = payload.visible
-  }
+  if (payload.layerId === 'base-map') return
+  const hidden = layerStack.isHiddenByMe(payload.layerId)
+  if (payload.visible === !hidden) return
+  layerStack.togglePersonalVisibility(payload.layerId)
 }
 
 // Shared Layer Visibility pass -- an Owner/GM can hide/reveal an ENTIRE
@@ -1299,20 +1395,24 @@ function toggleSceneLayer(payload: { layerId: string; visible: boolean }) {
 const layerAudienceVisibility = computed(() => {
   const result: Record<string, 'world' | 'private'> = {}
   for (const layer of scene.value.layers) {
-    if (layer.id === 'pins') continue
+    if (layer.id === 'base-map') continue
     result[layer.id] = effectiveObjectVisibility(layer.id)
   }
   return result
 })
 
 function setLayerAudienceVisibility(payload: { layerId: string; visibility: 'world' | 'private' }) {
-  if (payload.layerId === 'pins') return
   setObjectVisibility(payload.layerId, payload.visibility)
 }
 
 function imageOverlayObjectToDraft(object: LayerObject) {
   const imageFileId = String(object?.properties?.imageFileId || object?.properties?.fileId || '').trim()
-  const imageUrl = String(object?.properties?.imageUrl || '').trim() || (imageFileId ? `/api/assets/${imageFileId}` : '')
+  // The server hands back the gated, map-scoped asset URL for this overlay
+  // (never an arbitrary one); there is no ungated fallback.
+  const imageUrl = String(object?.properties?.imageUrl || '').trim()
+  const rect = mapExtent.value
+    ? overlayRectFromGeometry(object?.geometry as any, mapExtent.value)
+    : null
 
   return {
     objectId: String(object?.objectId || ''),
@@ -1321,23 +1421,65 @@ function imageOverlayObjectToDraft(object: LayerObject) {
     imageUrl,
     opacity: Number.isFinite(Number(object?.style?.opacity ?? object?.properties?.opacity))
       ? Number(object?.style?.opacity ?? object?.properties?.opacity)
-      : 0.65,
+      : 1,
+    x: rect?.x ?? 0,
+    y: rect?.y ?? 0,
+    width: rect?.width ?? 0,
+    height: rect?.height ?? 0,
+    keepAspect: true,
   }
 }
 
+// Measures an image's natural aspect from its card thumbnail (server-side
+// `fit=inside`, so the aspect is preserved and the full original is never
+// downloaded just to size a placement). Resolves null -- never a guessed
+// ratio -- when the image cannot be read; the caller then tells the author.
+function measureImage(url: string): Promise<{ width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    if (!import.meta.client || !url) return resolve(null)
+    const img = new Image()
+    img.onload = () => resolve(img.naturalWidth > 0 && img.naturalHeight > 0
+      ? { width: img.naturalWidth, height: img.naturalHeight }
+      : null)
+    img.onerror = () => resolve(null)
+    img.src = url
+  })
+}
+
+// Shown in the overlay editor when the picked image's real size could not be
+// read, so the placement is NOT its true aspect.
+const imageOverlaySizeNotice = ref('')
+
+// "Add Overlay" always starts a NEW overlay; existing ones are edited by
+// selecting their row in the Layers panel.
 function openImageOverlayEditor() {
   setActiveBuildTool('image-overlay')
 
   imageOverlaySaveError.value = ''
-  editingImageOverlay.value = currentImageOverlayObject.value
-    ? imageOverlayObjectToDraft(currentImageOverlayObject.value)
-    : {
-        objectId: '',
-        name: 'Image Overlay',
-        imageFileId: '',
-        imageUrl: '',
-        opacity: 0.65,
-      }
+  imageOverlaySizeNotice.value = ''
+  if (!ensureDestination('image-overlays')) {
+    imageOverlaySaveError.value = stackNotice.value
+  }
+  selectedOverlayId.value = null
+  editingImageOverlay.value = {
+    objectId: '',
+    name: 'Image Overlay',
+    imageFileId: '',
+    imageUrl: '',
+    opacity: 1,
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+    keepAspect: true,
+  }
+  showImageOverlayEditor.value = true
+}
+
+function openExistingOverlayEditor(object: LayerObject) {
+  imageOverlaySaveError.value = ''
+  imageOverlaySizeNotice.value = ''
+  editingImageOverlay.value = imageOverlayObjectToDraft(object)
   showImageOverlayEditor.value = true
 }
 
@@ -1345,22 +1487,110 @@ function closeImageOverlayEditor(nextTool: BuildTool = 'select') {
   showImageOverlayEditor.value = false
   editingImageOverlay.value = null
   imageOverlaySaveError.value = ''
+  imageOverlaySizeNotice.value = ''
   if (mode.value === 'build') {
     activeBuildTool.value = nextTool
   }
 }
 
+function selectOverlay(id: string, options?: { force?: boolean }) {
+  if (mode.value !== 'build') return
+  selectedOverlayId.value = options?.force ? id : (selectedOverlayId.value === id ? null : id)
+  if (selectedOverlayId.value) {
+    selectedPinId.value = null
+    selectedRoadId.value = null
+    closeLabelEditor()
+  }
+}
+
+// Picking an image for a NEW overlay sizes/places it from the image's own
+// aspect; replacing the image on an EXISTING overlay keeps its placement.
+watch(
+  () => editingImageOverlay.value?.imageFileId,
+  async (fileId) => {
+    const draft = editingImageOverlay.value
+    if (!fileId || !draft || draft.objectId || !mapExtent.value || draft.width > 0) return
+    const natural = await measureImage(buildCardThumbnailUrl(String(draft.imageUrl || '')))
+    if (!editingImageOverlay.value || editingImageOverlay.value !== draft) return
+    // Genuinely unavailable metadata: place a neutral square and say so, with
+    // the aspect lock off so the author can enter the true proportions.
+    imageOverlaySizeNotice.value = natural
+      ? ''
+      : "This image's dimensions couldn't be read, so it was placed as a square. Turn off \"Keep aspect ratio\" and set Width and Height to match the picture."
+    if (!natural) draft.keepAspect = false
+    const rect = initialOverlayRect(natural, mapExtent.value, { index: currentImageOverlayObjects.value.length })
+    Object.assign(draft, rect)
+  }
+)
+
 async function removeImageOverlay() {
-  await syncCurrentImageOverlayObjects([])
+  const id = String(editingImageOverlay.value?.objectId || '')
+  if (!id) return
+  await syncCurrentImageOverlayObjects(currentImageOverlayObjects.value.filter((o) => String(o.objectId) !== id))
+  if (String(selectedOverlayId.value || '') === id) selectedOverlayId.value = null
   closeImageOverlayEditor()
+}
+
+function fitEditingOverlayToMap() {
+  const draft = editingImageOverlay.value
+  if (!draft || !mapExtent.value) return
+  const rect = draft.width > 0 && draft.height > 0
+    ? fitOverlayRectToExtent({ width: draft.width, height: draft.height }, mapExtent.value)
+    : fitOverlayRectToExtent(null, mapExtent.value)
+  Object.assign(draft, rect)
+}
+
+async function duplicateImageOverlay() {
+  const draft = editingImageOverlay.value
+  const source = draft ? currentImageOverlayObjects.value.find((o) => String(o.objectId) === String(draft.objectId)) : null
+  if (!draft || !source || !currentMapId.value || !mapExtent.value) return
+
+  const rect = overlayRectFromGeometry(source.geometry as any, mapExtent.value)
+  if (!rect) return
+  const step = Math.min(mapExtent.value.width, mapExtent.value.height) * 0.03
+  const moved = translateOverlayRect(rect, step, step)
+  const copyDraft = {
+    ...imageOverlayObjectToDraft(source),
+    objectId: generateOverlayObjectId(),
+    name: `${draft.name || 'Image Overlay'} copy`,
+    ...moved,
+  }
+  const built = buildImageOverlayObjectFromDraft(copyDraft, null)
+  // A duplicate stays in its source's layer (the Move-to-layer control
+  // relocates it afterwards).
+  const sourceLayer = placementsByMapId.value[currentMapId.value]?.[String(source.objectId)]?.layerId
+  if (sourceLayer) explicitCreateLayer.set(built.objectId, sourceLayer)
+
+  savingImageOverlay.value = true
+  try {
+    await syncCurrentImageOverlayObjects([...currentImageOverlayObjects.value, built as LayerObject])
+    selectedOverlayId.value = built.objectId
+    closeImageOverlayEditor('select')
+  } catch (error) {
+    console.error('Failed to duplicate overlay', error)
+    imageOverlaySaveError.value = 'Failed to duplicate. Try again.'
+  } finally {
+    savingImageOverlay.value = false
+  }
 }
 
 async function saveImageOverlay() {
   if (!editingImageOverlay.value || !currentMapId.value) return
 
-  const imageUrl = String(editingImageOverlay.value.imageUrl || '').trim()
-  if (!imageUrl) {
-    imageOverlaySaveError.value = 'Choose an image for the overlay.'
+  const draft = editingImageOverlay.value
+  const imageUrl = String(draft.imageUrl || '').trim()
+  if (!imageUrl || !String(draft.imageFileId || '').trim()) {
+    imageOverlaySaveError.value = 'Choose an image from the media gallery for the overlay.'
+    return
+  }
+
+  const isNew = !String(draft.objectId || '')
+  if (isNew && !ensureDestination('image-overlays')) {
+    imageOverlaySaveError.value = stackNotice.value
+    return
+  }
+  if (!(Number(draft.width) > 0) || !(Number(draft.height) > 0)) {
+    imageOverlaySaveError.value = 'Wait for the image to finish loading, or set a width and height.'
     return
   }
 
@@ -1368,10 +1598,26 @@ async function saveImageOverlay() {
 
   savingImageOverlay.value = true
   try {
-    const overlayObject = buildImageOverlayObjectFromDraft(editingImageOverlay.value, currentImageOverlayObject.value)
+    const existing = isNew
+      ? null
+      : currentImageOverlayObjects.value.find((o) => String(o.objectId) === String(draft.objectId)) || null
+    const overlayObject = buildImageOverlayObjectFromDraft(
+      { ...draft, objectId: isNew ? generateOverlayObjectId() : draft.objectId },
+      existing
+    ) as LayerObject
 
-    await syncCurrentImageOverlayObjects([overlayObject])
+    await syncCurrentImageOverlayObjects(
+      existing
+        ? currentImageOverlayObjects.value.map((o) => (o.objectId === existing.objectId ? overlayObject : o))
+        : [...currentImageOverlayObjects.value, overlayObject]
+    )
+    selectedOverlayId.value = overlayObject.objectId
     closeImageOverlayEditor()
+  } catch (error) {
+    console.error('Failed to save overlay', error)
+    imageOverlaySaveError.value = error instanceof Error && error.message.includes('locked')
+      ? error.message
+      : 'Failed to save the overlay. Try again.'
   } finally {
     savingImageOverlay.value = false
   }
@@ -1406,6 +1652,7 @@ watch(
   () => activeMap.value?.id,
   (id) => {
     if (!id) return
+    layerStack.load()
     loadSceneLayerObjectsForMap(String(id))
   },
   { immediate: true }
@@ -1460,8 +1707,32 @@ async function handleMapVisibilityStreamEvent(streamEvent: MapVisibilityStreamEv
   })
   if (!plan) return
 
+  // Stack first: placement (which layer each object is in) comes with the
+  // object/pin fetches below, but the layer list/order/lock/opacity is its own
+  // read -- done on every structural or object refresh so they agree.
+  if (plan.refreshLayerObjects || plan.refreshPins) await layerStack.load()
   if (plan.refreshLayerObjects) await loadSceneLayerObjectsForMap(idAfter)
   if (plan.refreshPins) await fetchPins()
+  reconcileSelectionAfterStructuralChange()
+}
+
+// A refreshed stack/objects may mean the object you had selected was deleted,
+// or moved into a layer you cannot see or edit, by someone else. Never leave
+// an editor open on a ghost, and say what happened.
+function reconcileSelectionAfterStructuralChange() {
+  const checks: Array<[string, string | null, boolean, () => void]> = [
+    ['pin', selectedPinId.value, pins.value.some((p) => String(p.id) === String(selectedPinId.value)), () => { selectedPinId.value = null }],
+    ['road', selectedRoadId.value, currentRoadObjects.value.some((o) => String(o.objectId) === String(selectedRoadId.value)), () => closeRoadEditor()],
+    ['label', selectedLabelId.value, currentLabelObjects.value.some((o) => String(o.objectId) === String(selectedLabelId.value)), () => closeLabelEditor()],
+    ['overlay', selectedOverlayId.value, currentImageOverlayObjects.value.some((o) => String(o.objectId) === String(selectedOverlayId.value)), () => { selectedOverlayId.value = null; closeImageOverlayEditor() }],
+  ]
+
+  for (const [kind, id, exists, clear] of checks) {
+    if (id && !exists) {
+      clear()
+      stackNotice.value = `The ${kind} you had selected was deleted or moved out of view by someone else.`
+    }
+  }
 }
 
 useWorldMapVisibilityStream(worldId, handleMapVisibilityStreamEvent)
@@ -1521,6 +1792,89 @@ const createEntitySuccess = ref('')
 const editingPin = ref<any | null>(null)
 
 const showLayerPanel = ref(false)
+
+// ---- Layers panel actions -----------------------------------------------
+async function refreshAfterStackChange() {
+  const mapId = currentMapId.value
+  if (!mapId) return
+  await Promise.all([loadSceneLayerObjectsForMap(mapId), fetchPins()])
+  reconcileSelectionAfterStructuralChange()
+}
+
+async function stackRun<T>(run: () => Promise<T | null>, failureNotice?: string) {
+  stackNotice.value = ''
+  const result = await run()
+  if (result === null && failureNotice && !layerStack.error.value) stackNotice.value = failureNotice
+  return result
+}
+
+function onAddLayer(payload: { contentType: LayerContentType; name: string }) {
+  return stackRun(() => layerStack.createLayer({ contentType: payload.contentType, name: payload.name || undefined }))
+}
+
+function onRenameLayer(payload: { layerId: string; name: string }) {
+  return stackRun(() => layerStack.updateLayer(payload.layerId, { name: payload.name }))
+}
+
+function onSetLayerLocked(payload: { layerId: string; locked: boolean }) {
+  return stackRun(() => layerStack.updateLayer(payload.layerId, { locked: payload.locked }))
+}
+
+function onSetLayerOpacity(payload: { layerId: string; opacity: number }) {
+  return stackRun(() => layerStack.updateLayer(payload.layerId, { opacity: payload.opacity }))
+}
+
+function onReorderLayers(payload: { order: string[] }) {
+  return stackRun(() => layerStack.reorderLayers(payload.order, refreshAfterStackChange))
+}
+
+function onDeleteLayer(payload: { layerId: string; disposition: { kind: 'move'; toLayerId: string } | { kind: 'delete'; confirmObjectIds: string[] } | null }) {
+  return stackRun(() => layerStack.deleteLayer(payload.layerId, payload.disposition, refreshAfterStackChange))
+}
+
+function onMoveObjectToLayer(payload: { objectId: string; contentType: LayerContentType; toLayerId: string }) {
+  return stackRun(() => layerStack.moveObject(payload, refreshAfterStackChange))
+}
+
+function onReorderObject(payload: { objectId: string; contentType: LayerContentType; layerId: string; index: number }) {
+  return stackRun(() => layerStack.moveObject(
+    { objectId: payload.objectId, contentType: payload.contentType, toLayerId: payload.layerId, index: payload.index },
+    refreshAfterStackChange
+  ))
+}
+
+// Selecting through a panel row works even when the object is covered on the
+// map; the object then moves with the Move tool like any other selection.
+function onSelectStackObject(payload: { layerId: string; contentType: LayerContentType; objectId: string }) {
+  if (mode.value !== 'build') {
+    // Play mode: rows only highlight nothing -- selection is an authoring act.
+    return
+  }
+  if (activeBuildTool.value !== 'select' && activeBuildTool.value !== 'move') setActiveBuildTool('select')
+
+  if (payload.contentType === 'pins') {
+    selectedOverlayId.value = null
+    selectPin(payload.objectId, { force: true })
+  } else if (payload.contentType === 'roads') {
+    selectedOverlayId.value = null
+    selectRoad(payload.objectId, { force: true })
+  } else if (payload.contentType === 'labels') {
+    selectedOverlayId.value = null
+    selectLabel(payload.objectId, { force: true })
+  } else {
+    selectOverlay(payload.objectId, { force: true })
+    const object = currentImageOverlayObjects.value.find((o) => String(o.objectId) === payload.objectId)
+    if (object && activeBuildTool.value === 'select') openExistingOverlayEditor(object)
+  }
+}
+
+const selectedForPanel = computed(() => {
+  if (selectedPinId.value) return { kind: 'pin', id: String(selectedPinId.value) }
+  if (selectedRoadId.value) return { kind: 'road', id: String(selectedRoadId.value) }
+  if (selectedLabelId.value) return { kind: 'label', id: String(selectedLabelId.value) }
+  if (selectedOverlayId.value) return { kind: 'overlay', id: String(selectedOverlayId.value) }
+  return null
+})
 
 const MAP_RELEVANT_ENTITY_TYPES = new Set([
   'location',
@@ -1630,6 +1984,12 @@ async function onRoadMapDoubleClick(coords: { x: number; y: number; nodeRef?: st
   // does nothing." Keep the draft intact on failure so the user's work
   // isn't lost and they can retry, and surface the error instead of
   // failing silently.
+  if (!ensureDestination('roads')) {
+    // Keep the draft: unlock/choose a layer, then double-click again.
+    roadSaveError.value = stackNotice.value
+    return
+  }
+
   roadSaveError.value = ''
   savingRoadDraft.value = true
 
@@ -1772,6 +2132,7 @@ function chooseOverlapCandidate(candidate: OverlapCandidate) {
   if (candidate.kind === 'pin') selectPin(candidate.objectId, { force: true })
   if (candidate.kind === 'label') selectLabel(candidate.objectId, { force: true })
   if (candidate.kind === 'road') selectRoad(candidate.objectId, { force: true })
+  if (candidate.kind === 'overlay') selectOverlay(candidate.objectId, { force: true })
   closeOverlapChooser()
 }
 
@@ -1842,13 +2203,20 @@ async function reconcileAfterRoadMoveFailure(objectId: string, message: string) 
 // renderer's own cancel already restored ITS preview from a snapshot, and
 // a fresh fetch is what makes the rest of the page (any open editor,
 // `pins`/currentLabelObjects/currentRoadObjects) agree with that, too.
-async function handleMoveConflict(payload: { kind: 'pin' | 'label' | 'road'; objectId: string }) {
+async function handleMoveConflict(payload: { kind: 'pin' | 'label' | 'road' | 'overlay'; objectId: string }) {
   const message = 'This object changed or was deleted by someone else while you were moving it. Your move was not saved; the latest version has been reloaded.'
 
   if (payload.kind === 'pin') {
     await reconcileAfterPinMoveFailure(payload.objectId, message)
   } else if (payload.kind === 'label') {
     await reconcileAfterLabelMoveFailure(payload.objectId, message)
+  } else if (payload.kind === 'overlay') {
+    const mapId = currentMapId.value
+    if (mapId) await loadSceneLayerObjectsForMap(mapId)
+    if (!currentImageOverlayObjects.value.some((o) => String(o.objectId) === payload.objectId)) {
+      selectedOverlayId.value = null
+    }
+    stackNotice.value = message
   } else {
     await reconcileAfterRoadMoveFailure(payload.objectId, message)
   }
@@ -1872,7 +2240,33 @@ async function handleMoveObject(
   payload:
     | { kind: 'pin' | 'label'; objectId: string; x: number; y: number }
     | { kind: 'road'; objectId: string; coordinates: Array<{ x: number; y: number }> }
+    | { kind: 'overlay'; objectId: string; x: number; y: number }
 ) {
+  if (payload.kind === 'overlay') {
+    const mapId = currentMapId.value
+    if (!mapId || !mapExtent.value) return
+    const snapshot = currentImageOverlayObjects.value.find((o) => String(o.objectId) === String(payload.objectId))
+    if (!snapshot) return
+
+    // Translate only: the rect keeps its own size.
+    const rect = overlayRectFromGeometry(snapshot.geometry as any, mapExtent.value)
+    if (!rect) return
+    const geometry = overlayGeometryFromRect({ ...rect, x: payload.x, y: payload.y }, snapshot.geometry as any) as LayerObject['geometry']
+    const moved: LayerObject = { ...snapshot, geometry }
+    applySceneLayerObjectsToCache(mapId, {
+      imageOverlays: currentImageOverlayObjects.value.map((o) => (o.objectId === moved.objectId ? moved : o)),
+    })
+
+    try {
+      await updateLayerObjectOnServer(mapId, payload.objectId, { geometry })
+    } catch (error) {
+      console.error('Failed to move overlay', error)
+      await handleMoveConflict({ kind: 'overlay', objectId: payload.objectId })
+      stackNotice.value = 'Failed to move the overlay. The latest version has been reloaded.'
+    }
+    return
+  }
+
   if (payload.kind === 'pin') {
     const idx = pins.value.findIndex((p) => String(p.id) === String(payload.objectId))
     if (idx === -1) return
@@ -2071,11 +2465,17 @@ async function savePin() {
 
       selectedPinId.value = updated.id
     } else {
+      if (!ensureDestination('pins')) {
+        saveError.value = stackNotice.value
+        return
+      }
+
       const created = await $fetch('/api/map-pins', {
         method: 'POST',
         body: {
           mapId: activeMap.value.id,
-          ...payload
+          ...payload,
+          ...(layerStack.loaded.value ? { layerId: destinationLayerIdFor('pins') } : {})
         }
       })
 
@@ -2410,6 +2810,7 @@ watch(pendingSearchSelection, async (selection) => {
         :selected-pin-id="selectedPinId"
         :selected-road-id="selectedRoadId"
         :selected-label-id="selectedLabelId"
+        :selected-overlay-id="selectedOverlayId"
         :editing-road-style="editingRoadStylePreview"
         :build-mode="mode === 'build' && (activeBuildTool === 'pin' || activeBuildTool === 'road' || activeBuildTool === 'text')"
         :road-mode="mode === 'build' && activeBuildTool === 'road'"
@@ -2419,6 +2820,8 @@ watch(pendingSearchSelection, async (selection) => {
         @select-pin="selectPin"
         @select-road="selectRoad"
         @select-label="selectLabel"
+        @select-overlay="selectOverlay"
+        @map-extent="(extent) => (mapExtent = extent)"
         @map-click="onMapClick"
         @map-double-click="onMapDoubleClick"
         @move-object="handleMoveObject"
@@ -2458,10 +2861,43 @@ watch(pendingSearchSelection, async (selection) => {
       :show-trigger="false"
       :can-manage-visibility="canManageVisibility"
       :layer-visibility="layerAudienceVisibility"
+      :can-edit="canEditStack"
+      :saving="layerStack.saving.value"
+      :loading="layerStack.loading.value"
+      :error="layerStack.error.value"
+      :unavailable="!layerStack.loaded.value && !!layerStack.error.value"
+      :active-layer-ids="layerStack.activeLayerByType.value"
+      :selected="selectedForPanel"
       @close="showLayerPanel = !showLayerPanel"
       @toggle-layer="toggleSceneLayer"
       @set-layer-visibility="setLayerAudienceVisibility"
+      @add-layer="onAddLayer"
+      @rename-layer="onRenameLayer"
+      @set-layer-locked="onSetLayerLocked"
+      @set-layer-opacity="onSetLayerOpacity"
+      @reorder-layers="onReorderLayers"
+      @set-active-layer="(p) => layerStack.setActiveLayer(p.layerId)"
+      @delete-layer="onDeleteLayer"
+      @select-object="onSelectStackObject"
+      @move-object-to-layer="onMoveObjectToLayer"
+      @reorder-object="onReorderObject"
     />
+
+    <div
+      v-if="stackNotice"
+      class="eldra-ornate-panel eldra-glass-surface absolute bottom-6 z-40 flex max-w-[min(32rem,calc(100vw-2rem))] items-start gap-3 rounded-none border px-4 py-3 text-sm text-eldra-text-soft left-[calc(var(--eldra-map-inset-left,0px)+1rem)]"
+      role="status"
+      aria-live="polite"
+    >
+      <span class="flex-1">{{ stackNotice }}</span>
+      <button
+        type="button"
+        class="text-xs uppercase tracking-wider text-eldra-text-faint hover:text-eldra-text"
+        @click="stackNotice = ''"
+      >
+        Dismiss
+      </button>
+    </div>
 
     <div
       v-if="mapImageUrl"
@@ -2543,7 +2979,7 @@ watch(pendingSearchSelection, async (selection) => {
           name="i-lucide-image"
           class="eldra-map-control-icon h-4 w-4"
         />
-        <span>{{ currentImageOverlayObject ? 'Edit Overlay' : 'Add Overlay' }}</span>
+        <span>Add Overlay</span>
       </button>
 
       <!-- Map Pin Configuration pass -- the GM-reachable entry point to
@@ -2658,11 +3094,14 @@ watch(pendingSearchSelection, async (selection) => {
       :world-id="worldId"
       :saving-overlay="savingImageOverlay"
       :save-error="imageOverlaySaveError"
+      :size-notice="imageOverlaySizeNotice"
       :can-manage-visibility="canManageVisibility"
       :visibility="editingImageOverlay?.objectId ? effectiveObjectVisibility(editingImageOverlay.objectId) : 'world'"
       @close="closeImageOverlayEditor"
       @save="saveImageOverlay"
       @remove="removeImageOverlay"
+      @duplicate="duplicateImageOverlay"
+      @fit-to-map="fitEditingOverlayToMap"
       @set-visibility="(value) => editingImageOverlay?.objectId && setObjectVisibility(editingImageOverlay.objectId, value)"
     />
 

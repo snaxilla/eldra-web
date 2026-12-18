@@ -20,7 +20,8 @@ import {
   setHeader,
   setResponseStatus
 } from 'h3'
-import { isLayerReadable, requireMapReadAccess } from '../../../../../../utils/map-visibility'
+import { getMapImageFileId, isOverlayArtworkReadable, requireMapReadAccess } from '../../../../../../utils/map-visibility'
+import { indexOverlayPlacements, overlayFileId } from '../../../../../../utils/map-overlay-placement'
 import { fetchPresetAsset, THUMBNAIL_PRESETS } from '../../../../../../utils/asset-preset-transform'
 
 export default defineEventHandler(async (event) => {
@@ -50,8 +51,32 @@ export default defineEventHandler(async (event) => {
     throw denyUncached(error)
   }
 
-  const layerId = String(getQuery(event).layerId || '')
-  if (layerId && !isLayerReadable(principal, mapInfo, layerId)) {
+  // The file must actually BELONG to this map and be readable through the
+  // full map -> layer -> object chain. Before the authored layer stack this
+  // route only checked that `layerId` (an overlay's own key) was readable,
+  // never that `fileId` was that overlay's file, so any Directus file id
+  // could be fetched through any readable overlay key. Now:
+  //   * with `?layerId=<overlayObjectId>`: the object must exist on THIS map,
+  //     be an image overlay whose file is `fileId`, and its resolved stack
+  //     layer AND its own key must both be readable;
+  //   * without it: `fileId` must be this map's own background image.
+  // Every refusal is the same uncached 404, so nothing is confirmed about
+  // hidden overlays/layers.
+  const overlayObjectId = String(getQuery(event).layerId || '')
+  if (overlayObjectId) {
+    const index = await indexOverlayPlacements(mapId)
+    const entry = index.overlays.find((candidate) => candidate.object.objectId === overlayObjectId)
+    const resolvedLayerId = entry ? index.layerIdByObjectId.get(overlayObjectId) : undefined
+
+    if (
+      !entry
+      || overlayFileId(entry) !== fileId
+      || !resolvedLayerId
+      || !isOverlayArtworkReadable(principal, mapInfo, resolvedLayerId, overlayObjectId)
+    ) {
+      throw denyUncached(createError({ statusCode: 404, statusMessage: 'Map not found' }))
+    }
+  } else if ((await getMapImageFileId(mapId)) !== fileId) {
     throw denyUncached(createError({ statusCode: 404, statusMessage: 'Map not found' }))
   }
 

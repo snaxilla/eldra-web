@@ -6,6 +6,7 @@ import { computeCoverZoom, computeZoomFraction, pinReferenceZoom, shouldRefitOnR
 import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
 import type { MapPinArtworkAdjustment } from '~/lib/eldra/map-pin-styles'
+import { overlayRectFromGeometry, translateOverlayRect, type MapExtent, type OverlayRect } from '~/lib/eldra/image-overlay'
 import { makeLabelHtml, nativeResolutionZoomFor, resolveLabelScaleFactor } from './mapLabelRender'
 import {
   MOVE_LINE_HIT_RADIUS_PX,
@@ -20,6 +21,7 @@ import {
   translatePosition,
   translatePositions,
   type MoveCandidate,
+  sortCandidatesByStackOrder,
   type MovableObjectKind
 } from './mapObjectMove'
 
@@ -43,6 +45,22 @@ type Pin = {
   // already resolved (pin override vs. style default vs. baseline) by
   // the time it reaches here -- see index.vue's own visiblePins comment.
   artworkAdjustment?: MapPinArtworkAdjustment | null
+  // Layer stack -- which stack layer this pin renders in (resolved by the
+  // page from the server's placement), the layer's rendering rank, and its
+  // position within the layer (higher = on top).
+  layerId?: string
+  layerRank?: number
+  layerLocked?: boolean
+  orderInLayer?: number
+}
+
+// Layer stack -- every non-pin object this renderer draws is tagged, at
+// resolve time, with where its layer sits in the stack.
+type StackedObject = LayerObject & {
+  stackLayerId: string
+  stackRank: number
+  stackLocked: boolean
+  orderInLayer: number
 }
 
 // Rendering-quality defaults for every line-based Scene Graph object
@@ -243,6 +261,7 @@ const props = defineProps<{
   selectedPinId?: string | null
   selectedRoadId?: string | null
   selectedLabelId?: string | null
+  selectedOverlayId?: string | null
   // Live-preview override for the Road currently open in the editor.
   // Read-only from this component's perspective -- never written back,
   // never persisted from here. Only applies to the Road matching
@@ -295,6 +314,10 @@ const emit = defineEmits<{
   'select-pin': [id: string, options?: { force?: boolean }]
   'select-road': [id: string, options?: { force?: boolean }]
   'select-label': [id: string, options?: { force?: boolean }]
+  'select-overlay': [id: string, options?: { force?: boolean }]
+  // The map's own extent in pin/object coordinate space (tiled: original
+  // pixel size; untiled: image size). Overlays are authored in this space.
+  'map-extent': [extent: { width: number; height: number }]
   'map-click': [coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }]
   'map-double-click': [coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }]
   // Universal Move tool -- fired once, on pointerup, only when the pointer
@@ -310,6 +333,7 @@ const emit = defineEmits<{
     payload:
       | { kind: 'pin' | 'label'; objectId: string; x: number; y: number }
       | { kind: 'road'; objectId: string; coordinates: Array<{ x: number; y: number }> }
+      | { kind: 'overlay'; objectId: string; x: number; y: number }
   ]
   // Universal Move tool, overlapping objects -- fired instead of starting a
   // drag when a pointerdown's hit-test finds MULTIPLE eligible objects at
@@ -356,12 +380,14 @@ type LeafletMouseEventLike = { originalEvent?: { stopPropagation: () => void } |
 type LeafletPositionableLayer = {
   setLatLng?: (latlng: unknown) => void
   setLatLngs?: (latlngs: unknown[]) => void
+  setBounds?: (bounds: unknown) => void
 }
 let labelLayer: LeafletLayerGroupLike | null = null
 let roadRubberBandLine: any = null
 let roadDraftLastVertex: any = null
 let roadSnapHighlightMarker: any = null
 let currentBounds: any = null
+let mapExtent: MapExtent | null = null
 
 // Viewport Fit / Resize fix -- see the trace doc's own §2/§4 for why these
 // exist. All plain `let`s here, exactly like `map`/`L`/`currentBounds`
@@ -402,42 +428,65 @@ const inputLayers = computed(() => {
   return []
 })
 
-// Universal Move tool -- "respect locked layers": mirrors index.vue's own
-// toggleSceneLayer `if (!layer || layer.locked) return` convention, read
-// here (not duplicated) since this is the one place that already resolves
-// a layer id/type to its SceneLayer.
-function findSceneLayer(layerId: string) {
-  return inputLayers.value.find((layer) => {
-    const id = String(layer?.id || '').trim().toLowerCase()
-    const type = String(layer?.type || '').trim().toLowerCase()
-    return id === layerId || type === layerId
+// Layer stack. `scene.layers` is ordered BOTTOM -> TOP, so a layer's array
+// index is its rendering rank. Several layers may hold the same content
+// type; every resolved* list below flattens ALL layers of its type and tags
+// each object with its own layer's rank/lock, which is what the Leaflet
+// panes, the overlap chooser and the Move lock gate all read.
+function layerMatches(layer: SceneLayer, contentType: string) {
+  const id = String(layer?.id || '').trim().toLowerCase()
+  const type = String(layer?.type || '').trim().toLowerCase()
+  const content = String(layer?.contentType || '').trim().toLowerCase()
+  return content === contentType || id === contentType || type === contentType
+}
+
+function layersOfType(contentType: string) {
+  const out: Array<{ layer: SceneLayer; rank: number }> = []
+  inputLayers.value.forEach((layer, rank) => {
+    if (layerMatches(layer, contentType)) out.push({ layer, rank })
   })
+  return out
+}
+
+function collectStackedObjects(contentType: string, objectType: string): StackedObject[] {
+  const out: StackedObject[] = []
+  for (const { layer, rank } of layersOfType(contentType)) {
+    if (layer.visible === false || !Array.isArray(layer.objects)) continue
+    layer.objects.forEach((object, index) => {
+      if (object?.visible === false) return
+      if (String(object?.objectType || '').trim().toLowerCase() !== objectType) return
+      out.push({
+        ...object,
+        stackLayerId: String(layer.id),
+        stackRank: rank,
+        stackLocked: layer.locked === true,
+        orderInLayer: index,
+      })
+    })
+  }
+  return out
 }
 
 const resolvedPins = computed<Pin[]>(() => {
-  const pinsLayer = inputLayers.value.find((layer) => {
-    const id = String(layer?.id || '').trim().toLowerCase()
-    const type = String(layer?.type || '').trim().toLowerCase()
-    return id === 'pins' || type === 'pins'
-  })
+  const pinLayers = layersOfType('pins')
 
-  if (!pinsLayer) {
+  if (!pinLayers.length) {
     return props.pins || []
   }
 
-  if (pinsLayer.visible === false) {
-    return []
-  }
+  const out: Pin[] = []
 
-  if (Array.isArray(pinsLayer.objects)) {
-    return pinsLayer.objects
-      .filter((object) => object?.visible !== false && String(object?.objectType || '').trim().toLowerCase() === 'pin')
-      .map((object) => {
+  for (const { layer, rank } of pinLayers) {
+    if (layer.visible === false) continue
+
+    if (Array.isArray(layer.objects)) {
+      layer.objects.forEach((object, index) => {
+        if (object?.visible === false || String(object?.objectType || '').trim().toLowerCase() !== 'pin') return
         const coordinates = object.geometry?.coordinates
         const x = typeof coordinates?.x === 'number' ? coordinates.x : Number(coordinates?.[0] ?? 0)
         const y = typeof coordinates?.y === 'number' ? coordinates.y : Number(coordinates?.[1] ?? 0)
 
-        return {
+        out.push({
           id: String(object.objectId),
           title: String(object.properties?.title || object.name || ''),
           x,
@@ -446,75 +495,73 @@ const resolvedPins = computed<Pin[]>(() => {
           pinType: object.properties?.pinType ?? null,
           icon: object.style?.icon ?? null,
           // Custom Marker Artwork pass -- this IS the renderer's actual
-          // live input (index.vue's pinLayerObjects/scene.layers watch),
-          // not the `props.pins`/`pinsLayer?.data?.pins` fallback
-          // branches below, which CLAUDE.md's own Technical Debt section
-          // already documents as unreachable from the current caller.
+          // live input (index.vue's pinLayerObjects/scene.layers watch).
           artworkFileId: object.style?.artworkFileId ?? null,
           artworkAdjustment: object.style?.artworkAdjustment ?? null,
-        }
+          layerId: String(layer.id),
+          layerRank: rank,
+          layerLocked: layer.locked === true,
+          orderInLayer: index,
+        })
       })
+      continue
+    }
+
+    // Legacy `data.pins` compatibility branch (see CLAUDE.md Technical
+    // Debt -- unreachable from the current caller, intentionally kept).
+    const candidate = layer?.data?.pins ?? layer?.data
+    if (Array.isArray(candidate)) out.push(...(candidate as Pin[]))
   }
 
-  const candidate = pinsLayer?.data?.pins ?? pinsLayer?.data
-  if (!Array.isArray(candidate)) {
-    return props.pins || []
-  }
-
-  return candidate as Pin[]
+  return out
 })
 
-const resolvedImageOverlays = computed(() => {
-  const overlayLayer = inputLayers.value.find((layer) => {
-    const id = String(layer?.id || '').trim().toLowerCase()
-    const type = String(layer?.type || '').trim().toLowerCase()
-    return id === 'image-overlays' || type === 'image-overlays'
+const resolvedImageOverlays = computed<StackedObject[]>(() => collectStackedObjects('image-overlays', 'image-overlay'))
+
+const resolvedRoads = computed<StackedObject[]>(() => collectStackedObjects('roads', 'road'))
+
+const resolvedLabels = computed<StackedObject[]>(() => collectStackedObjects('labels', 'label'))
+
+// ---- Real stacking across Leaflet panes ----------------------------------
+// One Leaflet pane per stack layer, z-indexed by the layer's rank and given
+// the layer's opacity. Every object's Leaflet layer is created INTO its own
+// layer's pane (the `pane` option), so the panel order is the actual
+// paint order across object types -- there is no hardcoded type stacking.
+// Vector layers (roads) in a custom pane automatically get their own SVG
+// renderer for that pane. The stack panes sit at z-index 100+rank; the
+// default overlay/marker/tooltip/popup panes (drafts, selection
+// highlights, tooltips) are raised above all of them -- see the styles.
+const STACK_PANE_Z_BASE = 100
+
+function stackPaneName(layerId: string) {
+  return `eldra-layer-${layerId}`
+}
+
+function ensureStackPanes() {
+  if (!map) return
+  inputLayers.value.forEach((layer, rank) => {
+    const name = stackPaneName(String(layer.id))
+    let pane = map.getPane(name)
+    if (!pane) {
+      pane = map.createPane(name)
+      pane.classList.add('eldra-stack-pane')
+    }
+    pane.style.zIndex = String(STACK_PANE_Z_BASE + rank)
+    const opacity = Number(layer.opacity)
+    pane.style.opacity = Number.isFinite(opacity) ? String(Math.max(0, Math.min(1, opacity))) : '1'
   })
+}
 
-  if (!overlayLayer || overlayLayer.visible === false) return []
+// Falls back to Leaflet's default pane (undefined) for an object whose
+// layer is unknown, so a malformed input still renders rather than vanishing.
+function paneFor(layerId: string | undefined) {
+  if (!layerId || !map) return undefined
+  return map.getPane(stackPaneName(layerId)) ? stackPaneName(layerId) : undefined
+}
 
-  if (Array.isArray(overlayLayer.objects)) {
-    const objects = overlayLayer.objects.filter((object) => {
-      return object?.visible !== false && String(object?.objectType || '').trim().toLowerCase() === 'image-overlay'
-    })
-
-    if (objects.length) return objects
-  }
-
-  return []
-})
-
-const resolvedRoads = computed(() => {
-  const roadsLayer = inputLayers.value.find((layer) => {
-    const id = String(layer?.id || '').trim().toLowerCase()
-    const type = String(layer?.type || '').trim().toLowerCase()
-    return id === 'roads' || type === 'roads'
-  })
-
-  if (!roadsLayer || roadsLayer.visible === false || !Array.isArray(roadsLayer.objects)) {
-    return []
-  }
-
-  return roadsLayer.objects.filter((object) => {
-    return object?.visible !== false && String(object?.objectType || '').trim().toLowerCase() === 'road'
-  })
-})
-
-const resolvedLabels = computed<LayerObject[]>(() => {
-  const labelsLayer = inputLayers.value.find((layer) => {
-    const id = String(layer?.id || '').trim().toLowerCase()
-    const type = String(layer?.type || '').trim().toLowerCase()
-    return id === 'labels' || type === 'labels'
-  })
-
-  if (!labelsLayer || labelsLayer.visible === false || !Array.isArray(labelsLayer.objects)) {
-    return []
-  }
-
-  return labelsLayer.objects.filter((object) => {
-    return object?.visible !== false && String(object?.objectType || '').trim().toLowerCase() === 'label'
-  })
-})
+// Marker z-index inside a pane is `pixelY + zIndexOffset`; a per-object
+// offset this large makes the authored within-layer order win over latitude.
+const WITHIN_LAYER_Z_STEP = 100000
 
 // Resolves a Pin's current position for a Transportation Network node
 // reference. Reads from resolvedPins (the same live Scene Graph pin data
@@ -869,6 +916,21 @@ type ActiveObjectDrag = {
   // + delta from scratch, not snapshot + delta + delta + ...).
   basePosition?: { x: number; y: number }
   basePositions?: Array<{ x: number; y: number } | null>
+  baseSize?: { width: number; height: number }
+  // Set when this gesture began on an already-selected target that other
+  // objects (including an image overlay) also sit under. A plain tap -- no
+  // movement -- then opens the overlap chooser so the underlying object can
+  // be picked, instead of toggling the selection off.
+  tapChooser?: MoveCandidate[]
+  tapChooserPoint?: { clientX: number; clientY: number }
+}
+
+// Snapshot of an object's geometry at drag start (see ActiveObjectDrag).
+type DragBase = {
+  basePosition?: { x: number; y: number }
+  basePositions?: Array<{ x: number; y: number } | null>
+  // Overlay only: its fixed size -- a drag translates, never resizes.
+  baseSize?: { width: number; height: number }
 }
 
 let activeObjectDrag: ActiveObjectDrag | null = null
@@ -890,7 +952,7 @@ let activeObjectDrag: ActiveObjectDrag | null = null
 const moveTargets = new Map<string, {
   element: HTMLElement
   layer: LeafletPositionableLayer
-  base: { basePosition?: { x: number; y: number }; basePositions?: Array<{ x: number; y: number } | null> }
+  base: DragBase
 }>()
 
 function moveTargetKey(kind: MovableObjectKind, objectId: string): string {
@@ -902,7 +964,7 @@ function registerMoveTarget(
   objectId: string,
   element: HTMLElement,
   layer: LeafletPositionableLayer,
-  base: { basePosition?: { x: number; y: number }; basePositions?: Array<{ x: number; y: number } | null> }
+  base: DragBase
 ) {
   moveTargets.set(moveTargetKey(kind, objectId), { element, layer, base })
 }
@@ -969,6 +1031,11 @@ function restoreObjectDragPreview(drag: ActiveObjectDrag) {
     return
   }
 
+  if (drag.kind === 'overlay' && drag.basePosition && drag.baseSize) {
+    drag.layer.setBounds?.(boundsForOverlayRect({ ...drag.basePosition, ...drag.baseSize }))
+    return
+  }
+
   if (drag.basePosition) {
     drag.layer.setLatLng?.(mapPointFor(drag.basePosition))
   }
@@ -984,6 +1051,7 @@ function cancelObjectDrag() {
   if (drag.kind === 'pin') renderPins()
   if (drag.kind === 'label') renderLabels()
   if (drag.kind === 'road') renderRoads()
+  if (drag.kind === 'overlay') renderImageOverlays()
 }
 
 function pointerEventMapPoint(e: PointerEvent): { x: number; y: number } {
@@ -1011,6 +1079,13 @@ function handleObjectDragPointerMove(e: PointerEvent) {
     return
   }
 
+  if (drag.kind === 'overlay' && drag.basePosition && drag.baseSize) {
+    // Translate only: the size is the fixed drag-start snapshot.
+    const moved = translateOverlayRect({ ...drag.basePosition, ...drag.baseSize }, dx, dy)
+    drag.layer.setBounds?.(boundsForOverlayRect(moved))
+    return
+  }
+
   if (drag.basePosition) {
     drag.layer.setLatLng?.(mapPointFor(translatePosition(drag.basePosition, dx, dy)))
   }
@@ -1027,9 +1102,14 @@ function handleObjectDragPointerUp(e: PointerEvent) {
     // click-to-select path (toggling included), reusing the EXACT same
     // emits the native 'click' handlers already use for Select tool.
     endObjectDrag()
+    if (drag.tapChooser && drag.tapChooserPoint) {
+      emit('overlap-candidates', { candidates: drag.tapChooser, ...drag.tapChooserPoint })
+      return
+    }
     if (drag.kind === 'pin') emit('select-pin', drag.objectId)
     if (drag.kind === 'label') emit('select-label', drag.objectId)
     if (drag.kind === 'road') emit('select-road', drag.objectId)
+    if (drag.kind === 'overlay') emit('select-overlay', drag.objectId)
     return
   }
 
@@ -1047,7 +1127,7 @@ function handleObjectDragPointerUp(e: PointerEvent) {
   if (drag.basePosition) {
     const final = translatePosition(drag.basePosition, dx, dy)
     endObjectDrag()
-    emit('move-object', { kind: drag.kind as 'pin' | 'label', objectId: drag.objectId, x: final.x, y: final.y })
+    emit('move-object', { kind: drag.kind as 'pin' | 'label' | 'overlay', objectId: drag.objectId, x: final.x, y: final.y })
     return
   }
 
@@ -1070,7 +1150,7 @@ function beginObjectDrag(
   element: HTMLElement,
   layer: LeafletPositionableLayer,
   nativeEvent: PointerEvent,
-  base: { basePosition?: { x: number; y: number }; basePositions?: Array<{ x: number; y: number } | null> }
+  base: DragBase
 ) {
   if (!map) return
 
@@ -1124,7 +1204,7 @@ function findMovableHitCandidates(containerPoint: { x: number; y: number }): Mov
     const point = map.latLngToContainerPoint(pinToLatLng(pin))
     const distancePx = distanceBetweenPoints(containerPoint, point)
     if (distancePx <= MOVE_POINT_HIT_RADIUS_PX) {
-      candidates.push({ kind: 'pin', objectId: String(pin.id), label: pin.title || 'Pin', distancePx })
+      candidates.push({ kind: 'pin', objectId: String(pin.id), label: pin.title || 'Pin', distancePx, stackRank: pin.layerRank })
     }
   }
 
@@ -1138,7 +1218,7 @@ function findMovableHitCandidates(containerPoint: { x: number; y: number }): Mov
     const distancePx = distanceBetweenPoints(containerPoint, point)
     if (distancePx <= MOVE_POINT_HIT_RADIUS_PX) {
       const text = String(labelObject.properties?.text || '').split('\n')[0] || 'Label'
-      candidates.push({ kind: 'label', objectId: String(labelObject.objectId), label: text, distancePx })
+      candidates.push({ kind: 'label', objectId: String(labelObject.objectId), label: text, distancePx, stackRank: labelObject.stackRank })
     }
   }
 
@@ -1154,7 +1234,34 @@ function findMovableHitCandidates(containerPoint: { x: number; y: number }): Mov
     const distancePx = distanceToPolyline(containerPoint, positions)
     if (distancePx <= MOVE_LINE_HIT_RADIUS_PX) {
       const name = String(roadObject.name || roadObject.properties?.name || 'Road')
-      candidates.push({ kind: 'road', objectId: String(roadObject.objectId), label: name, distancePx })
+      candidates.push({ kind: 'road', objectId: String(roadObject.objectId), label: name, distancePx, stackRank: roadObject.stackRank })
+    }
+  }
+
+  // The SELECTED overlay is always a candidate wherever the pointer is
+  // inside its rect, even with a pin/label/road under the pointer. It is
+  // the current selection, so resolveHitDecision prefers it (drag it); a
+  // tap there opens the chooser (see tapChooser) so an underlying object
+  // can be picked, which then becomes the preferred target. Unselected
+  // overlays are never candidates, so a large overlay can't swallow panning
+  // or clicks meant for other objects.
+  // (Only when it is actually draggable -- a locked layer registers no target.)
+  if (props.selectedOverlayId && moveTargets.has(moveTargetKey('overlay', String(props.selectedOverlayId)))) {
+    const overlayObject = (resolvedImageOverlays.value || []).find(
+      (o) => String(o.objectId) === String(props.selectedOverlayId)
+    )
+    const rect = overlayObject ? overlayRectOf(overlayObject) : null
+    if (overlayObject && rect) {
+      const pointer = coordsFromLatLng(map.containerPointToLatLng(containerPoint))
+      if (pointer.x >= rect.x && pointer.x <= rect.x + rect.width && pointer.y >= rect.y && pointer.y <= rect.y + rect.height) {
+        candidates.push({
+          kind: 'overlay',
+          objectId: String(overlayObject.objectId),
+          label: String(overlayObject.name || overlayObject.properties?.name || 'Image overlay'),
+          distancePx: 0,
+          stackRank: overlayObject.stackRank,
+        })
+      }
     }
   }
 
@@ -1172,6 +1279,7 @@ function currentSelection(): { kind: MovableObjectKind; objectId: string } | nul
   if (props.selectedPinId) return { kind: 'pin', objectId: String(props.selectedPinId) }
   if (props.selectedLabelId) return { kind: 'label', objectId: String(props.selectedLabelId) }
   if (props.selectedRoadId) return { kind: 'road', objectId: String(props.selectedRoadId) }
+  if (props.selectedOverlayId) return { kind: 'overlay', objectId: String(props.selectedOverlayId) }
   return null
 }
 
@@ -1225,6 +1333,7 @@ function startMoveGesture(kind: MovableObjectKind, objectId: string, nativeEvent
     if (target.kind === 'pin') emit('select-pin', target.objectId, { force: true })
     if (target.kind === 'label') emit('select-label', target.objectId, { force: true })
     if (target.kind === 'road') emit('select-road', target.objectId, { force: true })
+    if (target.kind === 'overlay') emit('select-overlay', target.objectId, { force: true })
   }
 
   // Begins the drag on THIS SAME gesture, using the target's own
@@ -1233,6 +1342,16 @@ function startMoveGesture(kind: MovableObjectKind, objectId: string, nativeEvent
   // point can never get permanently stuck re-selecting it instead of
   // moving it.
   beginObjectDrag(target.kind, target.objectId, registered.element, registered.layer, nativeEvent, registered.base)
+
+  if (
+    activeObjectDrag
+    && decision.decision === 'preferred'
+    && candidates.length > 1
+    && candidates.some((candidate) => candidate.kind === 'overlay')
+  ) {
+    activeObjectDrag.tapChooser = sortCandidatesByStackOrder(candidates)
+    activeObjectDrag.tapChooserPoint = { clientX: nativeEvent.clientX, clientY: nativeEvent.clientY }
+  }
 }
 
 // Mid-drag remote-conflict detection. While a drag is active, this
@@ -1265,6 +1384,11 @@ function checkActiveDragForRemoteConflict(kind: MovableObjectKind) {
       ? { x: Number(coordinates.x), y: Number(coordinates.y) }
       : null
     changed = hasRemoteAnchorChanged(drag.basePosition, livePosition)
+  } else if (kind === 'overlay') {
+    const live = (resolvedImageOverlays.value || []).find((o) => String(o.objectId) === drag.objectId)
+    const rect = live ? overlayRectOf(live) : null
+    changed = hasRemoteAnchorChanged(drag.basePosition, rect ? { x: rect.x, y: rect.y } : null)
+      || (rect != null && drag.baseSize != null && (rect.width !== drag.baseSize.width || rect.height !== drag.baseSize.height))
   } else {
     const live = (resolvedRoads.value || []).find((r) => String(r.objectId) === drag.objectId)
     const livePositions = Array.isArray(live?.geometry?.coordinates)
@@ -1304,6 +1428,7 @@ function renderRoads() {
   roadSnapHighlightMarker = null
 
   const currentZoom = map.getZoom()
+  ensureStackPanes()
 
   for (const roadObject of resolvedRoads.value || []) {
     const coordinates = Array.isArray(roadObject?.geometry?.coordinates)
@@ -1382,6 +1507,7 @@ function renderRoads() {
     if (isSelected && !isDraft) {
       L.polyline(latLngs, {
         ...LINE_RENDER_QUALITY,
+        pane: paneFor(roadObject.stackLayerId),
         color: '#f5e7bd',
         weight: displayWeight + 4,
         opacity: 0.35,
@@ -1391,6 +1517,7 @@ function renderRoads() {
 
     const polyline = L.polyline(latLngs, {
       ...LINE_RENDER_QUALITY,
+      pane: paneFor(roadObject.stackLayerId),
       color: roadStyle.color,
       weight: isDraft ? 3 : displayWeight,
       opacity: isDraft ? 0.8 : displayOpacity,
@@ -1415,7 +1542,7 @@ function renderRoads() {
     // when the Road and its layer are both unlocked (see canDragObject).
     // Draft (in-progress, not-yet-saved) Roads are never eligible -- they
     // have no stable id to drag yet.
-    if (!isDraft && props.moveMode && canDragObject(roadObject, findSceneLayer('roads'))) {
+    if (!isDraft && props.moveMode && canDragObject(roadObject, { locked: roadObject.stackLocked })) {
       const element = polyline.getElement()
       if (element) {
         const basePositions = coordinates.map((coordinate: any) => resolveRoadCoordinateXY(coordinate))
@@ -1496,8 +1623,26 @@ function updateRoadSnapHighlight(latlng: any) {
   }
 }
 
+// Rect of an overlay in object space: legacy map-wide rows read as the whole
+// map extent (identical placement to before), rect rows as authored.
+function overlayRectOf(overlayObject: LayerObject): OverlayRect | null {
+  if (!mapExtent) return null
+  return overlayRectFromGeometry(overlayObject?.geometry as any, mapExtent)
+}
+
+function boundsForOverlayRect(rect: OverlayRect) {
+  return L.latLngBounds(
+    mapPointFor({ x: rect.x, y: rect.y }),
+    mapPointFor({ x: rect.x + rect.width, y: rect.y + rect.height })
+  )
+}
+
 function renderImageOverlays() {
   if (!L || !map || !currentBounds) return
+  // A dragged overlay is previewed by setBounds on its live layer; a full
+  // rebuild here would replace the DOM element pointer capture is on.
+  if (activeObjectDrag?.kind === 'overlay') return
+  clearMoveTargetsForKind('overlay')
 
   if (!overlayLayer) {
     overlayLayer = L.layerGroup().addTo(map)
@@ -1505,19 +1650,56 @@ function renderImageOverlays() {
     overlayLayer.clearLayers()
   }
 
+  ensureStackPanes()
+
   for (const overlayObject of resolvedImageOverlays.value || []) {
     const imageUrl = String(overlayObject?.properties?.imageUrl || '').trim()
     if (!imageUrl) continue
 
+    const rect = overlayRectOf(overlayObject)
+    if (!rect) continue
+
     const opacityCandidate = overlayObject?.style?.opacity ?? overlayObject?.properties?.opacity
     const opacity = Number.isFinite(Number(opacityCandidate))
-      ? Number(opacityCandidate)
-      : 0.65
+      ? Math.max(0, Math.min(1, Number(opacityCandidate)))
+      : 1
 
-    L.imageOverlay(imageUrl, currentBounds, {
+    const objectId = String(overlayObject.objectId)
+    const selected = objectId === String(props.selectedOverlayId || '')
+    // Only the SELECTED overlay, under the Move tool, in an unlocked layer,
+    // takes pointer events -- an unselected (often map-sized) overlay must
+    // never swallow panning or clicks meant for the map or other objects.
+    const movable = props.moveMode === true
+      && selected
+      && canDragObject(overlayObject, { locked: overlayObject.stackLocked })
+
+    const imageLayer = L.imageOverlay(imageUrl, boundsForOverlayRect(rect), {
+      pane: paneFor(overlayObject.stackLayerId),
       opacity,
-      interactive: false,
+      interactive: movable,
+      zIndex: overlayObject.orderInLayer,
+      className: selected ? 'eldra-overlay-selected' : undefined,
     }).addTo(overlayLayer)
+
+    if (movable) {
+      const element = imageLayer.getElement?.() as HTMLElement | undefined
+      if (element) {
+        // An <img> is natively draggable: without this the browser starts an
+        // HTML5 drag on the first pointermove and cancels the pointer stream,
+        // so the gesture would die after a few pixels (found in the real
+        // browser run). Also stop touch scrolling from cancelling it.
+        element.draggable = false
+        element.style.touchAction = 'none'
+        element.addEventListener('dragstart', (e) => e.preventDefault())
+        registerMoveTarget('overlay', objectId, element, imageLayer, {
+          basePosition: { x: rect.x, y: rect.y },
+          baseSize: { width: rect.width, height: rect.height },
+        })
+        element.addEventListener('pointerdown', (e: PointerEvent) => {
+          startMoveGesture('overlay', objectId, e)
+        })
+      }
+    }
   }
 }
 
@@ -1541,12 +1723,16 @@ function renderPins() {
   const width = 20 * pinScale
   const height = 28 * pinScale
 
+  ensureStackPanes()
+
   for (const pin of resolvedPins.value || []) {
     const scale = mapCoordinateScale()
     const lat = usingTiles() ? -(pin.y / scale) : pin.y
     const lng = usingTiles() ? pin.x / scale : pin.x
 
     const marker = L.marker(L.latLng(lat, lng), {
+      pane: paneFor(pin.layerId),
+      zIndexOffset: (pin.orderInLayer ?? 0) * WITHIN_LAYER_Z_STEP,
       icon: L.divIcon({
         className: 'eldra-leaflet-pin',
         html: makePinHtml(pin, pin.id === props.selectedPinId, width, height),
@@ -1577,7 +1763,7 @@ function renderPins() {
     // map_pins collection); canDragObject(null, ...) is always "not
     // locked" for them, so this only ever gates on the Pins layer itself
     // and whether the Move tool is active.
-    if (props.moveMode && canDragObject(null, findSceneLayer('pins'))) {
+    if (props.moveMode && canDragObject(null, { locked: pin.layerLocked })) {
       const element = marker.getElement()
       if (element) {
         registerMoveTarget('pin', String(pin.id), element, marker, { basePosition: { x: pin.x, y: pin.y } })
@@ -1600,6 +1786,8 @@ function renderLabels() {
   } else {
     labelLayer.clearLayers()
   }
+
+  ensureStackPanes()
 
   const zoom = map.getZoom()
   // Deliberately NOT map.getMinZoom()/getMaxZoom() -- those are this map
@@ -1632,6 +1820,8 @@ function renderLabels() {
     const interactive = props.labelInteractive !== false
 
     const marker = L.marker(mapPointFor({ x, y }), {
+      pane: paneFor(labelObject.stackLayerId),
+      zIndexOffset: labelObject.orderInLayer * WITHIN_LAYER_Z_STEP,
       icon: L.divIcon({
         className: 'eldra-leaflet-label',
         html: makeLabelHtml(labelObject, selected, scaleFactor, interactive),
@@ -1658,7 +1848,7 @@ function renderLabels() {
     // Universal Move tool -- only while the Move tool is active (implies
     // Build mode, so `interactive`/labelInteractive is already true too),
     // and only when the Label and its layer are both unlocked.
-    if (props.moveMode && canDragObject(labelObject, findSceneLayer('labels'))) {
+    if (props.moveMode && canDragObject(labelObject, { locked: labelObject.stackLocked })) {
       const element = marker.getElement()
       if (element) {
         registerMoveTarget('label', String(labelObject.objectId), element, marker, { basePosition: { x, y } })
@@ -1901,6 +2091,10 @@ async function renderMap() {
     ? L.latLngBounds([-mapHeight, 0], [0, mapWidth])
     : L.latLngBounds([0, 0], [mapHeight, mapWidth])
 
+  // Overlays are authored in pin/object space (tiled: original pixels).
+  mapExtent = { width: mapWidth * scale, height: mapHeight * scale }
+  emit('map-extent', { ...mapExtent })
+
   if (useTiles) {
     const minZoom = Number.isFinite(Number(props.tileMinZoom)) ? Number(props.tileMinZoom) : 0
 
@@ -1924,7 +2118,7 @@ async function renderMap() {
     map.setMaxZoom(5)
     map.options.zoomSnap = 0.25
 
-    imageOverlay = L.imageOverlay(props.mapImageUrl, currentBounds).addTo(map)
+    imageOverlay = L.imageOverlay(props.mapImageUrl, currentBounds, { pane: 'tilePane' }).addTo(map)
   }
 
   renderImageOverlays()
@@ -1998,6 +2192,7 @@ watch(
 watch(
   () => resolvedImageOverlays.value,
   () => {
+    checkActiveDragForRemoteConflict('overlay')
     renderImageOverlays()
   },
   { deep: true }
@@ -2052,6 +2247,13 @@ watch(
   () => props.selectedLabelId,
   () => {
     renderLabels()
+  }
+)
+
+watch(
+  () => [props.selectedOverlayId, props.moveMode],
+  () => {
+    renderImageOverlays()
   }
 )
 
@@ -2183,10 +2385,35 @@ onBeforeUnmount(() => {
   font-family: inherit;
 }
 
-:deep(.leaflet-pane),
+:deep(.leaflet-pane:not(.eldra-stack-pane)),
 :deep(.leaflet-top),
 :deep(.leaflet-bottom) {
   z-index: 1 !important;
+}
+
+/* Layer stack: every stack layer owns a pane z-indexed 100+rank (inline).
+   The default overlay/marker/tooltip/popup panes now hold only transient
+   authoring chrome (drafts, selection highlights, tooltips), so they sit
+   ABOVE every stack pane rather than at the DOM-order z-index 1 above. */
+:deep(.leaflet-pane.leaflet-overlay-pane),
+:deep(.leaflet-pane.leaflet-shadow-pane),
+:deep(.leaflet-pane.leaflet-marker-pane) {
+  z-index: 1000 !important;
+}
+
+:deep(.leaflet-pane.leaflet-tooltip-pane) {
+  z-index: 1100 !important;
+}
+
+:deep(.leaflet-pane.leaflet-popup-pane) {
+  z-index: 1200 !important;
+}
+
+:deep(.eldra-overlay-selected) {
+  -webkit-user-drag: none;
+  user-select: none;
+  outline: 2px dashed rgb(245 231 189 / 0.85);
+  outline-offset: -2px;
 }
 
 :deep(.leaflet-control-container) {

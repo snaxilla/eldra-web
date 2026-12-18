@@ -393,6 +393,21 @@ export async function listPinsForMap(
   return resolvedPins.map((pin) => ({ ...pin, visibilityAccountIds: null }))
 }
 
+// Id-only listing for the Layer Stack catalog (server/utils/map-layer-stack-
+// objects.ts): which pins exist on a map, regardless of audience. Used for
+// placement bookkeeping only -- never returned to a client, so no audience
+// filtering belongs here (listPinsForMap is what readers go through).
+export async function listPinIdsForMap(mapId: string): Promise<string[]> {
+  const params = new URLSearchParams()
+  params.set('filter[map_id][_eq]', mapId)
+  params.append('fields[]', 'id')
+  params.set('sort', 'sort,id')
+  params.set('limit', '-1')
+  const json = await dxFetch(`/items/map_pins?${params.toString()}`)
+  const items = Array.isArray(json?.data) ? json.data : []
+  return items.map((item: any) => String(item.id))
+}
+
 export async function setPinAudience(
   pinId: string,
   stored: { visibility: StoredPinVisibility; accountIds: string[] | null }

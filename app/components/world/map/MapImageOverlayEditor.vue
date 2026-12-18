@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import WorldMediaPicker from '~/components/world/WorldMediaPicker.vue'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
+import { resizeOverlayRect, scaleOverlayRectAboutCenter, type OverlayRect } from '~/lib/eldra/image-overlay'
 
 type ImageOverlayDraft = {
   objectId: string
@@ -8,6 +9,13 @@ type ImageOverlayDraft = {
   imageFileId: string
   imageUrl: string
   opacity: number
+  // Placement in map-point space (the same space pins use). Edited here,
+  // previewed live by the page, persisted only on Save.
+  x: number
+  y: number
+  width: number
+  height: number
+  keepAspect: boolean
 }
 
 const props = defineProps<{
@@ -16,6 +24,8 @@ const props = defineProps<{
   worldId: string | number
   savingOverlay: boolean
   saveError: string
+  // Non-error advisory (e.g. the image's real size could not be read).
+  sizeNotice?: string
   // GM Visibility Controls pass. `visibility` is the EFFECTIVE value
   // (this overlay's own override if it has one, else the map's own
   // visibility) -- computed by the parent, which also owns the override
@@ -29,10 +39,12 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'close'): void
-  (e: 'save'): void
-  (e: 'remove'): void
-  (e: 'set-visibility', value: 'world' | 'private'): void
+  close: []
+  save: []
+  remove: []
+  duplicate: []
+  'fit-to-map': []
+  'set-visibility': [value: 'world' | 'private']
 }>()
 
 const pickerOpen = ref(false)
@@ -72,7 +84,7 @@ function fileIdFrom(file: any) {
   )
 }
 
-function fileUrlFrom(file: any, fileId: string) {
+function fileUrlFrom(file: any) {
   return cleanText(
     file?.url ??
     file?.imageUrl ??
@@ -81,7 +93,7 @@ function fileUrlFrom(file: any, fileId: string) {
     file?.asset_url ??
     file?.data?.url ??
     ''
-  ) || (fileId ? `/api/assets/${fileId}` : '')
+  )
 }
 
 function fileTitleFrom(file: any, fileId: string) {
@@ -99,13 +111,18 @@ function selectImage(file: any) {
   if (!props.editingOverlay) return
 
   const nextFileId = fileIdFrom(file)
-  const nextImageUrl = fileUrlFrom(file, nextFileId)
+  const nextImageUrl = fileUrlFrom(file)
 
-  if (!nextFileId && !nextImageUrl) return
+  // Only a real media-gallery file id is accepted -- the overlay stores a
+  // file REFERENCE, never an arbitrary URL. `imageUrl` here is just the
+  // picker's own preview URL until the server hands back the gated one.
+  if (!nextFileId) return
 
   props.editingOverlay.imageFileId = nextFileId
   props.editingOverlay.imageUrl = nextImageUrl
-  if (!cleanText(props.editingOverlay.name)) {
+  // The untouched default name is replaced by the picked file's title, so
+  // several overlays stay tellable apart in the Layers panel.
+  if (!cleanText(props.editingOverlay.name) || cleanText(props.editingOverlay.name) === 'Image Overlay') {
     props.editingOverlay.name = fileTitleFrom(file, nextFileId) || 'Image Overlay'
   }
 }
@@ -119,6 +136,42 @@ function clearImage() {
 
 function removeOverlay() {
   emit('remove')
+}
+
+function currentRect(): OverlayRect | null {
+  const d = props.editingOverlay
+  if (!d) return null
+  return { x: Number(d.x) || 0, y: Number(d.y) || 0, width: Number(d.width) || 0, height: Number(d.height) || 0 }
+}
+
+function applyRect(rect: OverlayRect) {
+  const d = props.editingOverlay
+  if (!d) return
+  d.x = Math.round(rect.x * 100) / 100
+  d.y = Math.round(rect.y * 100) / 100
+  d.width = Math.round(rect.width * 100) / 100
+  d.height = Math.round(rect.height * 100) / 100
+}
+
+// Width/height edits keep the aspect ratio unless the author switched
+// "Keep aspect ratio" off.
+function onSizeInput(dimension: 'width' | 'height', event: Event) {
+  const rect = currentRect()
+  const value = Number((event.target as HTMLInputElement).value)
+  if (!rect || !Number.isFinite(value) || value <= 0) return
+  applyRect({ ...rect, ...resizeOverlayRect(rect, { [dimension]: value }, props.editingOverlay?.keepAspect !== false) })
+}
+
+function onPositionInput(axis: 'x' | 'y', event: Event) {
+  const rect = currentRect()
+  const value = Number((event.target as HTMLInputElement).value)
+  if (!rect || !Number.isFinite(value)) return
+  applyRect({ ...rect, [axis]: value })
+}
+
+function scaleBy(factor: number) {
+  const rect = currentRect()
+  if (rect) applyRect(scaleOverlayRectAboutCenter(rect, factor))
 }
 </script>
 
@@ -146,7 +199,7 @@ function removeOverlay() {
                   {{ cleanText(editingOverlay.objectId) ? 'Edit Overlay' : 'Create Overlay' }}
                 </h2>
                 <p class="mt-1 text-sm text-eldra-text-faint">
-                  Author one scene-owned overlay object for the current map.
+                  Each overlay is its own object: its own image, size, position and opacity.
                 </p>
               </div>
 
@@ -163,6 +216,9 @@ function removeOverlay() {
 
           <div class="flex-1 overflow-y-auto px-5 py-5">
             <div class="space-y-5">
+              <div v-if="sizeNotice" class="rounded-none border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100" role="status" data-testid="overlay-size-notice">
+                {{ sizeNotice }}
+              </div>
               <div v-if="saveError" class="rounded-none border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200">
                 {{ saveError }}
               </div>
@@ -257,8 +313,75 @@ function removeOverlay() {
                 </div>
               </div>
 
-              <div class="eldra-glass-section rounded-none px-4 py-2 text-xs text-eldra-text-faint">
-                The overlay uses the current map bounds and is toggled through the Image Overlays layer.
+              <div class="space-y-3">
+                <div class="flex items-center justify-between gap-3">
+                  <label class="block text-xs uppercase tracking-[0.25em] text-eldra-text-faint">Size &amp; Position</label>
+                  <label class="flex items-center gap-2 text-xs text-eldra-text-faint">
+                    <input v-model="editingOverlay.keepAspect" type="checkbox">
+                    Keep aspect ratio
+                  </label>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                  <label class="text-xs text-eldra-text-faint">
+                    Width
+                    <input
+                      :value="editingOverlay.width"
+                      type="number"
+                      min="8"
+                      step="1"
+                      class="eldra-input mt-1 w-full rounded-none px-3 py-2 text-sm"
+                      @change="onSizeInput('width', $event)"
+                    >
+                  </label>
+                  <label class="text-xs text-eldra-text-faint">
+                    Height
+                    <input
+                      :value="editingOverlay.height"
+                      type="number"
+                      min="8"
+                      step="1"
+                      class="eldra-input mt-1 w-full rounded-none px-3 py-2 text-sm"
+                      @change="onSizeInput('height', $event)"
+                    >
+                  </label>
+                  <label class="text-xs text-eldra-text-faint">
+                    X
+                    <input
+                      :value="editingOverlay.x"
+                      type="number"
+                      step="1"
+                      class="eldra-input mt-1 w-full rounded-none px-3 py-2 text-sm"
+                      @change="onPositionInput('x', $event)"
+                    >
+                  </label>
+                  <label class="text-xs text-eldra-text-faint">
+                    Y
+                    <input
+                      :value="editingOverlay.y"
+                      type="number"
+                      step="1"
+                      class="eldra-input mt-1 w-full rounded-none px-3 py-2 text-sm"
+                      @change="onPositionInput('y', $event)"
+                    >
+                  </label>
+                </div>
+
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" class="rounded-none border border-eldra-accent/24 bg-eldra-panel/72 px-3 py-1.5 text-xs font-semibold text-eldra-text-strong" @click="scaleBy(0.9)">
+                    Smaller
+                  </button>
+                  <button type="button" class="rounded-none border border-eldra-accent/24 bg-eldra-panel/72 px-3 py-1.5 text-xs font-semibold text-eldra-text-strong" @click="scaleBy(1.1)">
+                    Larger
+                  </button>
+                  <button type="button" class="rounded-none border border-eldra-accent/24 bg-eldra-panel/72 px-3 py-1.5 text-xs font-semibold text-eldra-text-strong" @click="emit('fit-to-map')">
+                    Fit to map
+                  </button>
+                </div>
+
+                <p class="text-xs leading-5 text-eldra-text-faint">
+                  To move this overlay, choose the Move tool, then drag it (or select it from the Layers panel first).
+                </p>
               </div>
 
               <div
@@ -306,6 +429,15 @@ function removeOverlay() {
                 @click="emit('close')"
               >
                 Cancel
+              </button>
+
+              <button
+                v-if="cleanText(editingOverlay.objectId)"
+                type="button"
+                class="rounded-none border border-eldra-accent/24 bg-eldra-panel/72 px-4 py-2.5 text-sm font-medium text-eldra-text-strong"
+                @click="emit('duplicate')"
+              >
+                Duplicate
               </button>
 
               <button

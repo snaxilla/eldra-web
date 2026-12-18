@@ -13,14 +13,26 @@
 import type { H3Event } from 'h3'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { requireMapReadAccessMock, isLayerReadableMock } = vi.hoisted(() => ({
+const { requireMapReadAccessMock, isLayerReadableMock, getMapImageFileIdMock, indexOverlayPlacementsMock } = vi.hoisted(() => ({
   requireMapReadAccessMock: vi.fn(),
-  isLayerReadableMock: vi.fn()
+  // The asset route's chain check (map -> resolved stack layer -> object key).
+  isLayerReadableMock: vi.fn(),
+  getMapImageFileIdMock: vi.fn(),
+  indexOverlayPlacementsMock: vi.fn()
 }))
 
 vi.mock('../../../../../../../../server/utils/map-visibility', () => ({
   requireMapReadAccess: requireMapReadAccessMock,
-  isLayerReadable: isLayerReadableMock
+  isOverlayArtworkReadable: isLayerReadableMock,
+  getMapImageFileId: getMapImageFileIdMock
+}))
+
+// The stack/overlay placement index has its own coverage; here it is the
+// seam that says which overlays exist on the map and which layer each
+// resolves to.
+vi.mock('../../../../../../../../server/utils/map-overlay-placement', () => ({
+  indexOverlayPlacements: indexOverlayPlacementsMock,
+  overlayFileId: (entry: { object: { properties?: { imageFileId?: string } } }) => String(entry.object.properties?.imageFileId || '')
 }))
 
 const { fetchPresetAssetMock } = vi.hoisted(() => ({
@@ -73,6 +85,12 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock)
   requireMapReadAccessMock.mockReset().mockResolvedValue({ id: 'map-1', visibility: 'world' })
   isLayerReadableMock.mockReset().mockReturnValue(true)
+  // The map's own background is the file under test unless a case says otherwise.
+  getMapImageFileIdMock.mockReset().mockResolvedValue('file-huge')
+  indexOverlayPlacementsMock.mockReset().mockResolvedValue({
+    overlays: [{ layerId: 'image-overlays', object: { objectId: 'layer-1', properties: { imageFileId: 'file-huge' } } }],
+    layerIdByObjectId: new Map([['layer-1', 'custom-layer-a']])
+  })
   fetchPresetAssetMock.mockReset()
   process.env.DIRECTUS_URL = 'https://directus.example.internal'
   process.env.DIRECTUS_TOKEN = 'test-service-token'
@@ -97,6 +115,42 @@ describe('GET /api/worlds/:id/maps/:mapId/asset/:fileId -- authorization always 
     const { event } = fakeEvent(IDS, { preset: 'card', layerId: 'layer-1' })
     await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
     expect(fetchPresetAssetMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('GET /api/worlds/:id/maps/:mapId/asset/:fileId -- the file must belong to the map and be readable through map -> layer -> object', () => {
+  it('a bare request for a file that is NOT this map\'s background is refused (no more "any file id via any readable map")', async () => {
+    getMapImageFileIdMock.mockResolvedValueOnce('some-other-file')
+    const { event } = fakeEvent(IDS)
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('an overlay key paired with a DIFFERENT file id is refused', async () => {
+    const { event } = fakeEvent({ ...IDS, fileId: 'file-secret' }, { layerId: 'layer-1' })
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('an overlay key that does not exist on this map is refused', async () => {
+    const { event } = fakeEvent(IDS, { layerId: 'ghost' })
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
+  })
+
+  it('asks the readability chain about the overlay\'s RESOLVED stack layer plus its own key', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true, status: 200, headers: { get: () => null }, body: 'bytes'
+    })
+    const { event } = fakeEvent(IDS, { layerId: 'layer-1' })
+    await handler(event)
+    expect(isLayerReadableMock).toHaveBeenCalledWith(null, expect.anything(), 'custom-layer-a', 'layer-1')
+  })
+
+  it('a refusal is marked no-store so revealing the layer later is not blocked by a cached 404', async () => {
+    isLayerReadableMock.mockReturnValueOnce(false)
+    const { event, setHeaders } = fakeEvent(IDS, { layerId: 'layer-1' })
+    await expect(handler(event)).rejects.toMatchObject({ statusCode: 404 })
+    expect(setHeaders['cache-control']).toBe('no-store')
   })
 })
 

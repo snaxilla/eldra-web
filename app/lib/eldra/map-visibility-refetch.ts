@@ -20,7 +20,7 @@
 // layer objects for a NEWLY active map on their own, so refetching here
 // too would just be a redundant second fetch for that case.
 export type MapVisibilityStreamReason = 'broadcast' | 'catch-up'
-export type MapVisibilityStreamScope = 'map' | 'layer-objects' | 'pins'
+export type MapVisibilityStreamScope = 'map' | 'layer-objects' | 'pins' | 'layer-stack'
 
 export type MapVisibilityRefetchPlan = {
   refreshLayerObjects: boolean
@@ -40,7 +40,10 @@ export function resolveMapVisibilityRefetchPlan(input: {
     // ANY scope while disconnected/backgrounded, so it always refreshes
     // both -- an ordinary broadcast only refreshes the one scope that
     // actually changed.
-    refreshLayerObjects: input.reason === 'catch-up' || input.scope === 'layer-objects',
-    refreshPins: input.reason === 'catch-up' || input.scope === 'pins'
+    // 'layer-stack' (layer list/order/membership) moves where pins and
+    // objects render, so it refreshes both; the page re-fetches the stack
+    // itself whenever either flag is set.
+    refreshLayerObjects: input.reason === 'catch-up' || input.scope === 'layer-objects' || input.scope === 'layer-stack',
+    refreshPins: input.reason === 'catch-up' || input.scope === 'pins' || input.scope === 'layer-stack'
   }
 }

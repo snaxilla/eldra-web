@@ -1,6 +1,7 @@
 import { getLayerObject, updateLayerObject } from '../../../../../../utils/scene-layer-objects'
 import { requireMapSceneWriteAccess } from '../../../../../../utils/map-visibility'
 import { validateAndNormalizeLabelObject } from '../../../../../../utils/map-label-validation'
+import { validateAndNormalizeOverlayObject } from '../../../../../../utils/map-overlay-validation'
 import { broadcastMapVisibilityChanged } from '../../../../../../utils/map-realtime-bridge'
 
 export default defineEventHandler(async (event) => {
@@ -36,6 +37,15 @@ export default defineEventHandler(async (event) => {
 
   if (candidate.objectType === 'label') {
     Object.assign(patch, validateAndNormalizeLabelObject(candidate))
+  }
+
+  // Overlays: validate the object AS IT WOULD EXIST (geometry + file + style
+  // together). A pure move/resize patch only carries geometry, but the
+  // merged candidate must still be a valid overlay; the stored fields the
+  // patch did not touch are re-normalized from the merge, never trusted.
+  if (candidate.objectType === 'image-overlay') {
+    const validated = validateAndNormalizeOverlayObject(candidate)
+    Object.assign(patch, validated)
   }
 
   const updated = await updateLayerObject(mapId, objectId, patch)

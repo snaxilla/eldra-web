@@ -41,7 +41,10 @@
 // (resolveMapVisibilityRefetchPlan) -- which deliberately skips refetching
 // when the active map just changed, since a map change already triggers
 // its own fetch -- incorrectly skip a catalog refresh too.
-export type MapVisibilityChangeScope = 'map' | 'layer-objects' | 'pins' | 'pin-settings'
+// 'layer-stack' = the authored layer list/order/membership/properties changed
+// (carries no layer names or ids -- clients refetch through the authorized
+// routes, exactly like every other scope).
+export type MapVisibilityChangeScope = 'map' | 'layer-objects' | 'pins' | 'pin-settings' | 'layer-stack'
 
 type MapRealtimeClient = {
   id: string

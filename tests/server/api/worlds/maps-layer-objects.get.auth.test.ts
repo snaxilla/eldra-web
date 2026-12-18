@@ -8,6 +8,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { H3Event } from 'h3'
 import type { Principal, WorldCapability } from '../../../../server/utils/authorization'
 
+// Stack storage is part of every layer read. These tests are about the
+// authorization rules, not storage, so a working in-memory store (a successful
+// read that finds no stack row => legacy default stack) stands in. Storage
+// FAILURE is covered by maps-layer-stack.failclosed.test.ts.
+import { __setMapLayerStackStoreForTesting, createInMemoryMapLayerStackStore } from '../../../../server/utils/map-layer-stack-atomic'
+beforeEach(() => { __setMapLayerStackStoreForTesting(createInMemoryMapLayerStackStore()) })
+
+
 const { directusServiceRequestMock } = vi.hoisted(() => ({
   directusServiceRequestMock: vi.fn()
 }))
@@ -99,7 +107,7 @@ describe('GET /api/worlds/:id/maps/:mapId/layer-objects -- authorization boundar
     // (not Owner/GM) never receives the raw layer_visibility override
     // map -- see this route's own comment on why.
     expect(result).toEqual({ objects: [], layerVisibility: null })
-    expect(listLayerObjectsMock).toHaveBeenCalledWith(MAP_ID, undefined)
+    expect(listLayerObjectsMock).toHaveBeenCalledWith(MAP_ID)
   })
 
   it('rewrites image-overlay artwork URLs with the OBJECT\'s own id, not the shared Scene-layer bucket id', async () => {
@@ -253,16 +261,15 @@ describe('GET /api/worlds/:id/maps/:mapId/layer-objects -- shared Text layer vis
     })
     mockHiddenLabelsLayer()
 
-    // The `?layerId=` query param only narrows listLayerObjects' own DB
-    // filter (which layer bucket to fetch rows for) -- it is not itself a
-    // security control, and explicitly requesting the hidden bucket must
-    // not surface anything the broader request above wouldn't.
+    // The `?layerId=` query param only narrows the RESOLVED layer the
+    // response is filtered to -- it is not itself a security control, and
+    // explicitly requesting the hidden layer must not surface anything the
+    // broader request above wouldn't.
     const scopedEvent = event(p, WORLD_ID)
     ;(scopedEvent as unknown as { context: { query: Record<string, string> } }).context.query = { layerId: 'labels' }
 
     const result = await handler(scopedEvent) as LayerObjectsGetResult
     expect(result.objects).toHaveLength(0)
-    expect(listLayerObjectsMock).toHaveBeenCalledWith(MAP_ID, 'labels')
   })
 
   it('Owner/GM retains access to the same hidden Text layer', async () => {

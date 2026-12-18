@@ -2,6 +2,12 @@ import { createLayerObject } from '../../../../../../utils/scene-layer-objects'
 import { requireMapSceneWriteAccess } from '../../../../../../utils/map-visibility'
 import { validateAndNormalizeLabelObject } from '../../../../../../utils/map-label-validation'
 import { broadcastMapVisibilityChanged } from '../../../../../../utils/map-realtime-bridge'
+import { validateAndNormalizeOverlayObject } from '../../../../../../utils/map-overlay-validation'
+import { appendObjectToLayer, assertCreatableIn, loadMapLayerStack } from '../../../../../../utils/map-layer-stack'
+import { buildStackViewer } from '../../../../../../utils/map-layer-stack-access'
+import { contentTypeForObjectType } from '../../../../../../utils/map-layer-stack-objects'
+import { deleteLayerObject } from '../../../../../../utils/scene-layer-objects'
+import { isDefaultLayerId } from '../../../../../../../app/lib/eldra/map-layer-stack'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -16,7 +22,7 @@ export default defineEventHandler(async (event) => {
   // with no check that `mapId` belongs to `worldId` at all (see
   // requireMapSceneWriteAccess's own header). Fixes that gap for every
   // object type this route accepts, not only Label.
-  await requireMapSceneWriteAccess(principal, worldId, mapId)
+  const mapInfo = await requireMapSceneWriteAccess(principal, worldId, mapId)
 
   const body = await readBody(event).catch(() => ({}))
   const layerId = String(body?.layerId || '').trim()
@@ -38,13 +44,37 @@ export default defineEventHandler(async (event) => {
     object = { ...object, ...validateAndNormalizeLabelObject(object) }
   }
 
+  if (object.objectType === 'image-overlay') {
+    object = { ...object, ...validateAndNormalizeOverlayObject(object) }
+  }
+
+  // The destination must be a real layer this principal can see, hold this
+  // content type, and be unlocked -- never silently redirected elsewhere. A
+  // never-edited map's legacy bucket ids resolve against the default stack.
+  const contentType = contentTypeForObjectType(object.objectType)
+  const stack = await loadMapLayerStack(mapId)
+  if (contentType) {
+    assertCreatableIn(stack, layerId, contentType, buildStackViewer(principal, mapInfo))
+  }
+
   const created = await createLayerObject(mapId, layerId, object)
 
-  // Text/Labels layer pass -- was previously missing entirely for every
-  // object type this route accepts: a create here never told any OTHER
-  // connected client to refetch, so Image Overlay/Road creates were only
-  // ever caught up on that client's own next reconnect/focus, never live.
-  broadcastMapVisibilityChanged(worldId, 'layer-objects')
+  // Name the object in its layer's ordered members (top of the layer). Needed
+  // once the map has an authored stack, or when targeting any non-legacy
+  // layer; a never-edited map keeps resolving through the legacy hint.
+  // All-or-nothing: if the layer vanished/changed meanwhile, the object this
+  // request just created is removed again rather than landing somewhere else.
+  if (contentType && (stack.persisted || !isDefaultLayerId(layerId))) {
+    try {
+      await appendObjectToLayer(mapId, { layerId, objectId: created.objectId, contentType })
+    } catch (error) {
+      await deleteLayerObject(mapId, created.objectId).catch(() => {})
+      throw error
+    }
+  }
 
-  return { object: created }
+  broadcastMapVisibilityChanged(worldId, 'layer-objects')
+  if (contentType && (stack.persisted || !isDefaultLayerId(layerId))) broadcastMapVisibilityChanged(worldId, 'layer-stack')
+
+  return { object: created, layerId }
 })

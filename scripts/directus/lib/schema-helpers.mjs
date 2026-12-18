@@ -41,6 +41,7 @@ const DATA_TYPES = {
   text: 'text',
   json: 'json',
   integer: 'integer',
+  float: 'double precision',
   boolean: 'boolean',
   timestamp: 'timestamp with time zone',
   uuid: 'uuid'
@@ -51,6 +52,7 @@ const INTERFACES = {
   text: 'input-multiline',
   json: 'input-code',
   integer: 'input',
+  float: 'input',
   boolean: 'boolean',
   timestamp: 'datetime',
   uuid: 'input'

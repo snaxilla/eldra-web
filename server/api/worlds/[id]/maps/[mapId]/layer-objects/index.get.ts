@@ -1,6 +1,9 @@
 import { isLayerReadable, requireMapReadAccess } from '../../../../../../utils/map-visibility'
 import { listLayerObjects } from '../../../../../../utils/scene-layer-objects'
 import { isWorldOwnerOrGM } from '../../../../../../utils/record-visibility'
+import { loadMapLayerStack } from '../../../../../../utils/map-layer-stack'
+import { contentTypeForObjectType } from '../../../../../../utils/map-layer-stack-objects'
+import { resolvePlacements } from '../../../../../../../app/lib/eldra/map-layer-stack'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -24,34 +27,44 @@ export default defineEventHandler(async (event) => {
   const mapInfo = await requireMapReadAccess(principal, mapId, worldId)
 
   const query = getQuery(event)
-  const layerId = query.layerId ? String(query.layerId) : undefined
+  const layerFilter = query.layerId ? String(query.layerId) : undefined
 
-  const objects = await listLayerObjects(mapId, layerId)
+  const stored = await listLayerObjects(mapId)
+
+  // AUTHORED LAYER STACK. Which layer an object belongs to -- and its order
+  // inside it -- comes from the map's layer stack (members), not from the
+  // `layer_id` column, which is only the creation-time hint (see
+  // app/lib/eldra/map-layer-stack.ts). A map that has never used the stack
+  // editor resolves exactly like before: the hint is the legacy bucket id.
+  // Access is then map -> layer -> object: BOTH the object's resolved layer
+  // and the object's own key must be readable. The layer check uses the
+  // RESOLVED layer so a hidden custom layer hides everything in it, and
+  // moving an object into/out of a layer changes what it inherits only
+  // through this one gate.
+  const stack = await loadMapLayerStack(mapId)
+  const placements = resolvePlacements(
+    stack.layers,
+    stored.flatMap((entry) => {
+      const contentType = contentTypeForObjectType(entry.object.objectType)
+      return contentType
+        ? [{ id: entry.object.objectId, contentType, hintLayerId: entry.layerId, createdAt: entry.object.createdAt || null }]
+        : []
+    })
+  )
+
+  const objects = stored
+    .map((entry) => {
+      const placed = placements.byObject.get(entry.object.objectId)
+      // Object types the stack does not model keep their stored layer id.
+      return { layerId: placed?.layerId ?? entry.layerId, order: placed?.index ?? 0, object: entry.object }
+    })
+    .filter((entry) => !layerFilter || entry.layerId === layerFilter)
 
   // GM Visibility Controls pass: per-OBJECT override, keyed by each
   // object's own `objectId` -- see map-visibility.ts's own header for why
-  // that distinction is load-bearing (keying on the bucket id alone could
-  // only ever hide or reveal every overlay/road/label together, never
-  // "an individual" one). A map/object combination with no override at
-  // all (every existing map today) passes every object through
+  // that distinction is load-bearing. A map/object combination with no
+  // override at all (every existing map today) passes every object through
   // unchanged, inheriting the map's own visibility.
-  //
-  // Text/Labels layer pass -- found while verifying the new 'labels'
-  // layer actually participates in shared layer-level visibility: this
-  // filter previously checked ONLY the per-object key above, never the
-  // shared Scene-layer BUCKET id ('image-overlays' | 'roads' | 'labels')
-  // every object of that type shares -- even though `layer_visibility` is
-  // a generic `Record<string, visibility>` that `layer-visibility.post.ts`
-  // already lets a GM set to ANY string key (including a bucket id, not
-  // only a real objectId), and `isLayerReadable` itself has never cared
-  // what its `layerId` argument means, only whether an entry exists for
-  // it. The data model and write route were already generic enough for a
-  // shared "hide this whole layer from Players" override -- this read
-  // side simply never consulted it. Fixed by ALSO checking the object's
-  // own `layerId` (the bucket it belongs to), ANDed with the existing
-  // per-object check -- closes this gap for every object type this route
-  // serves (image-overlay, road, label), not only Labels, since they all
-  // share this one filter.
   const readableObjects = objects.filter((entry) =>
     isLayerReadable(principal, mapInfo, entry.layerId) &&
     isLayerReadable(principal, mapInfo, entry.object.objectId)

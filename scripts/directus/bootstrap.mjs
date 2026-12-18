@@ -45,7 +45,8 @@ const SCRIPTS = [
   'create-password-reset-tokens-schema.mjs',
   'create-world-map-pin-settings-schema.mjs',
   'alter-map-pins-artwork-adjustment.mjs',
-  'create-campaigns-schema.mjs'
+  'create-campaigns-schema.mjs',
+  'create-map-layer-stack-schema.mjs'
 ]
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url))

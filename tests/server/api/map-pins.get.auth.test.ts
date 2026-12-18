@@ -6,6 +6,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { H3Event } from 'h3'
 import type { Principal, WorldCapability } from '../../../server/utils/authorization'
 
+// Stack storage is part of every layer read. These tests are about the
+// authorization rules, not storage, so a working in-memory store (a successful
+// read that finds no stack row => legacy default stack) stands in. Storage
+// FAILURE is covered by maps-layer-stack.failclosed.test.ts.
+import { __setMapLayerStackStoreForTesting, createInMemoryMapLayerStackStore } from '../../../server/utils/map-layer-stack-atomic'
+beforeEach(() => { __setMapLayerStackStoreForTesting(createInMemoryMapLayerStackStore()) })
+
+
 const { directusServiceRequestMock } = vi.hoisted(() => ({
   directusServiceRequestMock: vi.fn()
 }))

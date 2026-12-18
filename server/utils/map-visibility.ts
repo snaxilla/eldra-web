@@ -53,6 +53,7 @@ import type { Principal } from './authorization'
 import { requireCapability } from './authorization'
 import { directusServiceRequest } from './directus'
 import { checkFileUsage, withUsageScanAdmission } from './media-usage'
+import { indexOverlayPlacements } from './map-overlay-placement'
 import { isWorldOwnerOrGM, mayReadRecord } from './record-visibility'
 import { isAudienceMember, resolveAudience, type Audience } from '../../app/lib/eldra/audience'
 import { audienceFromMapPinDefault, audienceFromPinRow } from '../../app/lib/eldra/map-pin-audience'
@@ -222,6 +223,28 @@ export function isLayerReadable(
   return mayReadRecord(principal, { worldId: mapInfo.worldId, visibility })
 }
 
+export async function getMapImageFileId(mapId: string): Promise<string | null> {
+  const res: any = await directusServiceRequest(`/items/maps/${encodeURIComponent(mapId)}`, {
+    method: 'GET',
+    query: { fields: 'image_file' }
+  })
+  const value = res?.data?.image_file
+  const id = typeof value === 'string' ? value : value?.id
+  return id ? String(id) : null
+}
+
+// Would an ORDINARY Player (a world.read holder who is not Owner/GM)
+// receive content in this layer? Same classification record-visibility.ts's
+// mayReadRecord applies to a non-Owner/GM reader: only explicit
+// 'world'/'public' or legacy-empty qualifies; 'private' and unrecognized
+// values do not. Used by the layer stack to decide whether moving an object
+// between layers BROADENS who can receive it (a reveal).
+export function isLayerReadableByPlayers(mapInfo: MapVisibilityInfo, layerId: string): boolean {
+  const override = mapInfo.layerVisibility ? mapInfo.layerVisibility[layerId] : undefined
+  const visibility = override ?? mapInfo.visibility
+  return visibility == null || visibility === '' || visibility === 'world' || visibility === 'public'
+}
+
 // Player World Map pass: a pin's own visibility
 // (`map_pins.visibility` -- 'world' | 'private' | null, same model and
 // same legacy-empty-means-'world' default as every other visibility field
@@ -364,18 +387,52 @@ async function findPinOwnersByImageFile(fileId: string): Promise<Array<{ mapId: 
 // servable through the generic asset routes after the overlay meant to
 // be hidden was hidden.
 async function findOverlayOwnersByFile(fileId: string): Promise<Array<{ mapId: string; objectId: string }>> {
-  const res: any = await directusServiceRequest('/items/scene_layer_objects', {
-    method: 'GET',
-    query: { filter: { object_type: { _eq: 'image-overlay' } }, fields: 'map_id,object_id,properties', limit: 200 }
-  })
-  const rows = Array.isArray(res?.data) ? res.data : []
-  return rows
-    .filter((row: any) => {
+  // Overlays are no longer one-per-map, so this scan must not stop at the
+  // first page: a silently truncated list would mean an overlay holding the
+  // file is "not found" and its artwork treated as unowned (served to
+  // everyone). Page until a short page.
+  const PAGE = 500
+  const matches: Array<{ mapId: string; objectId: string }> = []
+
+  for (let page = 1; ; page++) {
+    const res: any = await directusServiceRequest('/items/scene_layer_objects', {
+      method: 'GET',
+      query: {
+        filter: { object_type: { _eq: 'image-overlay' } },
+        fields: 'map_id,object_id,properties',
+        sort: 'id',
+        limit: PAGE,
+        page
+      }
+    })
+    const rows = Array.isArray(res?.data) ? res.data : []
+
+    for (const row of rows) {
       const props = row?.properties
       const candidate = props?.imageFileId || props?.fileId
-      return candidate != null && String(candidate) === String(fileId)
-    })
-    .map((row: any) => ({ mapId: String(row.map_id), objectId: String(row.object_id) }))
+      if (candidate != null && String(candidate) === String(fileId)) {
+        matches.push({ mapId: String(row.map_id), objectId: String(row.object_id) })
+      }
+    }
+
+    if (rows.length < PAGE) break
+  }
+
+  return matches
+}
+
+// May this viewer receive THIS overlay object's artwork? Same chain the
+// object list route applies: map (checked by the caller) -> the layer the
+// overlay RESOLVES to in the authored stack -> the object's own key. The old
+// check consulted only the object's own key, so hiding a whole layer never
+// stopped its artwork being served through the generic asset routes.
+export function isOverlayArtworkReadable(
+  principal: Principal | null,
+  mapInfo: MapVisibilityInfo,
+  layerId: string,
+  objectId: string
+): boolean {
+  return isLayerReadable(principal, mapInfo, layerId) && isLayerReadable(principal, mapInfo, objectId)
 }
 
 // Custom Marker Artwork pass -- a Marker Style's artwork is referenced
@@ -471,11 +528,18 @@ export async function classifyMapOwnedAsset(
     if (mayReadRecord(principal, { worldId: String(row.world), visibility: row.visibility })) return visible
   }
 
+  const placementCache = new Map<string, Awaited<ReturnType<typeof indexOverlayPlacements>>>()
+
   for (const owner of overlayOwners) {
     const mapInfo = await loadMapVisibilityInfo(owner.mapId)
     if (!mapInfo) continue
     worldIds.add(mapInfo.worldId)
-    if (isLayerReadable(principal, mapInfo, owner.objectId)) return visible
+    const placements = placementCache.get(owner.mapId) ?? await indexOverlayPlacements(owner.mapId)
+    placementCache.set(owner.mapId, placements)
+    const layerId = placements.layerIdByObjectId.get(owner.objectId)
+    // An overlay that no longer resolves anywhere (deleted mid-request, or
+    // its map has no layer for the type) cannot prove a readable use.
+    if (layerId && isOverlayArtworkReadable(principal, mapInfo, layerId, owner.objectId)) return visible
   }
 
   // A pin on a map this principal CAN read is a readable reference to

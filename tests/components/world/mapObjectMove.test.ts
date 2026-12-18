@@ -15,6 +15,7 @@ import {
   hasRemotePolylineChanged,
   resolveHitDecision,
   sortCandidatesByDistance,
+  sortCandidatesByStackOrder,
   translatePosition,
   translatePositions,
   type MoveCandidate
@@ -244,5 +245,54 @@ describe('sortCandidatesByDistance', () => {
     const sorted = sortCandidatesByDistance(input)
     expect(sorted.map((c) => c.objectId)).toEqual(['near', 'far'])
     expect(input.map((c) => c.objectId)).toEqual(['far', 'near'])
+  })
+})
+
+describe('sortCandidatesByStackOrder -- the chooser follows the real rendered stack', () => {
+  it('lists the topmost-rendered object first, regardless of distance or kind', () => {
+    const near = { kind: 'pin' as const, objectId: 'p', label: 'P', distancePx: 1, stackRank: 1 }
+    const far = { kind: 'overlay' as const, objectId: 'o', label: 'O', distancePx: 30, stackRank: 4 }
+    const mid = { kind: 'road' as const, objectId: 'r', label: 'R', distancePx: 10, stackRank: 2 }
+    expect(sortCandidatesByStackOrder([near, far, mid]).map((c) => c.objectId)).toEqual(['o', 'r', 'p'])
+  })
+
+  it('same rank (same layer) falls back to nearest-first; rank-less candidates sort last', () => {
+    const a = { kind: 'pin' as const, objectId: 'a', label: 'A', distancePx: 9, stackRank: 2 }
+    const b = { kind: 'pin' as const, objectId: 'b', label: 'B', distancePx: 3, stackRank: 2 }
+    const c = { kind: 'pin' as const, objectId: 'c', label: 'C', distancePx: 1 }
+    expect(sortCandidatesByStackOrder([c, a, b]).map((x) => x.objectId)).toEqual(['b', 'a', 'c'])
+  })
+
+  it('an ambiguous decision is ordered by stack, not distance', () => {
+    const low = { kind: 'pin' as const, objectId: 'low', label: 'L', distancePx: 1, stackRank: 0 }
+    const high = { kind: 'label' as const, objectId: 'high', label: 'H', distancePx: 20, stackRank: 3 }
+    const result = resolveHitDecision([low, high], null)
+    expect(result.decision).toBe('ambiguous')
+    if (result.decision === 'ambiguous') expect(result.candidates[0]!.objectId).toBe('high')
+  })
+})
+
+describe('resolveHitDecision -- a selected overlay under other objects', () => {
+  const overlay = { kind: 'overlay' as const, objectId: 'ov', label: 'Fog', distancePx: 0, stackRank: 4 }
+  const road = { kind: 'road' as const, objectId: 'r', label: 'Road', distancePx: 2, stackRank: 1 }
+  const label = { kind: 'label' as const, objectId: 'l', label: 'Label', distancePx: 3, stackRank: 2 }
+  const pin = { kind: 'pin' as const, objectId: 'p', label: 'Pin', distancePx: 4, stackRank: 3 }
+
+  it('the selected overlay stays the drag target with a road, label and pin also under the pointer', () => {
+    const result = resolveHitDecision([road, label, pin, overlay], { kind: 'overlay', objectId: 'ov' })
+    expect(result).toMatchObject({ decision: 'preferred', candidate: { objectId: 'ov' } })
+  })
+
+  it('choosing an underlying object (selection becomes it) makes THAT object the drag target', () => {
+    for (const chosen of [road, label, pin]) {
+      const result = resolveHitDecision([road, label, pin, overlay], { kind: chosen.kind, objectId: chosen.objectId })
+      expect(result).toMatchObject({ decision: 'preferred', candidate: { objectId: chosen.objectId } })
+    }
+  })
+
+  it('with nothing selected the chooser lists the overlay topmost-first', () => {
+    const result = resolveHitDecision([road, label, pin, overlay], null)
+    expect(result.decision).toBe('ambiguous')
+    if (result.decision === 'ambiguous') expect(result.candidates.map((c) => c.objectId)).toEqual(['ov', 'p', 'l', 'r'])
   })
 })

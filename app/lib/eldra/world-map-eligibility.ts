@@ -35,3 +35,12 @@ export function canManageMapVisibility(capabilities: unknown): boolean {
 export function canManageMapPinSettings(capabilities: unknown): boolean {
   return Array.isArray(capabilities) && capabilities.includes('world.settings.edit')
 }
+
+// Layer stack authoring (create/rename/reorder/lock/opacity/move/delete
+// layers). Mirrors the server gate on every layer-stack route
+// (requireMapSceneWriteAccess -> `world.scene.edit`). Pins additionally need
+// `world.map.edit` server-side, which the server enforces per request; this
+// only decides whether the editing controls are shown at all.
+export function canEditMapScene(capabilities: unknown): boolean {
+  return Array.isArray(capabilities) && capabilities.includes('world.scene.edit')
+}

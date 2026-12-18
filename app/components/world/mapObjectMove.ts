@@ -40,7 +40,7 @@
 // of this code; only noticed and recovered from on the client, after the
 // fact.
 
-export type MovableObjectKind = 'pin' | 'label' | 'road'
+export type MovableObjectKind = 'pin' | 'label' | 'road' | 'overlay'
 
 export type MapPoint = { x: number; y: number }
 
@@ -140,12 +140,27 @@ export type MoveCandidate = {
   objectId: string
   label: string
   distancePx: number
+  // Layer stack: the object's actual rendered stacking rank (higher = drawn
+  // on top). When present on every candidate the overlap chooser lists them
+  // topmost-first -- the order the user SEES -- instead of nearest-first.
+  stackRank?: number
 }
 
 // Sorted nearest-first -- callers (the overlap chooser) show candidates in
 // the order a user would naturally expect ("closest match first").
 export function sortCandidatesByDistance(candidates: MoveCandidate[]): MoveCandidate[] {
   return [...candidates].sort((a, b) => a.distancePx - b.distancePx)
+}
+
+// Topmost-rendered first (real stack order across every object type), ties
+// and rank-less candidates falling back to nearest-first.
+export function sortCandidatesByStackOrder(candidates: MoveCandidate[]): MoveCandidate[] {
+  return [...candidates].sort((a, b) => {
+    const rankA = a.stackRank ?? -1
+    const rankB = b.stackRank ?? -1
+    if (rankA !== rankB) return rankB - rankA
+    return a.distancePx - b.distancePx
+  })
 }
 
 export type HitDecision =
@@ -180,7 +195,7 @@ export function resolveHitDecision(
     if (preferred) return { decision: 'preferred', candidate: preferred }
   }
 
-  return { decision: 'ambiguous', candidates: sortCandidatesByDistance(candidates) }
+  return { decision: 'ambiguous', candidates: sortCandidatesByStackOrder(candidates) }
 }
 
 // Mid-drag remote-conflict detection (pure comparison half; see

@@ -70,6 +70,28 @@
 //    with a true per-glyph outline (-webkit-text-stroke + paint-order),
 //    which has no radius-dependent breakdown at any width.
 //
+// 4. Saved Labels could not be re-selected after placement: makeLabelHtml's
+//    rendered content div set `pointer-events: none` UNCONDITIONALLY. The
+//    Leaflet marker wrapping it was correctly gated on the `interactive`
+//    option (see WorldMapLeaflet.client.vue's renderLabels -- `interactive:
+//    props.labelInteractive !== false`, and the `marker.on('click', ...)`
+//    handler attached only in that same case), which does add Leaflet's own
+//    `leaflet-interactive` class (CSS `pointer-events: auto`) to the marker's
+//    icon container -- but that class lives on the OUTER container, while
+//    the actual visible, clickable-looking text is an inline-styled child
+//    div inside the divIcon's `html`. An element's own `pointer-events: none`
+//    is not overridden by an ancestor's `auto`; it unconditionally removes
+//    that element (and its children) from hit-testing. Since the marker's
+//    own icon container is sized `iconSize: [0, 0]` (the content's visible
+//    box comes entirely from the absolutely-positioned child, by design --
+//    see makeLabelHtml's own comment on why), there was no painted area left
+//    for a click to land on at all: the child refused every click via CSS,
+//    and the zero-size ancestor had no area of its own to catch one either.
+//    Fixed by threading the SAME `interactive` boolean the caller already
+//    uses to gate the Leaflet marker into makeLabelHtml, so the rendered
+//    content's own `pointer-events` can never drift out of sync with
+//    whether the marker itself is interactive.
+//
 // Authored units (MAP_LABEL_FONT_SIZE_MIN/MAX/DEFAULT etc., in
 // app/lib/eldra/map-label.ts) are UNCHANGED by this fix and remain
 // "sensibly calibrated" for the untiled convention specifically: zoom 0
@@ -179,7 +201,7 @@ export function resolveLabelRenderMetrics(style: MapLabelStyle, scaleFactor: num
   }
 }
 
-export function makeLabelHtml(labelObject: LayerObject, selected: boolean, scaleFactor: number): string {
+export function makeLabelHtml(labelObject: LayerObject, selected: boolean, scaleFactor: number, interactive: boolean): string {
   const style = normalizeMapLabelStyle(labelObject.style)
   const text = String(labelObject.properties?.text || '')
   const { fontSizePx, letterSpacingPx, haloWidthPx } = resolveLabelRenderMetrics(style, scaleFactor)
@@ -196,7 +218,11 @@ export function makeLabelHtml(labelObject: LayerObject, selected: boolean, scale
     labelHaloStyle(style.haloColor, haloWidthPx),
     'white-space: pre',
     'line-height: 1.25',
-    'pointer-events: none',
+    // Must track the SAME `interactive` flag the caller uses to gate the
+    // Leaflet marker itself -- see this module's header, defect #4. A
+    // hardcoded 'none' here silently defeats the marker's own interactive
+    // click handler regardless of mode.
+    interactive ? 'pointer-events: auto; cursor: pointer' : 'pointer-events: none',
     'user-select: none',
   ].filter(Boolean).join('; ')
 

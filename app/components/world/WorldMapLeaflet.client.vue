@@ -1042,11 +1042,17 @@ function renderLabels() {
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue
 
     const selected = String(labelObject.objectId) === String(props.selectedLabelId || '')
+    // Single source of truth for interactivity, passed to BOTH the Leaflet
+    // marker option below AND into the rendered content's own pointer-events
+    // (see mapLabelRender.ts's header, defect #4) -- the two must never be
+    // computed independently again, since that divergence is exactly what
+    // made saved Labels unselectable after placement.
+    const interactive = props.labelInteractive !== false
 
     const marker = L.marker(mapPointFor({ x, y }), {
       icon: L.divIcon({
         className: 'eldra-leaflet-label',
-        html: makeLabelHtml(labelObject, selected, scaleFactor),
+        html: makeLabelHtml(labelObject, selected, scaleFactor, interactive),
         iconSize: [0, 0],
         iconAnchor: [0, 0],
       }),
@@ -1054,10 +1060,10 @@ function renderLabels() {
       // never intercepts ordinary map panning/clicks for a viewer who
       // cannot edit it -- same posture Image Overlays already use
       // (`interactive: false` in renderImageOverlays).
-      interactive: props.labelInteractive !== false,
+      interactive,
     })
 
-    if (props.labelInteractive !== false) {
+    if (interactive) {
       marker.on('click', (e: LeafletMouseEventLike) => {
         e.originalEvent?.stopPropagation()
         emit('select-label', String(labelObject.objectId))

@@ -204,7 +204,7 @@ describe('labelHaloStyle -- the broken-halo fix', () => {
 describe('makeLabelHtml -- end-to-end rendered markup', () => {
   it('renders the authored font size scaled by the given factor, with the fill color, alignment, and font family intact', () => {
     const label = labelObjectWith({ style: { fontSize: 24, color: '#f5e7bd', align: 'center', fontFamily: 'display' } })
-    const html = makeLabelHtml(label, false, 2)
+    const html = makeLabelHtml(label, false, 2, true)
     expect(html).toContain('font-size: 48px')
     expect(html).toContain('color: #f5e7bd')
     expect(html).toContain('text-align: center')
@@ -213,14 +213,14 @@ describe('makeLabelHtml -- end-to-end rendered markup', () => {
 
   it('preserves multiline layout -- each \\n becomes exactly one <br>, content escaped', () => {
     const label = labelObjectWith({ text: 'Kreshpa\nCapital of the Vale' })
-    const html = makeLabelHtml(label, false, 1)
+    const html = makeLabelHtml(label, false, 1, true)
     expect(html).toContain('Kreshpa<br>Capital of the Vale')
     expect(html).toContain('white-space: pre')
   })
 
   it('never interprets authored text as markup -- escaped before interpolation', () => {
     const label = labelObjectWith({ text: '<b>bold</b> & "quoted"' })
-    const html = makeLabelHtml(label, false, 1)
+    const html = makeLabelHtml(label, false, 1, true)
     expect(html).not.toContain('<b>bold</b>')
     expect(html).toContain('&lt;b&gt;bold&lt;/b&gt;')
     expect(html).toContain('&amp;')
@@ -229,29 +229,29 @@ describe('makeLabelHtml -- end-to-end rendered markup', () => {
 
   it('preserves rotation as a pure CSS transform, independent of scale factor', () => {
     const label = labelObjectWith({ style: { rotation: 45 } })
-    const html = makeLabelHtml(label, false, 1.5)
+    const html = makeLabelHtml(label, false, 1.5, true)
     expect(html).toContain('rotate(45deg)')
     expect(html).toContain('translate(-50%, -50%)')
   })
 
   it('includes the halo as a text-stroke, scaled by the SAME factor as font size, when a halo color is set', () => {
     const label = labelObjectWith({ style: { fontSize: 10, haloColor: '#09111a', haloWidth: 4 } })
-    const html = makeLabelHtml(label, false, 2)
+    const html = makeLabelHtml(label, false, 2, true)
     expect(html).toContain('font-size: 20px')
     expect(html).toContain('-webkit-text-stroke: 8px #09111a')
   })
 
   it('omits the halo declaration entirely when the halo is explicitly turned off', () => {
     const label = labelObjectWith({ style: { haloColor: null } })
-    const html = makeLabelHtml(label, false, 1)
+    const html = makeLabelHtml(label, false, 1, true)
     expect(html).not.toContain('-webkit-text-stroke')
     expect(html).not.toContain('text-shadow')
   })
 
   it('adds a selection outline only when selected', () => {
     const label = labelObjectWith({})
-    expect(makeLabelHtml(label, true, 1)).toContain('outline: 1px dashed')
-    expect(makeLabelHtml(label, false, 1)).not.toContain('outline: 1px dashed')
+    expect(makeLabelHtml(label, true, 1, true)).toContain('outline: 1px dashed')
+    expect(makeLabelHtml(label, false, 1, true)).not.toContain('outline: 1px dashed')
   })
 
   it('draft preview and saved labels are rendered by this SAME function -- no separate preview path to drift out of sync', () => {
@@ -265,7 +265,48 @@ describe('makeLabelHtml -- end-to-end rendered markup', () => {
     // draft or a persisted object.
     const draftShaped = labelObjectWith({ text: 'Preview', style: { fontSize: 30 } })
     const persistedShaped = labelObjectWith({ text: 'Preview', style: { fontSize: 30 } })
-    expect(makeLabelHtml(draftShaped, false, 1.3)).toBe(makeLabelHtml(persistedShaped, false, 1.3))
+    expect(makeLabelHtml(draftShaped, false, 1.3, true)).toBe(makeLabelHtml(persistedShaped, false, 1.3, true))
+  })
+
+  describe('pointer-events -- the saved-Label selection regression', () => {
+    // THE demonstrated defect: makeLabelHtml used to hardcode
+    // `pointer-events: none` on its rendered content UNCONDITIONALLY, no
+    // matter what the caller passed for interactivity. WorldMapLeaflet's
+    // renderLabels() correctly gates the Leaflet MARKER's own `interactive`
+    // option on `props.labelInteractive !== false`, but that marker-level
+    // gating was defeated by this inner div's own pointer-events, which an
+    // ancestor's `auto` cannot override -- a real browser's hit-testing
+    // skips any element (and its children) that declares `pointer-events:
+    // none` itself, leaving nothing for a click on a Label's visible text to
+    // land on (the Leaflet-created marker icon container is sized
+    // `iconSize: [0, 0]`, so it has no painted area of its own either). This
+    // is why clicking a saved Label with Select active never reached
+    // `select-label`/selectLabel()/the editor, in every mode, not only after
+    // a save. Run against the PRE-fix code (`makeLabelHtml` without the
+    // `interactive` parameter, always emitting 'pointer-events: none'),
+    // these two assertions are exactly the ones that would have failed.
+    it('is "auto" (clickable) when the caller says this render is interactive', () => {
+      const html = makeLabelHtml(labelObjectWith({}), false, 1, true)
+      expect(html).toContain('pointer-events: auto')
+      expect(html).not.toContain('pointer-events: none')
+    })
+
+    it('is "none" (click-through, Play mode / unauthorized viewers) when the caller says it is not interactive', () => {
+      const html = makeLabelHtml(labelObjectWith({}), false, 1, false)
+      expect(html).toContain('pointer-events: none')
+      expect(html).not.toContain('pointer-events: auto')
+    })
+
+    it('never emits BOTH declarations regardless of selection/scale factor -- interactivity is the only thing deciding it', () => {
+      for (const selected of [true, false]) {
+        for (const scaleFactor of [0.2, 1, 7]) {
+          const interactiveHtml = makeLabelHtml(labelObjectWith({}), selected, scaleFactor, true)
+          const nonInteractiveHtml = makeLabelHtml(labelObjectWith({}), selected, scaleFactor, false)
+          expect(interactiveHtml).toContain('pointer-events: auto')
+          expect(nonInteractiveHtml).toContain('pointer-events: none')
+        }
+      }
+    })
   })
 })
 

@@ -15,7 +15,6 @@ import {
 // (which are all already past it) -- same reasoning as this file's own
 // header comment just above: a genuinely NEW import should not add to the
 // pre-existing "imports after definePageMeta" debt count.
-import AdminMapPinSettingsPanel from '~/components/admin/AdminMapPinSettingsPanel.vue'
 import {
   DEFAULT_MAP_PIN_SETTINGS,
   resolveMapPinColorHex,
@@ -266,20 +265,13 @@ await loadMapPinSettings()
 
 const effectiveMapPinSettings = computed(() => mapPinSettings.value ?? DEFAULT_MAP_PIN_SETTINGS)
 
-// Owner/GM only (world.settings.edit) -- gates both the "Add Type…"
-// affordance inside MapPinEditor and the standalone "Pin Settings" Build
-// Tool entry point below.
+// Owner/GM only (world.settings.edit) -- gates the "Add Type…" affordance
+// inside MapPinEditor. The full Pin Settings configuration (Pin Types, Marker
+// Styles, color palette) is managed in Game Admin -> Map Pins, not from the
+// map toolbar; this page re-reads the catalog on mount and on the realtime
+// 'pin-settings' scope (see the visibility stream handler), so edits made
+// there show up here without extra wiring.
 const canManagePinSettings = computed(() => canManageMapPinSettings(world.value?.capabilities))
-const showPinSettingsPanel = ref(false)
-
-// AdminMapPinSettingsPanel.vue is self-contained (its own fetch/save), so
-// this page's own mapPinSettings ref -- which visiblePins/iconLabel/
-// pinTypeLabel all read from -- would otherwise go stale behind the
-// modal. Refetching on close means the GM's own already-open map picks up
-// every edit the moment they're done, with no manual page refresh.
-watch(showPinSettingsPanel, (open) => {
-  if (!open) void loadMapPinSettings()
-})
 
 const addingPinType = ref(false)
 const addPinTypeError = ref('')
@@ -1845,12 +1837,26 @@ function onReorderObject(payload: { objectId: string; contentType: LayerContentT
 
 // Selecting through a panel row works even when the object is covered on the
 // map; the object then moves with the Move tool like any other selection.
+//
+// Every object-row click also asks the renderer to bring the object into view
+// (a fresh request each time, so clicking the already-selected row refocuses
+// it). Layer-container rows never come through here.
+const focusRequest = ref<{ kind: 'pin' | 'label' | 'road' | 'overlay'; objectId: string; nonce: number } | null>(null)
+let focusNonce = 0
+const FOCUS_KIND_BY_CONTENT_TYPE: Record<LayerContentType, 'pin' | 'label' | 'road' | 'overlay'> = {
+  pins: 'pin',
+  labels: 'label',
+  roads: 'road',
+  'image-overlays': 'overlay'
+}
+
 function onSelectStackObject(payload: { layerId: string; contentType: LayerContentType; objectId: string }) {
   if (mode.value !== 'build') {
     // Play mode: rows only highlight nothing -- selection is an authoring act.
     return
   }
   if (activeBuildTool.value !== 'select' && activeBuildTool.value !== 'move') setActiveBuildTool('select')
+  focusRequest.value = { kind: FOCUS_KIND_BY_CONTENT_TYPE[payload.contentType], objectId: payload.objectId, nonce: ++focusNonce }
 
   if (payload.contentType === 'pins') {
     selectedOverlayId.value = null
@@ -2817,6 +2823,7 @@ watch(pendingSearchSelection, async (selection) => {
         :move-mode="mode === 'build' && activeBuildTool === 'move'"
         :label-interactive="mode === 'build'"
         :viewport-insets="mapViewportInsets"
+        :focus-request="focusRequest"
         @select-pin="selectPin"
         @select-road="selectRoad"
         @select-label="selectLabel"
@@ -2981,25 +2988,6 @@ watch(pendingSearchSelection, async (selection) => {
         />
         <span>Add Overlay</span>
       </button>
-
-      <!-- Map Pin Configuration pass -- the GM-reachable entry point to
-           AdminMapPinSettingsPanel.vue called out in CLAUDE.md's Game
-           Admin section: reachable here without platform-admin status,
-           since /worlds/:id/admin is gated by a platform-admin
-           middleware a World GM may not satisfy. Owner/GM only
-           (world.settings.edit). -->
-      <button
-        v-if="mode === 'build' && canManagePinSettings"
-        type="button"
-        class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        @click="showPinSettingsPanel = true"
-      >
-        <UIcon
-          name="i-lucide-map-pin"
-          class="eldra-map-control-icon h-4 w-4"
-        />
-        <span>Pin Settings</span>
-      </button>
     </div>
 
 
@@ -3113,18 +3101,6 @@ watch(pendingSearchSelection, async (selection) => {
       @choose="chooseOverlapCandidate"
       @close="closeOverlapChooser"
     />
-
-    <UModal
-      v-if="canManagePinSettings"
-      v-model:open="showPinSettingsPanel"
-      title="Map Pin Settings"
-      description="Manage this World's Pin Types, Marker Styles, and pin color palette."
-      :ui="{ content: 'max-w-3xl' }"
-    >
-      <template #body>
-        <AdminMapPinSettingsPanel :world-id="worldId" />
-      </template>
-    </UModal>
 
   </div>
 </template>

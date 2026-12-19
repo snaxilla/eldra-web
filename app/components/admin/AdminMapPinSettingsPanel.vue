@@ -6,13 +6,20 @@
 // shape for a `world.settings.edit`-gated panel -- the closest existing
 // precedent, same capability, same World-scoped settings model.
 //
-// Mounted from TWO places: this Game Admin section (platform-admin
-// reachable, gated by middleware/admin.ts) AND a standalone "Pin Settings"
-// entry point in the World Map page's Build Tool palette (GM-reachable
-// without platform-admin status -- see worlds/[id]/index.vue's own
-// canManagePinSettings). Both mounts are this exact component; neither
-// duplicates its logic.
+// Mounted from ONE place: Game Admin -> Map Pins (reachable for platform
+// admins, gated by middleware/admin.ts; the server routes themselves stay
+// gated on the World capability `world.settings.edit`). It used to ALSO be
+// mounted from a "Pin Settings" button in the World Map's Build toolbar;
+// that entry was removed so the map toolbar carries only authoring tools --
+// the configuration did not change, only where it is reached from.
 //
+// KNOWN LIMITATION (for the Eldra 2.1 permissions work): because Game Admin
+// is behind the platform-admin `admin` middleware, a World Owner/GM who is
+// NOT a platform admin has no UI path to this panel any more, although the
+// server routes would authorize them (`world.settings.edit`). They keep
+// "+ Add Type…" inside the pin editor. Deliberately not changed here; fixing
+// it is an access-model decision (World-scoped admin reach), not a toolbar one.
+
 // Each list operation (add/rename/reorder/retire) PATCHes the full
 // resulting list immediately -- there is no separate "unsaved changes"
 // draft state to lose, matching the per-click-immediate-save pattern this

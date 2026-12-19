@@ -3,6 +3,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import 'leaflet/dist/leaflet.css'
 import type { LayerObject, SceneLayer, SceneModel } from '~/lib/eldra/scene'
 import { computeCoverZoom, computeZoomFraction, pinReferenceZoom, shouldRefitOnResize } from './worldMapViewport'
+import {
+  extentFocusZoom,
+  focusBoundsPaddingPx,
+  pointFocusZoom,
+  resolveObscuredInsets,
+  workspaceShiftPx,
+  type FocusInsets
+} from './mapObjectFocus'
 import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
 import type { MapPinArtworkAdjustment } from '~/lib/eldra/map-pin-styles'
@@ -291,6 +299,11 @@ const props = defineProps<{
   // a panel, and (b) center the initial view in the visible area. Never
   // affects map coordinates, emitted coords, or scene data.
   viewportInsets?: { left?: number; right?: number } | null
+  // "Bring this object into view" -- set by the page when a Layers panel
+  // object row is clicked. A NEW object (fresh `nonce`) per click, so
+  // clicking the already-selected row refocuses it. View-only: never
+  // alters selection, scene data or coordinates.
+  focusRequest?: { kind: 'pin' | 'label' | 'road' | 'overlay'; objectId: string; nonce: number } | null
 }>()
 
 // Named-tuple defineEmits syntax (this repo's own established convention --
@@ -574,11 +587,11 @@ function resolvePinPosition(pinId: string): { x: number; y: number } | null {
   return { x: Number(pin.x), y: Number(pin.y) }
 }
 
+// Pins use the same stored-coordinate -> map-position conversion as every
+// other object (mapPointFor): one function, so the marker a pin is drawn at
+// and any camera movement toward it can never disagree.
 function pinToLatLng(pin: Pin) {
-  const scale = mapCoordinateScale()
-  const lat = usingTiles() ? -(pin.y / scale) : pin.y
-  const lng = usingTiles() ? pin.x / scale : pin.x
-  return L.latLng(lat, lng)
+  return mapPointFor({ x: Number(pin.x), y: Number(pin.y) })
 }
 
 // Resolves any Road coordinate entry -- plain { x, y }, a Transportation
@@ -818,7 +831,14 @@ async function ensureMap() {
     renderLabels()
     // Inset padding is constant in screen pixels, so its size in map
     // units changes with zoom.
-    if (hasViewportInsets()) applyMaxBounds()
+    if (hasViewportInsets() || focusPaddingOverride) applyMaxBounds()
+  })
+
+  // The user taking over (dragging, or any zoom after the focus move has
+  // settled) ends the focus-only edge padding.
+  map.on('dragstart zoomstart', () => {
+    if (Date.now() < focusPaddingSettleUntil) return
+    focusPaddingOverride = null
   })
 
   // Viewport Fit / Resize fix -- the ONE place a genuine user view change
@@ -1726,11 +1746,7 @@ function renderPins() {
   ensureStackPanes()
 
   for (const pin of resolvedPins.value || []) {
-    const scale = mapCoordinateScale()
-    const lat = usingTiles() ? -(pin.y / scale) : pin.y
-    const lng = usingTiles() ? pin.x / scale : pin.x
-
-    const marker = L.marker(L.latLng(lat, lng), {
+    const marker = L.marker(pinToLatLng(pin), {
       pane: paneFor(pin.layerId),
       zIndexOffset: (pin.orderInLayer ?? 0) * WITHIN_LAYER_Z_STEP,
       icon: L.divIcon({
@@ -1872,14 +1888,27 @@ function hasViewportInsets() {
 // currentBounds, widened horizontally by the viewport insets converted to
 // map units at the current zoom (CRS.Simple: 1 unit = 2^zoom px). With no
 // insets this is exactly currentBounds, as before.
-function insetMaxBounds(zoom?: number) {
-  if (!map || !currentBounds || !hasViewportInsets()) return currentBounds
+// Edge padding of the most recent object focus. maxBounds is re-padded on
+// every zoomend (padding is constant in screen pixels, so its size in map
+// units changes with zoom); without remembering this, the re-pad right after
+// a focus that changed zoom would swap the focus padding for the ordinary
+// insets and clamp the freshly focused view back toward the map edge. It is
+// dropped as soon as the user takes over (see the dragstart/zoomstart
+// listener in ensureMap), so ordinary behavior resumes.
+let focusPaddingOverride: FocusInsets | null = null
+let focusPaddingSettleUntil = 0
+
+function insetMaxBounds(zoom?: number, insets?: FocusInsets) {
+  const explicit = insets ?? focusPaddingOverride
+  const left = explicit ? explicit.left : viewportInset('left')
+  const right = explicit ? explicit.right : viewportInset('right')
+  if (!map || !currentBounds || (!explicit && !hasViewportInsets())) return currentBounds
   const unitsPerPx = 1 / Math.pow(2, zoom ?? map.getZoom())
   const sw = currentBounds.getSouthWest()
   const ne = currentBounds.getNorthEast()
   return L.latLngBounds(
-    [sw.lat, sw.lng - viewportInset('left') * unitsPerPx],
-    [ne.lat, ne.lng + viewportInset('right') * unitsPerPx]
+    [sw.lat, sw.lng - left * unitsPerPx],
+    [ne.lat, ne.lng + right * unitsPerPx]
   )
 }
 
@@ -1902,9 +1931,9 @@ function applyMaxBounds() {
 // by panels. Passed straight to setView (which clamps synchronously to the
 // already-padded maxBounds) rather than panning afterwards, so no later
 // bounds correction can undo it. Exactly `center` without insets.
-function visibleCenter(center: any, zoom: number) {
-  if (!map || !hasViewportInsets()) return center
-  const shift = (viewportInset('left') - viewportInset('right')) / 2
+function visibleCenter(center: any, zoom: number, insets?: FocusInsets) {
+  if (!map || (!insets && !hasViewportInsets())) return center
+  const shift = insets ? workspaceShiftPx(insets) : (viewportInset('left') - viewportInset('right')) / 2
   if (!shift) return center
   return map.unproject(map.project(center, zoom).subtract([shift, 0]), zoom)
 }
@@ -1951,6 +1980,131 @@ function ensureSelectedPinVisible() {
   // applyMaxBounds above.
   withProgrammaticViewChange(() => {
     map.panBy([dx, dy], { animate: !prefersReducedMotion() })
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Object focus -- bringing a Layers-panel object into view.
+//
+// Pure math lives in mapObjectFocus.ts. This part only gathers the live
+// facts: the object's RENDERED position (through the very same helpers the
+// renderers use -- pinToLatLng/mapPointFor, resolveRoadCoordinateXY,
+// overlayRectOf -- so the camera can never target a different place than the
+// marker/line/image is drawn), and which panels currently cover the map.
+// View only: nothing here touches selection, scene data or coordinates.
+// ---------------------------------------------------------------------------
+type LatLngLike = { lat: number; lng: number }
+type BoundsLike = { getSouthWest(): LatLngLike; getNorthEast(): LatLngLike; getCenter(): LatLngLike }
+type FocusTarget =
+  | { kind: 'point'; latlng: LatLngLike }
+  | { kind: 'extent'; bounds: BoundsLike }
+
+function focusTargetFor(request: NonNullable<typeof props.focusRequest>): FocusTarget | null {
+  const id = String(request.objectId)
+
+  if (request.kind === 'pin') {
+    const pin = (resolvedPins.value || []).find((candidate) => String(candidate.id) === id)
+    return pin ? { kind: 'point', latlng: pinToLatLng(pin) } : null
+  }
+
+  if (request.kind === 'label') {
+    const label = (resolvedLabels.value || []).find((candidate) => String(candidate.objectId) === id)
+    const x = Number(label?.geometry?.coordinates?.x)
+    const y = Number(label?.geometry?.coordinates?.y)
+    return Number.isFinite(x) && Number.isFinite(y) ? { kind: 'point', latlng: mapPointFor({ x, y }) } : null
+  }
+
+  if (request.kind === 'road') {
+    const road = (resolvedRoads.value || []).find((candidate) => String(candidate.objectId) === id)
+    const coordinates = Array.isArray(road?.geometry?.coordinates) ? road.geometry.coordinates : []
+    const latLngs = coordinates
+      .map((coordinate: unknown) => {
+        const resolved = resolveRoadCoordinateXY(coordinate)
+        return resolved ? mapPointFor(resolved) : null
+      })
+      .filter(Boolean)
+    if (!latLngs.length) return null
+    return { kind: 'extent', bounds: L.latLngBounds(latLngs) as BoundsLike }
+  }
+
+  const overlay = (resolvedImageOverlays.value || []).find((candidate) => String(candidate.objectId) === id)
+  const rect = overlay ? overlayRectOf(overlay) : null
+  return rect ? { kind: 'extent', bounds: boundsForOverlayRect(rect) } : null
+}
+
+// Horizontal strips of the map covered by floating panels RIGHT NOW: the
+// page-supplied insets (sidebar, editors) plus every open `.eldra-ornate-panel`
+// (Layers panel, selected-pin card, editors). Layout metrics rather than
+// getBoundingClientRect: panels slide in with a CSS transform, and a rect
+// read mid-transition would place the panel in the wrong spot.
+function measureFocusInsets(): FocusInsets {
+  const base = { left: viewportInset('left'), right: viewportInset('right') }
+  const container = rootEl.value
+  if (!container || typeof document === 'undefined') return base
+
+  const containerRect = container.getBoundingClientRect()
+  const panels: { left: number; right: number }[] = []
+  for (const element of document.querySelectorAll<HTMLElement>('.eldra-ornate-panel')) {
+    if (container.contains(element)) continue
+    const position = getComputedStyle(element).position
+    if (position !== 'absolute' && position !== 'fixed') continue
+    const width = element.offsetWidth
+    if (!width) continue
+    const parent = element.offsetParent as HTMLElement | null
+    // A fixed panel has no offsetParent; its offsetLeft is then measured from
+    // the viewport (still ignoring transforms).
+    const left = parent
+      ? parent.getBoundingClientRect().left + parent.clientLeft + element.offsetLeft
+      : element.offsetLeft
+    panels.push({ left, right: left + width })
+  }
+
+  return resolveObscuredInsets({ containerLeft: containerRect.left, containerWidth: containerRect.width, base, panels })
+}
+
+async function focusObject(request: NonNullable<typeof props.focusRequest>) {
+  // Let the same tick's panel changes (editor/card mounting for the new
+  // selection) reach the DOM before measuring what covers the map.
+  await nextTick()
+  if (!map || !L || !currentBounds) return
+
+  const target = focusTargetFor(request)
+  if (!target) return
+
+  const insets = measureFocusInsets()
+  const size = map.getSize()
+  const minZoom = map.getMinZoom()
+  const maxZoom = map.getMaxZoom()
+
+  let zoom: number
+  let center: LatLngLike
+  if (target.kind === 'point') {
+    zoom = pointFocusZoom({ currentZoom: map.getZoom(), minZoom, maxZoom })
+    center = target.latlng
+  } else {
+    const sw = target.bounds.getSouthWest()
+    const ne = target.bounds.getNorthEast()
+    zoom = extentFocusZoom({
+      extentWidth: Math.abs(ne.lng - sw.lng),
+      extentHeight: Math.abs(ne.lat - sw.lat),
+      containerWidth: size.x,
+      containerHeight: size.y,
+      insets,
+      currentZoom: map.getZoom(),
+      minZoom,
+      maxZoom
+    })
+    center = target.bounds.getCenter()
+  }
+
+  // One programmatic unit, like applyFit: the bounds are padded for the
+  // TARGET zoom first, so the (clamped) center is attainable and no later
+  // bounds correction can undo it.
+  focusPaddingOverride = focusBoundsPaddingPx(insets)
+  focusPaddingSettleUntil = Date.now() + 1500
+  withProgrammaticViewChange(() => {
+    map.setMaxBounds(insetMaxBounds(zoom, focusPaddingOverride!))
+    map.setView(visibleCenter(center, zoom, insets), zoom, { animate: !prefersReducedMotion() })
   })
 }
 
@@ -2228,11 +2382,19 @@ watch(
   { deep: true }
 )
 
+// One watcher for both inputs, so a Layers-panel click (which changes the
+// selection AND issues a focus request in the same flush) is handled once and
+// in a defined order: the focus wins and the minimal keep-visible nudge is
+// skipped. A map-click selection (no new request) keeps the nudge.
 watch(
-  () => props.selectedPinId,
-  () => {
-    renderPins()
-    ensureSelectedPinVisible()
+  () => [props.selectedPinId, props.focusRequest] as const,
+  ([pinId, request], [previousPinId, previousRequest]) => {
+    if (pinId !== previousPinId) renderPins()
+    if (request && request !== previousRequest) {
+      void focusObject(request)
+      return
+    }
+    if (pinId !== previousPinId) ensureSelectedPinVisible()
   }
 )
 

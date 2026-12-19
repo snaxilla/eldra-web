@@ -35,7 +35,7 @@
 // REST read of these two tables could return a pre-write picture
 // indefinitely (the Campaign placement incident,
 // character-campaign-placement-atomic.ts). Therefore NOTHING reads
-// map_layer_stacks/map_layers through Directus: every read uses this same
+// map_layer_stacks/map_stack_layers through Directus: every read uses this same
 // pool. No cache-busting parameters, delays or cache flushes are involved.
 // Pins/overlays/labels are never written by this module, so their Directus
 // reads are unaffected.
@@ -127,15 +127,53 @@ function getPool(): Pool {
   return pool
 }
 
+// ---------------------------------------------------------------------------
+// DIAGNOSTICS -- sanitized, server-side only
+// ---------------------------------------------------------------------------
+// A persistence failure is logged once, as one line, from an ALLOWLIST of
+// structural facts: the operation, the Postgres SQLSTATE and the schema object
+// it names (table / column / constraint), or the network errno. It never logs
+// the connection string, credentials, the driver's free-text message (which
+// can quote values and hosts), `detail` (Postgres quotes the failing row
+// there), SQL parameters, request bodies or layer/object names. The client
+// only ever receives the static 503 built in map-layer-stack.ts.
+const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,80}$/
+
+function safeToken(value: unknown): string | undefined {
+  return typeof value === 'string' && SAFE_TOKEN.test(value) ? value : undefined
+}
+
+export function describeStackPersistenceFailure(error: unknown): Record<string, string> {
+  const e = (error ?? {}) as Record<string, unknown>
+  const facts: Record<string, string | undefined> = {
+    errorName: safeToken(error instanceof Error ? error.name : undefined),
+    sqlState: typeof e.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code) ? e.code : undefined,
+    errno: typeof e.code === 'string' && /^E[A-Z]+$/.test(e.code) ? e.code : undefined,
+    table: safeToken(e.table),
+    column: safeToken(e.column),
+    constraint: safeToken(e.constraint)
+  }
+  return Object.fromEntries(Object.entries(facts).filter((entry): entry is [string, string] => entry[1] != null))
+}
+
+function logStackPersistenceFailure(operation: string, error: unknown) {
+  const facts = describeStackPersistenceFailure(error)
+  const rendered = Object.entries(facts).map(([key, value]) => `${key}=${value}`).join(' ')
+  console.error(`[map-layer-stack] persistence ${operation} failed${rendered ? ` ${rendered}` : ''}`)
+}
+
 async function withFailureHandling<R>(
+  operation: string,
   fn: () => Promise<R>
 ): Promise<R | { ok: false; reason: 'persistence-unconfigured' | 'persistence-failure'; message: string }> {
   try {
     return await fn()
   } catch (error) {
     if (error instanceof ConfigurationError) {
-      return { ok: false, reason: 'persistence-unconfigured', message: error.message }
+      console.error(`[map-layer-stack] persistence ${operation} not configured (ELDRA_MAP_STACK_DB_URL unset)`)
+      return { ok: false, reason: 'persistence-unconfigured', message: 'Map layer stack persistence is not configured' }
     }
+    logStackPersistenceFailure(operation, error)
     // 42P01 = undefined_table: code deployed before the schema script ran.
     // Treated as "not configured": it says nothing about whether a stack
     // exists (the URL could even point at the wrong database), so reads fail
@@ -144,13 +182,13 @@ async function withFailureHandling<R>(
       return {
         ok: false,
         reason: 'persistence-unconfigured',
-        message: 'Map layer stack tables are not provisioned (run scripts/directus/bootstrap.mjs)'
+        message: 'Map layer stack tables are not provisioned (run scripts/directus/create-map-layer-stack-schema.mjs)'
       }
     }
     return {
       ok: false,
       reason: 'persistence-failure',
-      message: error instanceof Error ? error.message : 'Atomic map layer stack persistence failed'
+      message: 'Atomic map layer stack persistence failed'
     }
   }
 }
@@ -175,7 +213,7 @@ function layerFromRow(row: Record<string, unknown> | null | undefined): StackLay
 async function readLayers(db: Queryable, mapId: string): Promise<StackLayer[]> {
   const res = await db.query(
     `SELECT layer_key, name, content_type, locked, opacity, members
-       FROM map_layers
+       FROM map_stack_layers
       WHERE map_id = $1::uuid
       ORDER BY position ASC, layer_key ASC`,
     [mapId]
@@ -206,7 +244,7 @@ async function writeLayers(client: PoolClient, mapId: string, previous: StackLay
 
   if (previous.some((layer) => !nextKeys.includes(layer.layerId))) {
     await client.query(
-      'DELETE FROM map_layers WHERE map_id = $1::uuid AND NOT (layer_key = ANY($2::text[]))',
+      'DELETE FROM map_stack_layers WHERE map_id = $1::uuid AND NOT (layer_key = ANY($2::text[]))',
       [mapId, nextKeys]
     )
   }
@@ -219,7 +257,7 @@ async function writeLayers(client: PoolClient, mapId: string, previous: StackLay
     if (before && before.index === index && sameLayer(before.layer, layer)) continue
 
     await client.query(
-      `INSERT INTO map_layers
+      `INSERT INTO map_stack_layers
          (id, map_id, layer_key, identity_key, name, content_type, position, locked, opacity, members, created_at, updated_at)
        VALUES
          (gen_random_uuid(), $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::json, now(), now())
@@ -242,13 +280,13 @@ async function rollbackQuietly(client: PoolClient) {
 
 const postgresStore: MapLayerStackStore = {
   async read(mapId) {
-    return withFailureHandling(async () => {
+    return withFailureHandling('read', async () => {
       return { ok: true as const, row: await readRow(getPool(), mapId) }
     })
   },
 
   async ensure(mapId, seed) {
-    return withFailureHandling(async () => {
+    return withFailureHandling('ensure', async () => {
       const client = await getPool().connect()
       try {
         await client.query('BEGIN')
@@ -277,7 +315,7 @@ const postgresStore: MapLayerStackStore = {
   },
 
   async mutate<T>(mapId: string, options: StackMutationOptions, plan: (current: StackRow) => StackMutationPlan<T>) {
-    const outcome = await withFailureHandling<StackMutationOutcome<T>>(async () => {
+    const outcome = await withFailureHandling<StackMutationOutcome<T>>('mutate', async () => {
       const client = await getPool().connect()
       try {
         await client.query('BEGIN')

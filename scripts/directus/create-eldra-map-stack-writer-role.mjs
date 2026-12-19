@@ -17,9 +17,12 @@
 //   GRANT CONNECT ON DATABASE <db> TO eldra_map_stack_writer;
 //   GRANT USAGE ON SCHEMA public TO eldra_map_stack_writer;
 //   GRANT SELECT, INSERT, UPDATE ON map_layer_stacks TO eldra_map_stack_writer;
-//   GRANT SELECT, INSERT, UPDATE, DELETE ON map_layers TO eldra_map_stack_writer;
+//   GRANT SELECT, INSERT, UPDATE, DELETE ON map_stack_layers TO eldra_map_stack_writer;
 //
-// map_layers needs DELETE (deleting a layer removes its row); map_layer_stacks
+// The legacy `map_layers` table (unrelated to the stack) is never granted; if a
+// previous run of this script granted it, this script REVOKEs that again.
+//
+// map_stack_layers needs DELETE (deleting a layer removes its row); map_layer_stacks
 // never loses a row. NO privilege on maps, map_pins, scene_layer_objects or
 // any other table: the role cannot read or alter a Pin, Label, Road or
 // Overlay -- it only ever touches the stack tables.
@@ -52,7 +55,8 @@ const DRY_RUN_STATEMENTS = [
   `GRANT CONNECT ON DATABASE <database> TO ${ROLE_NAME};`,
   `GRANT USAGE ON SCHEMA public TO ${ROLE_NAME};`,
   `GRANT SELECT, INSERT, UPDATE ON map_layer_stacks TO ${ROLE_NAME};`,
-  `GRANT SELECT, INSERT, UPDATE, DELETE ON map_layers TO ${ROLE_NAME};`
+  `GRANT SELECT, INSERT, UPDATE, DELETE ON map_stack_layers TO ${ROLE_NAME};`,
+  `REVOKE ALL ON map_layers FROM ${ROLE_NAME};  -- only if the legacy table exists; defensive`
 ]
 
 console.log(`Provisioning: least-privilege role '${ROLE_NAME}' for map-layer-stack-atomic.ts`)
@@ -107,7 +111,12 @@ try {
   await client.query(`GRANT CONNECT ON DATABASE ${quoteIdent(databaseName)} TO ${ROLE_NAME}`)
   await client.query(`GRANT USAGE ON SCHEMA public TO ${ROLE_NAME}`)
   await client.query(`GRANT SELECT, INSERT, UPDATE ON map_layer_stacks TO ${ROLE_NAME}`)
-  await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON map_layers TO ${ROLE_NAME}`)
+  await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON map_stack_layers TO ${ROLE_NAME}`)
+
+  // Defensive: the legacy map_layers table is not the stack's and must stay
+  // unreachable from this role (a pre-rename run may have granted it).
+  const legacy = await client.query("SELECT to_regclass('public.map_layers') AS t")
+  if (legacy.rows[0].t) await client.query(`REVOKE ALL ON map_layers FROM ${ROLE_NAME}`)
 
   console.log('Grants applied (idempotent -- safe to re-run).')
   console.log('')

@@ -92,8 +92,11 @@ describe('schema + least-privilege role', () => {
     const writer = new Client({ connectionString: DATABASE_URL })
     await writer.connect()
     try {
-      await expect(writer.query('SELECT 1 FROM map_layers LIMIT 1')).resolves.toBeTruthy()
+      await expect(writer.query('SELECT 1 FROM map_stack_layers LIMIT 1')).resolves.toBeTruthy()
       await expect(writer.query('SELECT 1 FROM map_layer_stacks LIMIT 1')).resolves.toBeTruthy()
+      // The pre-existing legacy `map_layers` collection (map_markers.layer
+      // references it) is NOT the stack's table and is unreachable here.
+      await expect(writer.query('SELECT 1 FROM map_layers LIMIT 1')).rejects.toThrow(/permission denied|does not exist/i)
       // No access to anything outside the stack tables.
       await expect(writer.query('SELECT 1 FROM maps LIMIT 1')).rejects.toThrow(/permission denied/i)
       await expect(writer.query('SELECT 1 FROM map_pins LIMIT 1')).rejects.toThrow(/permission denied/i)
@@ -105,6 +108,39 @@ describe('schema + least-privilege role', () => {
   })
 })
 
+describe('legacy map_layers coexistence (production upgrade shape)', () => {
+  it('stack writes never touch the legacy map_layers table or its NOT NULL columns', async () => {
+    const legacyId = randomUUID()
+    const legacyMap = randomUUID()
+    const legacyColumns = (await admin.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'map_layers' ORDER BY ordinal_position`
+    )).rows.map((row) => row.column_name)
+    // Only meaningful when the disposable has the legacy table; the
+    // production-upgrade verification creates it with the exact legacy shape.
+    if (legacyColumns.length === 0) return
+    expect(legacyColumns).toEqual(['id', 'map', 'name', 'sort', 'visibility'])
+    await admin.query(
+      `INSERT INTO map_layers (id, map, name, sort, visibility) VALUES ($1, $2, 'Legacy GM layer', 7, 'gm')`,
+      [legacyId, legacyMap]
+    ).catch(() => {}) // a FK to maps may reject the fake map; the existing rows are what matter
+    const before = await admin.query('SELECT count(*) AS count, md5(string_agg(id::text || name || sort::text || visibility, \',\' ORDER BY id)) AS sum FROM map_layers')
+
+    const store = getMapLayerStackStore()
+    const created = await store.ensure(mapId, buildDefaultStack())
+    expect(created.ok).toBe(true)
+    const edited = await store.mutate(mapId, { expectedRevision: 0 }, (current) => ({
+      ok: true as const,
+      layers: [...current.layers, { layerId: 'clouds', name: 'Clouds', contentType: 'image-overlays', locked: false, opacity: 1, members: [] }],
+      bumpRevision: true
+    }))
+    expect(edited.ok).toBe(true)
+
+    const after = await admin.query('SELECT count(*) AS count, md5(string_agg(id::text || name || sort::text || visibility, \',\' ORDER BY id)) AS sum FROM map_layers')
+    expect(after.rows[0]).toEqual(before.rows[0])
+    await admin.query('DELETE FROM map_layers WHERE id = $1', [legacyId])
+  })
+})
+
 describe('ensure / read', () => {
   it('seeds the default stack once; a second ensure is a no-op (idempotent)', async () => {
     const store = getMapLayerStackStore()
@@ -112,7 +148,7 @@ describe('ensure / read', () => {
     expect(first.ok && first.row.layers.map((l) => l.layerId)).toEqual(['image-overlays', 'roads', 'pins', 'labels'])
     const second = await store.ensure(mapId, buildDefaultStack())
     expect(second.ok && second.row.revision).toBe(0)
-    expect(await rowCount('SELECT count(*) FROM map_layers WHERE map_id = $1', [mapId])).toBe(4)
+    expect(await rowCount('SELECT count(*) FROM map_stack_layers WHERE map_id = $1', [mapId])).toBe(4)
     expect(await rowCount('SELECT count(*) FROM map_layer_stacks WHERE map_id = $1', [mapId])).toBe(1)
   })
 
@@ -160,7 +196,7 @@ describe('layer operations against real Postgres', () => {
     await deleteLayer(mapId, { layerId: cloudsId, expectedRevision: stack.revision }, GM, catalog)
     stack = await loadMapLayerStack(mapId)
     expect(stack.layers.map((l) => l.layerId)).not.toContain(cloudsId)
-    expect(await rowCount('SELECT count(*) FROM map_layers WHERE map_id = $1 AND layer_key = $2', [mapId, cloudsId])).toBe(0)
+    expect(await rowCount('SELECT count(*) FROM map_stack_layers WHERE map_id = $1 AND layer_key = $2', [mapId, cloudsId])).toBe(0)
   })
 
   it('opacity survives as a real number (real column) and a stale expectedRevision is rejected', async () => {
@@ -252,7 +288,7 @@ describe('Directus response-cache coherency (the Campaign stale-read incident)',
 
     const readThroughDirectus = async () => {
       const res = await fetch(
-        `${directusUrl}/items/map_layers?filter[map_id][_eq]=${mapId}&fields=layer_key,name&limit=-1`,
+        `${directusUrl}/items/map_stack_layers?filter[map_id][_eq]=${mapId}&fields=layer_key,name&limit=-1`,
         { headers: { Authorization: `Bearer ${directusToken}` } }
       )
       return ((await res.json()).data ?? []) as Array<{ layer_key: string; name: string }>

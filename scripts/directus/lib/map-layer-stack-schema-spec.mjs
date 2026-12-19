@@ -11,7 +11,7 @@
 //                     and means "the default stack" (see
 //                     app/lib/eldra/map-layer-stack.ts) -- an existing map
 //                     renders exactly as before and nothing is migrated.
-//   map_layers        one row per authored layer. `layer_key` is the stable
+//   map_stack_layers        one row per authored layer. `layer_key` is the stable
 //                     layer id (legacy default layers reuse the old bucket
 //                     ids so scene_layer_objects.layer_id and
 //                     maps.layer_visibility keys keep their meaning).
@@ -19,9 +19,18 @@
 //
 // Uniqueness is a DATABASE guarantee via single-column unique keys (the
 // Fields API cannot declare composite constraints): map_layer_stacks.map_id
-// is unique, map_layers.identity_key = `${map_id}:${layer_key}` is unique.
+// is unique, map_stack_layers.identity_key = `${map_id}:${layer_key}` is unique.
 // Two simultaneous "first edit" requests therefore cannot create two stacks
 // or two copies of a default layer.
+//
+// NAME COLLISION (why `map_stack_layers`, not `map_layers`): production already
+// has an unrelated, populated legacy `map_layers` collection (id, map, name,
+// sort, visibility; `map_markers.layer` is a foreign key to it). Provisioning
+// into that table was impossible (it cannot gain NOT NULL columns once it has
+// rows, and its own NOT NULL `map` column is not part of a stack layer) and
+// sharing it would let legacy readers interpret stack rows -- and vice versa
+// -- with a different `visibility` meaning. The stack therefore owns a
+// dedicated table and NEVER reads, writes, alters or grants on `map_layers`.
 //
 // These tables are written ONLY by server/utils/map-layer-stack-atomic.ts
 // (raw SQL, one transaction per mutation, row-locked on the stack row) and
@@ -42,7 +51,7 @@ export const MAP_LAYER_STACK_COLLECTIONS = [
     ]
   },
   {
-    collection: 'map_layers',
+    collection: 'map_stack_layers',
     icon: 'stacks',
     displayTemplate: '{{name}} ({{content_type}})',
     note: 'One authored map layer. Holds objects of exactly one content type. `members` names objects; it never copies them.',

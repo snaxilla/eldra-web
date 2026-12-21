@@ -458,6 +458,24 @@ export async function lookupActiveAccountsForIdentities(
   return result
 }
 
+// Stored membership-style ids -> the Eldra Account each one names. An Account id
+// maps to itself; a legacy Directus user id (rows written before Accounts) maps
+// to its linked Account. Ids naming no Account are absent. READ-ONLY, batched,
+// never creates.
+export async function resolveAccountIds(ids: readonly string[]): Promise<Map<string, string>> {
+  const subjects = [...new Set(ids.map((id) => String(id ?? '').trim()).filter(Boolean))]
+  if (subjects.length === 0) return new Map()
+
+  const links = await findIdentityLinksByKeys(subjects.map((subject) => buildIdentityKey(DIRECTUS_PROVIDER, subject)))
+  const linked = new Map(links.map((link) => [link.providerSubject, link.accountId]))
+  const accounts = await findAccountsByIds([...new Set(subjects.map((subject) => linked.get(subject) ?? subject))])
+  const existing = new Set(accounts.map((account) => account.id))
+
+  return new Map(subjects
+    .map((subject) => [subject, linked.get(subject) ?? subject] as const)
+    .filter(([, accountId]) => existing.has(accountId)))
+}
+
 // Display names for Eldra Account ids. Ids that are NOT Eldra Accounts --
 // a legacy Directus-keyed membership or roll row -- are simply absent from
 // the returned map, which is what lets the caller fall back to its

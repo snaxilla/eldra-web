@@ -117,10 +117,10 @@ export async function insertMessage(input: {
 }
 
 // Newest first from the database, returned oldest first.
-export async function readMessages(conversation: string, options: { before?: number, limit: number }) {
+export async function readMessages(conversation: readonly string[], options: { before?: number, limit: number }) {
   const filter = {
     _and: [
-      { conversation_key: { _eq: conversation } },
+      { conversation_key: { _in: [...conversation] } },
       ...(options.before ? [{ seq: { _lt: options.before } }] : [])
     ]
   }
@@ -132,18 +132,18 @@ export async function readMessages(conversation: string, options: { before?: num
   return { messages: rows.slice(0, options.limit).reverse(), hasMore: rows.length > options.limit }
 }
 
-export async function latestSeq(conversation: string): Promise<number> {
+export async function latestSeq(conversation: readonly string[]): Promise<number> {
   const { messages } = await readMessages(conversation, { limit: 1 })
   return messages[0]?.seq ?? 0
 }
 
-export async function countUnread(conversation: string, after: number, viewerKeys: readonly string[]): Promise<number> {
+export async function countUnread(conversation: readonly string[], after: number, viewerKeys: readonly string[]): Promise<number> {
   const res = await store(MESSAGES, {
     method: 'GET',
     query: {
       filter: {
         _and: [
-          { conversation_key: { _eq: conversation } },
+          { conversation_key: { _in: [...conversation] } },
           { seq: { _gt: after } },
           { sender_account_id: { _nin: [...viewerKeys] } }
         ]

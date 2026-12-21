@@ -5,6 +5,7 @@
 import { createError, getRouterParam, setResponseHeader, type H3Event } from 'h3'
 import { requireCapability } from './authorization'
 import { resolveDisplayNames } from './world-memberships'
+import { isUuid, listLegacyDirectusUuidSubjectsForAccount } from './eldra-accounts'
 import { createChatDirectory, viewerIn, type ChatViewer, type ResolvedConversation } from './chat-access'
 import * as store from './chat-store'
 import { notifyChatAccounts } from './chat-realtime-bridge'
@@ -41,7 +42,7 @@ function notFound() {
 }
 
 async function authorize({ worldId, viewer }: ChatRequestContext, key: unknown): Promise<ResolvedConversation> {
-  const conversation = await createChatDirectory(worldId, viewer).resolve(key)
+  const conversation = await createChatDirectory(worldId).resolve(key)
   if (!conversation || !viewerIn(conversation.audience, viewer)) throw notFound()
   return conversation
 }
@@ -52,18 +53,25 @@ async function withSenderNames(messages: store.StoredChatMessage[]): Promise<Cha
 }
 
 export async function getChatOverview({ worldId, viewer }: ChatRequestContext): Promise<ChatOverview> {
-  const directory = createChatDirectory(worldId, viewer)
+  const directory = createChatDirectory(worldId)
   const conversations = await directory.campaignConversations(viewer)
 
-  for (const key of await store.listDirectKeys(worldId, viewer.accountId)) {
+  const directKeys = new Set<string>()
+  for (const accountKey of viewer.accountKeys) {
+    for (const stored of await store.listDirectKeys(worldId, accountKey)) {
+      const key = await directory.canonicalDirectKey(stored)
+      if (key) directKeys.add(key)
+    }
+  }
+  for (const key of directKeys) {
     const conversation = await directory.resolve(key)
     if (conversation && viewerIn(conversation.audience, viewer)) conversations.push(conversation)
   }
 
-  const roles = await directory.roles()
+  const { roles, accounts } = await directory.world()
   const own = new Set(viewer.accountKeys)
   const peopleIds = [...roles]
-    .filter(([id, role]) => !own.has(id) && id !== viewer.accountId && role !== 'observer')
+    .filter(([id, role]) => accounts.has(id) && !own.has(id) && id !== viewer.accountId && role !== 'observer')
     .map(([id]) => id)
   const names = await resolveDisplayNames([...new Set([
     ...peopleIds,
@@ -88,7 +96,7 @@ export async function getChatOverview({ worldId, viewer }: ChatRequestContext): 
         : conversation.kind === 'party'
           ? `Party chat for ${conversation.partyName} (${conversation.campaignName}) — participants only`
           : `Private message to ${otherName}`
-      const lastSeq = await store.latestSeq(conversation.key)
+      const lastSeq = await store.latestSeq(conversation.storageKeys)
       const readSeq = positions.get(conversation.key) ?? 0
       const canManageGuests = conversation.kind === 'party' && viewerIn(conversation.owners, viewer)
 
@@ -99,7 +107,7 @@ export async function getChatOverview({ worldId, viewer }: ChatRequestContext): 
         destination,
         campaignId: conversation.campaignId,
         campaignName: conversation.campaignName,
-        unread: lastSeq > readSeq ? await store.countUnread(conversation.key, readSeq, viewer.accountKeys) : 0,
+        unread: lastSeq > readSeq ? await store.countUnread(conversation.storageKeys, readSeq, viewer.accountKeys) : 0,
         lastSeq,
         participants: conversation.kind === 'party'
           ? [
@@ -119,11 +127,12 @@ export async function getChatOverview({ worldId, viewer }: ChatRequestContext): 
 export async function getChatMessages(context: ChatRequestContext, input: { conversation: unknown, before?: unknown }) {
   const conversation = await authorize(context, input.conversation)
   const before = Number(input.before)
-  const page = await store.readMessages(conversation.key, {
+  const page = await store.readMessages(conversation.storageKeys, {
     before: Number.isSafeInteger(before) && before > 0 ? before : undefined,
     limit: CHAT_PAGE_SIZE
   })
-  return { messages: await withSenderNames(page.messages), hasMore: page.hasMore }
+  const messages = page.messages.map(message => ({ ...message, conversation: conversation.key }))
+  return { messages: await withSenderNames(messages), hasMore: page.hasMore }
 }
 
 export async function sendChatMessage(
@@ -157,7 +166,7 @@ export async function sendChatMessage(
 
   if (created) {
     // Resolved again AFTER the write, so delivery reflects membership now.
-    const current = await createChatDirectory(context.worldId, context.viewer).resolve(conversation.key)
+    const current = await createChatDirectory(context.worldId).resolve(conversation.key)
     if (current) notifyChatAccounts(context.worldId, current.audience, conversation.key)
   }
 
@@ -171,7 +180,7 @@ export async function markChatRead(context: ChatRequestContext, input: { convers
     throw createError({ statusCode: 400, statusMessage: 'seq is required' })
   }
   // Never past what exists, so a later message cannot arrive already read.
-  const position = Math.min(seq, await store.latestSeq(conversation.key))
+  const position = Math.min(seq, await store.latestSeq(conversation.storageKeys))
   if (position > 0) {
     await store.saveReadPosition(context.worldId, context.viewer.accountId, conversation.key, position)
     notifyChatAccounts(context.worldId, new Set(context.viewer.accountKeys), conversation.key)
@@ -203,7 +212,9 @@ export async function changePartyGuest(
       await store.addPartyGuest(context.worldId, conversation.key, accountId, context.viewer.accountId)
     }
   } else {
-    await store.removePartyGuest(conversation.key, accountId)
+    // The invitation may have been stored under the guest's legacy id.
+    const legacy = isUuid(accountId) ? await listLegacyDirectusUuidSubjectsForAccount(accountId) : []
+    for (const id of [accountId, ...legacy]) await store.removePartyGuest(conversation.key, id)
   }
 
   notifyChatAccounts(context.worldId, new Set([...conversation.audience, accountId]), conversation.key)

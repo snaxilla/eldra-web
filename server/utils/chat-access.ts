@@ -3,6 +3,10 @@
 // second copy and nothing here is cached across requests, so a membership,
 // ownership, placement or role change takes effect on the next check.
 //
+// Every audience is made of Eldra Account ids. Rows written before Accounts
+// carry a Directus user id, and are translated here for EVERY member, not only
+// the caller: two participants must compute the same conversation.
+//
 //   table  -- current Campaign members, plus the World's Owner/GMs.
 //   party  -- current owners of characters actively placed in the Party
 //             (derived, never stored), plus explicitly invited Accounts.
@@ -18,6 +22,7 @@ import { listPartiesForCampaign, type PartyRecord } from './parties'
 import { readActivePlacementsForPartyAtomic } from './character-campaign-placement-atomic'
 import { isOwnableCharacterEntityType } from './character-ownership'
 import { WORLD_ROLE_CAPABILITIES } from './authorization'
+import { listLegacyDirectusUuidSubjectsForAccount, resolveAccountIds } from './eldra-accounts'
 import { listPartyGuests } from './chat-store'
 import { directConversationKey, parseConversationKey, partyConversationKey, tableConversationKey, type ChatConversationKind } from '../../app/lib/eldra/chat'
 import type { WorldMembershipRole } from './world-memberships'
@@ -26,6 +31,9 @@ export type ChatViewer = { accountId: string, accountKeys: readonly string[] }
 
 export type ResolvedConversation = {
   key: string
+  // Where its messages may be stored: `key`, plus any key a private
+  // conversation was saved under with a participant's legacy id.
+  storageKeys: readonly string[]
   kind: ChatConversationKind
   campaignId: string | null
   campaignName: string | null
@@ -54,29 +62,41 @@ function once<T>(cache: Map<string, Promise<T>>, key: string, load: () => Promis
   return value
 }
 
+// Account id for each stored id; an id naming no Account is kept as it is.
+async function toAccountIds(ids: string[]): Promise<string[]> {
+  const known = await resolveAccountIds(ids)
+  return ids.map(id => known.get(id) ?? id)
+}
+
 // One World's membership facts for the lifetime of a single request or
 // delivery.
-export function createChatDirectory(worldId: string, viewer?: ChatViewer) {
-  let rolesPromise: Promise<Map<string, WorldMembershipRole>> | null = null
+export function createChatDirectory(worldId: string) {
+  let worldPromise: Promise<{ roles: Map<string, WorldMembershipRole>, accounts: Set<string> }> | null = null
   let campaignsPromise: Promise<CampaignRecord[]> | null = null
   const memberCache = new Map<string, Promise<Set<string>>>()
   const partyCache = new Map<string, Promise<PartyRecord[]>>()
 
-  function roles() {
-    rolesPromise ??= (async () => {
+  function world() {
+    worldPromise ??= (async () => {
       const res = await directusServiceRequest('/items/world_memberships', {
         method: 'GET',
         query: { filter: { world_id: { _eq: Number(worldId) } }, limit: -1, fields: 'account_id,role' }
       }) as DirectusListResponse
-      const map = new Map<string, WorldMembershipRole>()
-      for (const row of res?.data ?? []) map.set(String(row.account_id), row.role as WorldMembershipRole)
-      // Rows written before Eldra Accounts carry a legacy id; the viewer's
-      // own are recognised under their Account id too.
-      const legacy = viewer?.accountKeys.find(key => map.has(key))
-      if (viewer && legacy && !map.has(viewer.accountId)) map.set(viewer.accountId, map.get(legacy)!)
-      return map
+      const rows = (res?.data ?? []).map(row => ({ id: String(row.account_id), role: row.role as WorldMembershipRole }))
+      const known = await resolveAccountIds(rows.map(row => row.id))
+      const roles = new Map<string, WorldMembershipRole>()
+      for (const row of rows) {
+        const accountId = known.get(row.id) ?? row.id
+        // A row already keyed by the Account wins over a legacy one.
+        if (accountId === row.id || !roles.has(accountId)) roles.set(accountId, row.role)
+      }
+      return { roles, accounts: new Set(known.values()) }
     })()
-    return rolesPromise
+    return worldPromise
+  }
+
+  async function roles() {
+    return (await world()).roles
   }
 
   async function managers(): Promise<Set<string>> {
@@ -95,7 +115,8 @@ export function createChatDirectory(worldId: string, viewer?: ChatViewer) {
   function campaignMembers(campaignId: string) {
     return once(memberCache, campaignId, async () => {
       const [rows, world] = await Promise.all([listCampaignMembers(campaignId, worldId), roles()])
-      return new Set(rows.filter(row => row.status === 'active' && world.has(row.accountId)).map(row => row.accountId))
+      const ids = await toAccountIds(rows.filter(row => row.status === 'active').map(row => row.accountId))
+      return new Set(ids.filter(id => world.has(id)))
     })
   }
 
@@ -123,9 +144,8 @@ export function createChatDirectory(worldId: string, viewer?: ChatViewer) {
     }) as DirectusListResponse
     const members = await campaignMembers(campaignId)
     const owners = new Set<string>()
-    for (const row of res?.data ?? []) {
-      const owner = String(row.owner_account_id ?? '')
-      if (String(row.world_id) !== worldId || !isOwnableCharacterEntityType(row.entity_type)) continue
+    const owned = (res?.data ?? []).filter(row => String(row.world_id) === worldId && isOwnableCharacterEntityType(row.entity_type))
+    for (const owner of await toAccountIds(owned.map(row => String(row.owner_account_id ?? '')))) {
       if (members.has(owner)) owners.add(owner)
     }
     return owners
@@ -135,6 +155,7 @@ export function createChatDirectory(worldId: string, viewer?: ChatViewer) {
     const audience = new Set([...await campaignMembers(campaign.id), ...await managers()])
     return {
       key: tableConversationKey(campaign.id),
+      storageKeys: [tableConversationKey(campaign.id)],
       kind: 'table',
       campaignId: campaign.id,
       campaignName: campaign.name,
@@ -152,10 +173,11 @@ export function createChatDirectory(worldId: string, viewer?: ChatViewer) {
     const eligibleGuests = new Set([...await campaignMembers(campaign.id), ...await managers()])
     // Without a single owner-participant there is no player conversation for
     // an invitee to be part of.
-    const invited = owners.size > 0 ? await listPartyGuests(partyConversationKey(record.id)) : []
+    const invited = owners.size > 0 ? [...new Set(await toAccountIds(await listPartyGuests(partyConversationKey(record.id))))] : []
     const guests = new Set(invited.filter(id => eligibleGuests.has(id) && !owners.has(id)))
     return {
       key: partyConversationKey(record.id),
+      storageKeys: [partyConversationKey(record.id)],
       kind: 'party',
       campaignId: campaign.id,
       campaignName: campaign.name,
@@ -169,11 +191,17 @@ export function createChatDirectory(worldId: string, viewer?: ChatViewer) {
   }
 
   async function direct(a: string, b: string): Promise<ResolvedConversation | null> {
-    const world = await roles()
-    const allowed = (id: string) => world.has(id) && world.get(id) !== 'observer'
+    const { roles, accounts } = await world()
+    // Both sides must be real Accounts, so that nothing can be "sent" to
+    // someone who could never open it.
+    const allowed = (id: string) => accounts.has(id) && roles.has(id) && roles.get(id) !== 'observer'
     if (a === b || !allowed(a) || !allowed(b)) return null
+    const aliases = async (id: string) => [id, ...await listLegacyDirectusUuidSubjectsForAccount(id)]
+    const [first, second] = await Promise.all([aliases(a), aliases(b)])
+    const key = directConversationKey(worldId, a, b)
     return {
-      key: directConversationKey(worldId, a, b),
+      key,
+      storageKeys: [...new Set([key, ...first.flatMap(x => second.map(y => directConversationKey(worldId, x, y)))])],
       kind: 'direct',
       campaignId: null,
       campaignName: null,
@@ -228,5 +256,13 @@ export function createChatDirectory(worldId: string, viewer?: ChatViewer) {
     return result.filter(conversation => viewerIn(conversation.audience, forViewer))
   }
 
-  return { roles, resolve, campaignConversations }
+  // The Account-keyed form of a stored private-conversation key.
+  async function canonicalDirectKey(key: string): Promise<string | null> {
+    const ref = parseConversationKey(key)
+    if (ref?.kind !== 'direct') return null
+    const [a, b] = await toAccountIds(ref.accountIds)
+    return directConversationKey(worldId, a!, b!)
+  }
+
+  return { world, roles, resolve, campaignConversations, canonicalDirectKey }
 }

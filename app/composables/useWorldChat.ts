@@ -10,11 +10,13 @@ import {
   directConversationKey,
   editDraft,
   mergeChatMessages,
+  parseChatPoint,
   totalUnread,
   type ChatConversation,
   type ChatDraft,
   type ChatMessage,
   type ChatOverview,
+  type ChatPoint,
   type ChatWindowRect
 } from '~/lib/eldra/chat'
 
@@ -33,6 +35,8 @@ type ChatState = {
   drafts: Record<string, ChatDraft>
   sends: Record<string, ChatSendState>
   rect: ChatWindowRect | null
+  // Where the collapsed Chat button was dragged to; null is the default corner.
+  launcher: ChatPoint | null
 }
 
 function emptyState(): ChatState {
@@ -47,7 +51,8 @@ function emptyState(): ChatState {
     threads: {},
     drafts: {},
     sends: {},
-    rect: null
+    rect: null,
+    launcher: null
   }
 }
 
@@ -127,10 +132,10 @@ export function useWorldChat() {
   const selected = computed(() => conversationFor(state.value.selectedKey))
 
   function persist() {
-    const { accountId, worldId, open, minimized, selectedKey, drafts, rect } = state.value
+    const { accountId, worldId, open, minimized, selectedKey, drafts, rect, launcher } = state.value
     if (!import.meta.client || !accountId || !worldId) return
     try {
-      localStorage.setItem(storageKey(accountId, worldId), JSON.stringify({ open, minimized, selectedKey, drafts, rect }))
+      localStorage.setItem(storageKey(accountId, worldId), JSON.stringify({ open, minimized, selectedKey, drafts, rect, launcher }))
     } catch {
       // Storage full or blocked: the in-memory state still works.
     }
@@ -146,6 +151,7 @@ export function useWorldChat() {
       state.value.selectedKey ||= String(saved.selectedKey || '')
       state.value.drafts = { ...saved.drafts, ...state.value.drafts }
       state.value.rect = saved.rect ?? null
+      state.value.launcher = parseChatPoint(saved.launcher)
     } catch {
       // Unreadable saved preferences are ignored.
     }
@@ -304,6 +310,11 @@ export function useWorldChat() {
     persist()
   }
 
+  function setLauncher(launcher: ChatPoint | null) {
+    state.value.launcher = launcher
+    persist()
+  }
+
   function setDraft(key: string, body: string) {
     if (!body) Reflect.deleteProperty(state.value.drafts, key)
     else state.value.drafts[key] = editDraft(state.value.drafts[key], body, newMessageId)
@@ -448,6 +459,7 @@ export function useWorldChat() {
     setOpen,
     setMinimized,
     setRect,
+    setLauncher,
     setDraft,
     send,
     loadOlder,

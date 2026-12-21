@@ -1106,6 +1106,10 @@ Precise, so nothing in this document is mistaken for working code.
   every linked provider subject (`Principal.accountLookupKeys`), while writes always use the Account
   id — so the legacy half only shrinks. A bulk re-key is a separate, approvable migration and is not
   required for correctness.
+  - *Follow-up, not investigated:* that read rule covers the caller's own ids only. Code that compares
+    **another** person's stored id with an Account id can miss a legacy row. World Chat had this defect
+    and translates every stored id (`resolveAccountIds` in `server/utils/eldra-accounts.ts`); other
+    features have not been checked.
 
 ### What a Directus outage means today
 

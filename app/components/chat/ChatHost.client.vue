@@ -3,7 +3,13 @@
 // floating button and window everywhere the sheet rail is not already
 // showing it. Narrow screens get a full-height panel instead of a window.
 import ChatPanel from '~/components/chat/ChatPanel.vue'
-import { clampChatWindowRect, defaultChatWindowRect, type ChatWindowRect } from '~/lib/eldra/chat'
+import {
+  clampChatLauncher,
+  clampChatWindowRect,
+  defaultChatWindowRect,
+  isChatLauncherDrag,
+  type ChatWindowRect
+} from '~/lib/eldra/chat'
 
 const route = useRoute()
 const auth = useAuth()
@@ -69,6 +75,62 @@ const windowStyle = computed(() => narrow.value
   ? { left: '0px', top: `${visual.value.top}px`, width: '100%', height: `${visual.value.height}px` }
   : { left: `${rect.value.x}px`, top: `${rect.value.y}px`, width: `${rect.value.width}px`, height: `${rect.value.height}px` })
 
+// The collapsed button: a press opens Chat, a press that travels moves it.
+const launcher = shallowRef<HTMLButtonElement | null>(null)
+const launcherSize = ref({ width: 0, height: 0 })
+let launcherDragged = false
+let endLauncherDrag: (() => void) | null = null
+
+// The unread badge changes the width, so it is re-read along with the element.
+watch([launcher, unread], () => {
+  if (launcher.value) launcherSize.value = { width: launcher.value.offsetWidth, height: launcher.value.offsetHeight }
+}, { flush: 'post' })
+
+const launcherStyle = computed(() => {
+  if (!state.value.launcher) {
+    return { right: 'calc(0.75rem + env(safe-area-inset-right))', bottom: 'calc(0.75rem + env(safe-area-inset-bottom))' }
+  }
+  const point = clampChatLauncher(state.value.launcher, launcherSize.value, viewport.value)
+  return { left: `${point.x}px`, top: `${point.y}px` }
+})
+
+function pressLauncher(event: PointerEvent) {
+  launcherDragged = false
+  const element = launcher.value
+  if (!element || event.button !== 0 || !event.isPrimary) return
+  // Nothing underneath (the map, above all) is to see this gesture.
+  event.preventDefault()
+  event.stopPropagation()
+  endLauncherDrag?.()
+  element.setPointerCapture(event.pointerId)
+  const box = element.getBoundingClientRect()
+  const origin = { x: event.clientX, y: event.clientY }
+
+  function onMove(move: PointerEvent) {
+    if (move.pointerId !== event.pointerId) return
+    const dx = move.clientX - origin.x
+    const dy = move.clientY - origin.y
+    launcherDragged ||= isChatLauncherDrag(dx, dy, event.pointerType)
+    if (!launcherDragged) return
+    chat.setLauncher(clampChatLauncher({ x: box.left + dx, y: box.top + dy }, box, viewport.value))
+  }
+  function onEnd() {
+    element!.removeEventListener('pointermove', onMove)
+    element!.removeEventListener('lostpointercapture', onEnd)
+    endLauncherDrag = null
+  }
+  element.addEventListener('pointermove', onMove)
+  // Follows pointerup and pointercancel alike.
+  element.addEventListener('lostpointercapture', onEnd)
+  endLauncherDrag = onEnd
+}
+
+function clickLauncher(event: MouseEvent) {
+  // A keyboard activation has no click count and is never the end of a drag.
+  if (launcherDragged && event.detail > 0) return
+  chat.setOpen(true)
+}
+
 // Header drag moves, the corner grip resizes.
 function startDrag(event: PointerEvent, mode: 'move' | 'resize') {
   if (narrow.value || event.button !== 0 || (mode === 'move' && (event.target as HTMLElement).closest('button'))) return
@@ -98,12 +160,15 @@ function startDrag(event: PointerEvent, mode: 'move' | 'resize') {
   <template v-if="active && !embedded">
     <button
       v-if="!state.open || (state.minimized && !narrow)"
+      ref="launcher"
       type="button"
-      class="fixed z-[60] inline-flex h-12 items-center gap-2 border border-eldra-accent/32 bg-eldra-panel/95 px-4 text-sm font-semibold text-eldra-text-strong shadow-[0_8px_24px_rgba(0,0,0,0.45)] backdrop-blur hover:border-eldra-accent/55"
-      style="right: calc(0.75rem + env(safe-area-inset-right)); bottom: calc(0.75rem + env(safe-area-inset-bottom));"
+      class="fixed z-[60] inline-flex h-12 touch-none select-none items-center gap-2 whitespace-nowrap border border-eldra-accent/32 bg-eldra-panel/95 px-4 text-sm font-semibold text-eldra-text-strong shadow-[0_8px_24px_rgba(0,0,0,0.45)] backdrop-blur hover:border-eldra-accent/55"
+      :style="launcherStyle"
+      title="Chat (drag to move)"
       :aria-label="unread ? `Open Chat, ${unread} unread` : 'Open Chat'"
       data-chat-button
-      @click="chat.setOpen(true)"
+      @pointerdown="pressLauncher"
+      @click="clickLauncher"
     >
       <UIcon
         name="i-lucide-message-circle"
@@ -136,10 +201,24 @@ function startDrag(event: PointerEvent, mode: 'move' | 'resize') {
         class="size-4 text-eldra-text-faint"
       />
       <span class="text-xs font-semibold uppercase tracking-[0.18em] text-eldra-text-soft">Chat</span>
+      <div class="ml-auto" />
+      <button
+        v-if="state.launcher"
+        type="button"
+        class="inline-flex size-8 items-center justify-center text-eldra-text-faint hover:text-eldra-text-strong"
+        aria-label="Reset Chat button position"
+        title="Reset Chat button position"
+        @click="chat.setLauncher(null)"
+      >
+        <UIcon
+          name="i-lucide-rotate-ccw"
+          class="size-4"
+        />
+      </button>
       <button
         v-if="!narrow"
         type="button"
-        class="ml-auto inline-flex size-8 items-center justify-center text-eldra-text-faint hover:text-eldra-text-strong"
+        class="inline-flex size-8 items-center justify-center text-eldra-text-faint hover:text-eldra-text-strong"
         aria-label="Minimize Chat"
         @click="chat.setMinimized(true)"
       >
@@ -151,7 +230,6 @@ function startDrag(event: PointerEvent, mode: 'move' | 'resize') {
       <button
         type="button"
         class="inline-flex size-8 items-center justify-center text-eldra-text-faint hover:text-eldra-text-strong"
-        :class="narrow ? 'ml-auto' : ''"
         aria-label="Close Chat"
         @click="chat.setOpen(false)"
       >

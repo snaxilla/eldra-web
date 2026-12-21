@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // The one chat interface, hosted by the sheet rail or the floating window.
 // Lists conversations, or shows the selected one with its composer.
-import { CHAT_BODY_MAX_LENGTH, highestViewedSeq, type ChatConversation } from '~/lib/eldra/chat'
+import { CHAT_BODY_MAX_LENGTH, highestViewedSeq, newChatRecipients, type ChatConversation } from '~/lib/eldra/chat'
 
 const props = defineProps<{
   // Narrow screens: Enter makes a new line and the button sends.
@@ -40,8 +40,7 @@ const groups = computed(() => {
 const newRecipients = computed(() => {
   const overview = state.value.overview
   if (!overview) return []
-  const taken = new Set(groups.value.direct.map(item => item.title))
-  return overview.people.filter(person => !taken.has(person.displayName))
+  return newChatRecipients(state.value.worldId, overview.accountId, overview.people, groups.value.direct)
 })
 
 function startDirect(event: Event) {

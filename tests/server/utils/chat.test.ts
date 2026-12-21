@@ -98,6 +98,8 @@ beforeEach(() => {
     ]
   }
   placements = [10, 11].map(entity_id => ({ entity_id, party_id: 'p1', campaign_id: 'c1', world_id: 1 }))
+  db.eldra_accounts = ['gm', 'ana', 'yani', 'bo', 'eve'].map(id => ({ id, display_name: id }))
+  db.eldra_identity_links = []
 })
 
 describe('audiences', () => {
@@ -258,5 +260,72 @@ describe('reliability', () => {
       all.unshift(...page.messages)
     }
     expect(all.map(item => item.body)).toEqual(Array.from({ length: 90 }, (_, i) => `m${i}`))
+  })
+})
+
+// The production shape: an Admin whose membership row predates Accounts and is
+// keyed by their Directus user id, beside Players keyed by Account id.
+describe('a member stored under a legacy Directus user id', () => {
+  const ADMIN = 'aaaaaaaa-0000-4000-8000-000000000001'
+  const LEGACY = 'dddddddd-0000-4000-8000-000000000001'
+  const key = `direct:1:${ADMIN}:yani`
+  const legacyKey = `direct:1:${LEGACY}:yani`
+  const admin = { worldId: '1', viewer: { accountId: ADMIN, accountKeys: [ADMIN, LEGACY] } }
+  const fromAdmin = (body: string) => chat.sendChatMessage(admin, { conversation: key, body, clientMessageId: `admin-${++counter}`, senderAccountId: ADMIN })
+  const overviewOf = (context: typeof admin) => chat.getChatOverview(context)
+  const directKeys = async (context: typeof admin) => (await overviewOf(context)).conversations.filter(item => item.kind === 'direct').map(item => item.key)
+
+  beforeEach(() => {
+    db.world_memberships![0]!.account_id = LEGACY
+    db.eldra_accounts!.push({ id: ADMIN, display_name: 'Admin' })
+    db.eldra_identity_links!.push({ account_id: ADMIN, provider: 'directus', provider_subject: LEGACY, identity_key: `directus|${LEGACY}` })
+  })
+
+  it('gives both sides of a private conversation the same key and history', async () => {
+    await fromAdmin('hello yani')
+    await send('yani', key, 'hello back')
+    for (const context of [admin, as('yani')]) {
+      expect(await directKeys(context)).toEqual([key])
+      expect((await chat.getChatMessages(context, { conversation: key })).messages.map(item => item.body)).toEqual(['hello yani', 'hello back'])
+    }
+  })
+
+  it('offers Players the Admin\'s Account, not the legacy id', async () => {
+    expect((await overviewOf(as('yani'))).people.map(person => person.accountId)).toContain(ADMIN)
+    expect((await overviewOf(as('yani'))).people.map(person => person.accountId)).not.toContain(LEGACY)
+  })
+
+  it('still shows messages already saved under the legacy id, once, as unread', async () => {
+    db.eldra_chat_messages = [{ id: 'old', world_id: 1, conversation_key: legacyKey, sender_account_id: 'yani', body: 'sent before the fix', seq: 1, sent_at: '', dedupe_key: 'old' }]
+    for (const context of [admin, as('yani')]) {
+      expect(await directKeys(context)).toEqual([key])
+      expect((await chat.getChatMessages(context, { conversation: key })).messages).toMatchObject([{ body: 'sent before the fix', conversation: key }])
+    }
+    expect((await overviewOf(admin)).conversations.find(item => item.key === key)!.unread).toBe(1)
+    await chat.markChatRead(admin, { conversation: key, seq: 1 })
+    expect((await overviewOf(admin)).conversations.find(item => item.key === key)!.unread).toBe(0)
+  })
+
+  it('nudges both participants and nobody else', async () => {
+    const got: string[] = []
+    const stop = [[ADMIN, admin.viewer.accountKeys], ['yani', ['yani']], ['ana', ['ana']]].map(([name, accountKeys]) =>
+      bridge.registerChatClient({ worldId: '1', accountKeys: accountKeys as string[], send: () => got.push(name as string) }))
+    await fromAdmin('ping')
+    stop.forEach(unregister => unregister())
+    expect(got.sort()).toEqual([ADMIN, 'yani'])
+  })
+
+  it('keeps a third Account out, under either id', async () => {
+    await fromAdmin('private')
+    for (const conversation of [key, legacyKey]) {
+      await expect(read('ana', conversation)).rejects.toMatchObject({ statusCode: 404 })
+    }
+    expect(await keys('ana')).toEqual([PARTY, TABLE])
+  })
+
+  it('refuses a send to a member id that names no Account', async () => {
+    db.world_memberships!.push({ world_id: 1, account_id: 'ghost', role: 'player' })
+    await expect(send('yani', 'direct:1:ghost:yani')).rejects.toMatchObject({ statusCode: 404 })
+    expect((await overviewOf(as('yani'))).people.map(person => person.accountId)).not.toContain('ghost')
   })
 })

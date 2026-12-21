@@ -64,6 +64,18 @@ export function directConversationKey(worldId: string, a: string, b: string): st
   return `direct:${worldId}:${first}:${second}`
 }
 
+// People with no private conversation yet. Matched by Account id through the
+// conversation key: display names are not unique.
+export function newChatRecipients(
+  worldId: string,
+  ownAccountId: string,
+  people: readonly ChatPerson[],
+  conversations: readonly Pick<ChatConversation, 'key'>[]
+): ChatPerson[] {
+  const taken = new Set(conversations.map(conversation => conversation.key))
+  return people.filter(person => !taken.has(directConversationKey(worldId, ownAccountId, person.accountId)))
+}
+
 // Only canonical keys parse, so one conversation can never be addressed by
 // two different strings.
 export function parseConversationKey(key: unknown): ChatConversationRef | null {
@@ -132,6 +144,28 @@ export function clampChatWindowRect(rect: ChatWindowRect, viewport: { width: num
     x: Math.min(Math.max(rect.x, 8), Math.max(viewport.width - width - 8, 8)),
     y: Math.min(Math.max(rect.y, 8), Math.max(viewport.height - height - 8, 8))
   }
+}
+
+export type ChatPoint = { x: number, y: number }
+
+// Further than this and a press on the Chat button is a drag, not a click.
+// Fingers wobble more than mice.
+export function isChatLauncherDrag(dx: number, dy: number, pointerType: string): boolean {
+  return Math.hypot(dx, dy) > (pointerType === 'mouse' ? 4 : 10)
+}
+
+// Top-left of the collapsed Chat button, kept wholly on screen.
+export function clampChatLauncher(point: ChatPoint, size: { width: number, height: number }, viewport: { width: number, height: number }): ChatPoint {
+  return {
+    x: Math.min(Math.max(point.x, 8), Math.max(viewport.width - size.width - 8, 8)),
+    y: Math.min(Math.max(point.y, 8), Math.max(viewport.height - size.height - 8, 8))
+  }
+}
+
+// A remembered position, or null (the default corner) for anything unusable.
+export function parseChatPoint(value: unknown): ChatPoint | null {
+  const { x, y } = (value ?? {}) as { x?: unknown, y?: unknown }
+  return Number.isFinite(x) && Number.isFinite(y) ? { x: x as number, y: y as number } : null
 }
 
 // The newest message whose bottom edge is inside the visible part of the

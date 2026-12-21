@@ -15,6 +15,11 @@ the storage engine).
 
 - Conversations are not stored. The audience is computed from live
   memberships, ownership and placements on every request and every delivery.
+- **Audiences are Eldra Account ids.** Membership, ownership and invitation
+  rows written before Accounts carry a Directus user id; chat translates every
+  one through its identity link, not only the caller's. A private conversation
+  also reads messages saved under a participant's legacy id. An id that names
+  no Account cannot be offered or messaged.
 - Party owner-participants are derived. An owner-participant may invite a
   Campaign member or a World Owner/GM; only invitees are stored. Invitees
   lose access if they lose that standing or the Party has no owner left.
@@ -36,6 +41,13 @@ the storage engine).
 - Archived Campaigns and Parties are hidden; their messages are kept.
 - Secrecy is from other Eldra users only, not from the server operator or a
   database or Directus administrator.
+
+## Collapsed button
+
+It can be dragged by mouse or touch; a press that barely moves opens Chat.
+Its position is remembered per Account and World, separately from the window's,
+and is kept on screen. "Reset Chat button position" in the window header
+returns it to the corner. The sheet rail's embedded Chat has no floating button.
 
 ## Delivery
 
@@ -69,6 +81,10 @@ the storage engine).
    read markers and invitations return on redeploy. Unsent drafts stay in the
    browser's `localStorage`, and the previous application does not clear them
    on sign-out.
+6. Deploying the legacy-id fix can discard an unsent draft. A browser holding a
+   private conversation under a legacy-id key (for example a Player's draft to
+   the Admin, typed before the deploy) drops that conversation and its draft.
+   Sent messages are unaffected.
 
 ## Verification record (first pass)
 
@@ -83,6 +99,16 @@ Run against a disposable Directus with a production build and separate users.
   reproduced with a delayed conversation list, fixed, and re-run.
 - **Also:** API end to end 77/77, Chat UI 49/49, V2 sheet with a populated
   character, and access removal on an idle page 19/19.
+
+Admin private messages and the movable button (follow-up):
+
+- **Cause:** an Admin whose World membership was stored under their Directus
+  user id was unknown to Players under their Account id, and the reverse.
+- **Browser:** Admin and two Players both ways, live, after navigation and
+  reload, and after a dropped connection; third accounts refused (26/26).
+- **Button:** mouse and emulated touch, viewport limits, persistence, reset,
+  keyboard, map not panned (33 checks). Not tested: physical devices, or
+  dragging over a map with movable objects.
 
 **Automated-test gaps:** the repository tests cover the chat model and server
 rules only. Nothing automated covers `useWorldChat` (stream reopening, read

@@ -46,7 +46,8 @@ const SCRIPTS = [
   'create-world-map-pin-settings-schema.mjs',
   'alter-map-pins-artwork-adjustment.mjs',
   'create-campaigns-schema.mjs',
-  'create-map-layer-stack-schema.mjs'
+  'create-map-layer-stack-schema.mjs',
+  'create-chat-schema.mjs'
 ]
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url))

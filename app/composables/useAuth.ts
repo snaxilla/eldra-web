@@ -137,7 +137,7 @@ export function useAuth() {
     // failure only appeared on reload.
     const headers = import.meta.server ? useRequestHeaders(['cookie']) : undefined
 
-    const response = await $fetch<AuthMeResponse>('/api/auth/me', {
+    const response = await $fetch<AuthMeResponse, '/api/auth/me'>('/api/auth/me', {
       method: 'GET',
       credentials: 'include',
       headers
@@ -159,7 +159,7 @@ export function useAuth() {
   // server/api/auth/login.post.ts) is what tells the two apart. This
   // composable does not need to know which one it was handed.
   async function login(username: string, password: string) {
-    const response = await $fetch<LoginResponse>('/api/auth/login', {
+    const response = await $fetch<LoginResponse, '/api/auth/login'>('/api/auth/login', {
       method: 'POST',
       body: { username, password },
       credentials: 'include'
@@ -180,7 +180,7 @@ export function useAuth() {
   }
 
   async function logout() {
-    await $fetch('/api/auth/logout', {
+    await $fetch<unknown, '/api/auth/logout'>('/api/auth/logout', {
       method: 'POST',
       credentials: 'include'
     })

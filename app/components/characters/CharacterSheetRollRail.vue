@@ -64,6 +64,7 @@
 // code (`loadMoreRolls`, `rollManualDie`, `rollVisibility`) needed no changes
 // beyond swapping which component it mounts.
 
+import ChatPanel from '~/components/chat/ChatPanel.vue'
 import CharacterSheetRollRailEntry from '~/components/characters/CharacterSheetRollRailEntry.vue'
 import WorldManualDiceRack from '~/components/world/WorldManualDiceRack.vue'
 import type { ManualDieOption } from '~/lib/rolls/requests'
@@ -104,6 +105,48 @@ const emit = defineEmits<{
 const collapsed = ref(props.defaultCollapsed)
 
 const latestRoll = computed(() => props.rolls[0] ?? null)
+
+// Rolls / Chat. Which tab shows is the shared "Chat is open" state, so an
+// open Chat carries on in the floating window after leaving the sheet, and
+// one already open arrives here as the Chat tab. Narrow screens show Chat in
+// its own full-height panel (ChatHost) instead of inside this rail.
+const chat = useWorldChat()
+const embedded = useState<boolean>('eldra-chat-embedded', () => false)
+const narrow = ref(false)
+const mounted = ref(false)
+const chatTab = computed(() => mounted.value && chat.state.value.open && !chat.state.value.minimized)
+
+let narrowQuery: MediaQueryList | null = null
+function onNarrowChange() {
+  narrow.value = Boolean(narrowQuery?.matches)
+}
+
+onMounted(() => {
+  mounted.value = true
+  embedded.value = true
+  narrowQuery = window.matchMedia('(max-width: 767px)')
+  narrowQuery.addEventListener('change', onNarrowChange)
+  onNarrowChange()
+})
+onBeforeUnmount(() => {
+  embedded.value = false
+  narrowQuery?.removeEventListener('change', onNarrowChange)
+})
+
+watch(chatTab, (isChat) => {
+  if (isChat) collapsed.value = false
+}, { immediate: true })
+
+function toggleCollapsed() {
+  collapsed.value = !collapsed.value
+  // A collapsed rail is not showing Chat.
+  if (collapsed.value && chatTab.value) chat.setOpen(false)
+}
+
+function openChat() {
+  collapsed.value = false
+  chat.setOpen(true)
+}
 </script>
 
 <template>
@@ -122,7 +165,7 @@ const latestRoll = computed(() => props.rolls[0] ?? null)
         :aria-expanded="!collapsed"
         :aria-label="collapsed ? 'Expand Roll Tray' : 'Collapse Roll Tray'"
         title="Roll Tray"
-        @click="collapsed = !collapsed"
+        @click="toggleCollapsed"
       >
         <UIcon
           name="i-lucide-dices"
@@ -148,6 +191,23 @@ const latestRoll = computed(() => props.rolls[0] ?? null)
         v-if="collapsed"
         class="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto py-2"
       >
+        <button
+          type="button"
+          class="relative inline-flex size-10 shrink-0 items-center justify-center text-eldra-text-soft hover:text-eldra-text-strong"
+          :aria-label="chat.unread.value ? `Open Chat, ${chat.unread.value} unread` : 'Open Chat'"
+          title="Chat"
+          @click="openChat"
+        >
+          <UIcon
+            name="i-lucide-message-circle"
+            class="size-5"
+          />
+          <span
+            v-if="chat.unread.value"
+            class="absolute right-0 top-0 rounded-full bg-eldra-accent px-1 text-[0.6rem] font-semibold text-eldra-ink"
+          >{{ chat.unread.value > 99 ? '99+' : chat.unread.value }}</span>
+        </button>
+
         <span
           v-if="latestRoll"
           class="font-mono text-xs font-semibold tabular-nums text-eldra-text-strong"
@@ -163,6 +223,46 @@ const latestRoll = computed(() => props.rolls[0] ?? null)
       </div>
 
       <template v-else>
+        <div
+          class="grid shrink-0 grid-cols-2 border-b border-eldra-accent/20 text-xs font-semibold uppercase tracking-[0.14em]"
+          role="tablist"
+          aria-label="Rolls or Chat"
+        >
+          <button
+            type="button"
+            role="tab"
+            class="py-2 transition"
+            :class="chatTab ? 'text-eldra-text-faint hover:text-eldra-text-soft' : 'eldra-well text-eldra-text-strong'"
+            :aria-selected="!chatTab"
+            @click="chat.setOpen(false)"
+          >
+            Rolls
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="py-2 transition"
+            :class="chatTab ? 'eldra-well text-eldra-text-strong' : 'text-eldra-text-faint hover:text-eldra-text-soft'"
+            :aria-selected="chatTab"
+            @click="openChat"
+          >
+            Chat
+            <span
+              v-if="chat.unread.value"
+              class="ml-1 rounded-full bg-eldra-accent px-1.5 text-[0.6rem] text-eldra-ink"
+            >{{ chat.unread.value > 99 ? '99+' : chat.unread.value }}</span>
+          </button>
+        </div>
+      </template>
+
+      <div
+        v-if="!collapsed && chatTab && !narrow"
+        class="min-h-0 flex-1"
+      >
+        <ChatPanel />
+      </div>
+
+      <template v-if="!collapsed && (!chatTab || narrow)">
         <!-- Private/Table -- stays visible directly under the header,
              never nested inside the scrolling history region below. -->
         <div

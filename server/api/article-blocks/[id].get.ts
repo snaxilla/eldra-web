@@ -1,3 +1,7 @@
+// External (Directus) URLs, not this app's routes: ofetch directly, so
+// TypeScript does not match them against every server route's types.
+import { ofetch } from 'ofetch'
+
 export default defineEventHandler(async (event) => {
   const config = useRuntimeConfig()
   const id = getRouterParam(event, 'id')
@@ -20,6 +24,6 @@ export default defineEventHandler(async (event) => {
     headers.Authorization = `Bearer ${config.directusToken}`
   }
 
-  const res = await $fetch<{ data: any[] }>(url.toString(), { headers })
+  const res = await ofetch<{ data: any[] }>(url.toString(), { headers })
   return res.data
 })

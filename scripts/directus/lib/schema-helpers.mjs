@@ -41,6 +41,7 @@ const DATA_TYPES = {
   text: 'text',
   json: 'json',
   integer: 'integer',
+  bigInteger: 'bigint',
   float: 'double precision',
   boolean: 'boolean',
   timestamp: 'timestamp with time zone',
@@ -52,6 +53,7 @@ const INTERFACES = {
   text: 'input-multiline',
   json: 'input-code',
   integer: 'input',
+  bigInteger: 'input',
   float: 'input',
   boolean: 'boolean',
   timestamp: 'datetime',
@@ -103,7 +105,7 @@ export function buildCollectionPayload(spec) {
       display_template: spec.displayTemplate || null,
       hidden: false,
       singleton: false,
-      accountability: 'all'
+      accountability: spec.accountability === undefined ? 'all' : spec.accountability
     },
     schema: { name: spec.collection },
     // The primary key type cannot be changed after creation, so it is
@@ -119,7 +121,7 @@ export function buildCollectionPayload(spec) {
   }
 }
 
-async function listCollections(dx) {
+export async function listCollections(dx) {
   const res = await dx('/collections')
   return new Set((Array.isArray(res?.data) ? res.data : []).map((row) => String(row?.collection || '')).filter(Boolean))
 }

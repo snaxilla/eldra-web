@@ -1,5 +1,15 @@
 import type { H3Event } from 'h3'
 import { isRollPerfVerbose } from './roll-perf-flag'
+import type { ofetch } from 'ofetch'
+
+// Every URL here is the external Directus server, never one of this app's own
+// routes. Typing the call as plain ofetch stops TypeScript matching a
+// `${string}/...` URL against every server route's types (which exceeds its
+// instantiation limit as routes are added). Same global `$fetch` at runtime.
+// `{}` is what these calls have always typed as here; callers are unchanged.
+function directusFetch(url: string, options?: Parameters<typeof ofetch>[1]): Promise<NonNullable<unknown>> {
+  return ($fetch as unknown as typeof ofetch)(url, options)
+}
 
 function getRuntimeDirectusConfig() {
   const config = useRuntimeConfig()
@@ -291,7 +301,7 @@ export async function refreshDirectusSession(event: H3Event, signal?: AbortSigna
   const { baseUrl } = getRuntimeDirectusConfig()
 
   try {
-    const response: any = await $fetch(`${baseUrl}/auth/refresh`, {
+    const response: any = await directusFetch(`${baseUrl}/auth/refresh`, {
       method: 'POST',
       body: { refresh_token: refreshToken },
       ...(signal ? { signal } : {})
@@ -403,7 +413,7 @@ export async function directusServiceRequest(path: string, options: any = {}) {
   }
 
   if (!isRollPerfVerbose()) {
-    return await $fetch(`${baseUrl}${path}`, {
+    return await directusFetch(`${baseUrl}${path}`, {
       ...options,
       headers
     })
@@ -412,7 +422,7 @@ export async function directusServiceRequest(path: string, options: any = {}) {
   const seq = ++rollPerfVerboseSeq
   const start = performance.now()
   try {
-    return await $fetch(`${baseUrl}${path}`, {
+    return await directusFetch(`${baseUrl}${path}`, {
       ...options,
       headers
     })
@@ -514,7 +524,7 @@ export async function directusRequest(path: string, options: any = {}, event?: H
     delete headers.Authorization
   }
 
-  return await $fetch(`${baseUrl}${path}`, {
+  return await directusFetch(`${baseUrl}${path}`, {
     ...fetchOptions,
     headers
   })

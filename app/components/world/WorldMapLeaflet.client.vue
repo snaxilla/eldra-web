@@ -270,6 +270,7 @@ const props = defineProps<{
   selectedRoadId?: string | null
   selectedLabelId?: string | null
   selectedOverlayId?: string | null
+  selectedTokenId?: string | null
   // Live-preview override for the Road currently open in the editor.
   // Read-only from this component's perspective -- never written back,
   // never persisted from here. Only applies to the Road matching
@@ -303,7 +304,7 @@ const props = defineProps<{
   // object row is clicked. A NEW object (fresh `nonce`) per click, so
   // clicking the already-selected row refocuses it. View-only: never
   // alters selection, scene data or coordinates.
-  focusRequest?: { kind: 'pin' | 'label' | 'road' | 'overlay'; objectId: string; nonce: number } | null
+  focusRequest?: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number } | null
 }>()
 
 // Named-tuple defineEmits syntax (this repo's own established convention --
@@ -328,6 +329,7 @@ const emit = defineEmits<{
   'select-road': [id: string, options?: { force?: boolean }]
   'select-label': [id: string, options?: { force?: boolean }]
   'select-overlay': [id: string, options?: { force?: boolean }]
+  'select-token': [id: string]
   // The map's own extent in pin/object coordinate space (tiled: original
   // pixel size; untiled: image size). Overlays are authored in this space.
   'map-extent': [extent: { width: number; height: number }]
@@ -347,6 +349,7 @@ const emit = defineEmits<{
       | { kind: 'pin' | 'label'; objectId: string; x: number; y: number }
       | { kind: 'road'; objectId: string; coordinates: Array<{ x: number; y: number }> }
       | { kind: 'overlay'; objectId: string; x: number; y: number }
+      | { kind: 'token'; objectId: string; x: number; y: number }
   ]
   // Universal Move tool, overlapping objects -- fired instead of starting a
   // drag when a pointerdown's hit-test finds MULTIPLE eligible objects at
@@ -395,6 +398,8 @@ type LeafletPositionableLayer = {
   setLatLngs?: (latlngs: unknown[]) => void
   setBounds?: (bounds: unknown) => void
 }
+type LeafletClickEvent = { originalEvent?: MouseEvent }
+let tokenLayer: LeafletLayerGroupLike | null = null
 let labelLayer: LeafletLayerGroupLike | null = null
 let roadRubberBandLine: any = null
 let roadDraftLastVertex: any = null
@@ -534,6 +539,7 @@ const resolvedImageOverlays = computed<StackedObject[]>(() => collectStackedObje
 const resolvedRoads = computed<StackedObject[]>(() => collectStackedObjects('roads', 'road'))
 
 const resolvedLabels = computed<StackedObject[]>(() => collectStackedObjects('labels', 'label'))
+const resolvedTokens = computed<StackedObject[]>(() => collectStackedObjects('tokens', 'token'))
 
 // ---- Real stacking across Leaflet panes ----------------------------------
 // One Leaflet pane per stack layer, z-indexed by the layer's rank and given
@@ -829,6 +835,7 @@ async function ensureMap() {
     renderRoads()
     renderPins()
     renderLabels()
+    renderTokens()
     // Inset padding is constant in screen pixels, so its size in map
     // units changes with zoom.
     if (hasViewportInsets() || focusPaddingOverride) applyMaxBounds()
@@ -883,6 +890,11 @@ function clearMap() {
   if (labelLayer && map) {
     map.removeLayer(labelLayer)
     labelLayer = null
+  }
+
+  if (tokenLayer && map) {
+    map.removeLayer(tokenLayer)
+    tokenLayer = null
   }
 
   if (tileLayer && map) {
@@ -1072,6 +1084,7 @@ function cancelObjectDrag() {
   if (drag.kind === 'label') renderLabels()
   if (drag.kind === 'road') renderRoads()
   if (drag.kind === 'overlay') renderImageOverlays()
+  if (drag.kind === 'token') renderTokens()
 }
 
 function pointerEventMapPoint(e: PointerEvent): { x: number; y: number } {
@@ -1130,6 +1143,7 @@ function handleObjectDragPointerUp(e: PointerEvent) {
     if (drag.kind === 'label') emit('select-label', drag.objectId)
     if (drag.kind === 'road') emit('select-road', drag.objectId)
     if (drag.kind === 'overlay') emit('select-overlay', drag.objectId)
+    if (drag.kind === 'token') emit('select-token', drag.objectId)
     return
   }
 
@@ -1147,7 +1161,7 @@ function handleObjectDragPointerUp(e: PointerEvent) {
   if (drag.basePosition) {
     const final = translatePosition(drag.basePosition, dx, dy)
     endObjectDrag()
-    emit('move-object', { kind: drag.kind as 'pin' | 'label' | 'overlay', objectId: drag.objectId, x: final.x, y: final.y })
+    emit('move-object', { kind: drag.kind as 'pin' | 'label' | 'overlay' | 'token', objectId: drag.objectId, x: final.x, y: final.y })
     return
   }
 
@@ -1285,7 +1299,18 @@ function findMovableHitCandidates(containerPoint: { x: number; y: number }): Mov
     }
   }
 
-  return candidates
+  for (const token of resolvedTokens.value || []) {
+    const position = tokenPosition(token)
+    if (!position) continue
+    const distancePx = distanceBetweenPoints(containerPoint, map.latLngToContainerPoint(mapPointFor(position)))
+    if (distancePx <= Math.max(MOVE_POINT_HIT_RADIUS_PX, tokenPixelSize(token) / 2)) {
+      candidates.push({ kind: 'token', objectId: String(token.objectId), label: String(token.name || 'Token'), distancePx, stackRank: token.stackRank })
+    }
+  }
+
+  // Outside the Move tool only pins and tokens respond to a click, so only
+  // they are offered.
+  return props.moveMode ? candidates : candidates.filter((candidate) => candidate.kind === 'pin' || candidate.kind === 'token')
 }
 
 // Whichever single movable object is currently selected, any kind -- the
@@ -1300,6 +1325,7 @@ function currentSelection(): { kind: MovableObjectKind; objectId: string } | nul
   if (props.selectedLabelId) return { kind: 'label', objectId: String(props.selectedLabelId) }
   if (props.selectedRoadId) return { kind: 'road', objectId: String(props.selectedRoadId) }
   if (props.selectedOverlayId) return { kind: 'overlay', objectId: String(props.selectedOverlayId) }
+  if (props.selectedTokenId) return { kind: 'token', objectId: String(props.selectedTokenId) }
   return null
 }
 
@@ -1320,7 +1346,11 @@ function startMoveGesture(kind: MovableObjectKind, objectId: string, nativeEvent
 
   const containerPoint = map.mouseEventToContainerPoint(nativeEvent)
   const candidates = findMovableHitCandidates(containerPoint)
-  const decision = resolveHitDecision(candidates, currentSelection())
+  // A selection that cannot be dragged (a pin in Play mode, someone else's
+  // token) must not be "preferred" over the token being grabbed.
+  const selection = currentSelection()
+  const draggable = selection && moveTargets.has(moveTargetKey(selection.kind, selection.objectId))
+  const decision = resolveHitDecision(candidates, props.moveMode || draggable ? selection : null)
 
   if (decision.decision === 'ambiguous') {
     nativeEvent.stopPropagation()
@@ -1354,6 +1384,7 @@ function startMoveGesture(kind: MovableObjectKind, objectId: string, nativeEvent
     if (target.kind === 'label') emit('select-label', target.objectId, { force: true })
     if (target.kind === 'road') emit('select-road', target.objectId, { force: true })
     if (target.kind === 'overlay') emit('select-overlay', target.objectId, { force: true })
+    if (target.kind === 'token') emit('select-token', target.objectId)
   }
 
   // Begins the drag on THIS SAME gesture, using the target's own
@@ -1404,6 +1435,12 @@ function checkActiveDragForRemoteConflict(kind: MovableObjectKind) {
       ? { x: Number(coordinates.x), y: Number(coordinates.y) }
       : null
     changed = hasRemoteAnchorChanged(drag.basePosition, livePosition)
+  } else if (kind === 'token') {
+    const live = (resolvedTokens.value || []).find((t) => String(t.objectId) === drag.objectId)
+    // A token also stops being draggable when its layer is locked or the
+    // viewer loses control of it.
+    changed = hasRemoteAnchorChanged(drag.basePosition, live ? tokenPosition(live) : null)
+      || (live != null && (live.properties?.canMove !== true || !canDragObject(null, { locked: live.stackLocked })))
   } else if (kind === 'overlay') {
     const live = (resolvedImageOverlays.value || []).find((o) => String(o.objectId) === drag.objectId)
     const rect = live ? overlayRectOf(live) : null
@@ -1761,6 +1798,7 @@ function renderPins() {
     marker.on('click', (e: any) => {
       if (shouldSuppressClick()) return
       e.originalEvent?.stopPropagation()
+      if (offerStackedTokens(e.originalEvent)) return
       emit('select-pin', pin.id)
     })
 
@@ -1790,6 +1828,115 @@ function renderPins() {
     }
   }
 }
+
+function tokenPosition(token: StackedObject): { x: number; y: number } | null {
+  const x = Number(token.geometry?.coordinates?.x)
+  const y = Number(token.geometry?.coordinates?.y)
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null
+}
+
+// Token size is stored in map units, so it scales exactly with the map. A
+// floor keeps it clickable when zoomed far out.
+function tokenPixelSize(token: StackedObject): number {
+  const units = Number(token.properties?.size) || 0
+  return Math.max(18, (units / mapCoordinateScale()) * Math.pow(2, map.getZoom()))
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
+}
+
+function makeTokenHtml(token: StackedObject, selected: boolean): string {
+  const name = String(token.name || 'Token')
+  const art = String(token.properties?.artUrl || '')
+  const classes = [
+    'eldra-token',
+    token.properties?.sourceType === 'enemy' ? 'eldra-token-enemy' : '',
+    token.properties?.visibility === 'private' ? 'eldra-token-private' : '',
+    selected ? 'eldra-token-selected' : '',
+  ].filter(Boolean).join(' ')
+  return `<div class="${classes}" data-token-id="${escapeHtml(token.objectId)}">`
+    + `<span class="eldra-token-initial">${escapeHtml(name.charAt(0).toUpperCase())}</span>`
+    + (art ? `<img src="${escapeHtml(art)}" alt="" draggable="false" onerror="this.remove()">` : '')
+    + `</div>`
+}
+
+// Shows the overlap chooser when a click lands on a token stacked with
+// something else and none of them is selected yet.
+function offerStackedTokens(nativeEvent: MouseEvent | undefined): boolean {
+  if (!map || !nativeEvent) return false
+  const candidates = findMovableHitCandidates(map.mouseEventToContainerPoint(nativeEvent))
+  if (!candidates.some((candidate) => candidate.kind === 'token')) return false
+  const decision = resolveHitDecision(candidates, currentSelection())
+  if (decision.decision !== 'ambiguous') return false
+  emit('overlap-candidates', { candidates: decision.candidates, clientX: nativeEvent.clientX, clientY: nativeEvent.clientY })
+  return true
+}
+
+function renderTokens() {
+  if (!L || !map || !currentBounds) return
+  // Same guard as renderPins: never rebuild the element being dragged.
+  if (activeObjectDrag?.kind === 'token') return
+  clearMoveTargetsForKind('token')
+
+  const group: LeafletLayerGroupLike = tokenLayer ?? L.layerGroup().addTo(map)
+  tokenLayer = group
+  group.clearLayers()
+  ensureStackPanes()
+
+  for (const token of resolvedTokens.value || []) {
+    const position = tokenPosition(token)
+    if (!position) continue
+    const id = String(token.objectId)
+    const size = tokenPixelSize(token)
+    const marker = L.marker(mapPointFor(position), {
+      pane: paneFor(token.stackLayerId),
+      zIndexOffset: (token.orderInLayer ?? 0) * WITHIN_LAYER_Z_STEP,
+      keyboard: true,
+      alt: String(token.name || 'Token'),
+      icon: L.divIcon({
+        className: 'eldra-leaflet-token',
+        html: makeTokenHtml(token, id === props.selectedTokenId),
+        iconSize: [size, size],
+        iconAnchor: [size / 2, size / 2],
+        tooltipAnchor: [0, -size / 2],
+      }),
+    })
+    marker.bindTooltip(escapeHtml(token.name), { direction: 'top', className: 'eldra-pin-tooltip' })
+    marker.addTo(group)
+
+    const element = marker.getElement()
+    if (element && token.properties?.canMove === true && canDragObject(null, { locked: token.stackLocked })) {
+      // The drag controller also handles the plain click.
+      registerMoveTarget('token', id, element, marker, { basePosition: position })
+      element.addEventListener('pointerdown', (e: PointerEvent) => {
+        if (e.button === 0) startMoveGesture('token', id, e)
+      })
+      element.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter') emit('select-token', id)
+      })
+      marker.on('click', (e: LeafletClickEvent) => e.originalEvent?.stopPropagation())
+    } else {
+      marker.on('click', (e: LeafletClickEvent) => {
+        if (shouldSuppressClick()) return
+        e.originalEvent?.stopPropagation()
+        if (offerStackedTokens(e.originalEvent)) return
+        emit('select-token', id)
+      })
+    }
+  }
+}
+
+// Map coordinates under a viewport point, or null when the point is not on the
+// map itself (a panel or control is in the way).
+function clientPointToMap(clientX: number, clientY: number): { x: number; y: number } | null {
+  if (!map || !rootEl.value) return null
+  const target = document.elementFromPoint(clientX, clientY)
+  if (!target || !rootEl.value.contains(target as never) || target.closest('.leaflet-control')) return null
+  return coordsFromLatLng(map.mouseEventToLatLng({ clientX, clientY } as MouseEvent))
+}
+
+defineExpose({ clientPointToMap })
 
 function renderLabels() {
   if (!L || !map) return
@@ -2025,6 +2172,12 @@ function focusTargetFor(request: NonNullable<typeof props.focusRequest>): FocusT
       .filter(Boolean)
     if (!latLngs.length) return null
     return { kind: 'extent', bounds: L.latLngBounds(latLngs) as BoundsLike }
+  }
+
+  if (request.kind === 'token') {
+    const token = (resolvedTokens.value || []).find((candidate) => String(candidate.objectId) === id)
+    const position = token ? tokenPosition(token) : null
+    return position ? { kind: 'point', latlng: mapPointFor(position) } : null
   }
 
   const overlay = (resolvedImageOverlays.value || []).find((candidate) => String(candidate.objectId) === id)
@@ -2296,6 +2449,7 @@ async function renderMap() {
   attemptInitialFit()
 
   renderPins()
+  renderTokens()
 }
 
 watch(
@@ -2362,6 +2516,20 @@ watch(
 )
 
 watch(
+  () => resolvedTokens.value,
+  () => {
+    checkActiveDragForRemoteConflict('token')
+    renderTokens()
+  },
+  { deep: true }
+)
+
+watch(
+  () => props.selectedTokenId,
+  () => renderTokens()
+)
+
+watch(
   () => resolvedLabels.value,
   () => {
     checkActiveDragForRemoteConflict('label')
@@ -2378,6 +2546,7 @@ watch(
     renderRoads()
     renderPins()
     renderLabels()
+    renderTokens()
   },
   { deep: true }
 )
@@ -2540,6 +2709,54 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* Click-to-place: the next click is a position, even on top of a marker. */
+.eldra-placing :deep(.leaflet-marker-icon),
+.eldra-placing :deep(.leaflet-interactive) {
+  pointer-events: none !important;
+}
+
+:deep(.eldra-token) {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 9999px;
+  border: 2px solid var(--color-eldra-accent, #c9a45a);
+  background: var(--color-eldra-panel, #14110c);
+  color: var(--color-eldra-text-strong, #f4ecd8);
+  font-weight: 700;
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+:deep(.eldra-token img) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+:deep(.eldra-token-enemy) {
+  border-color: #b4503c;
+}
+
+:deep(.eldra-token-private) {
+  border-style: dashed;
+  opacity: 0.65;
+}
+
+:deep(.eldra-token-selected) {
+  outline: 3px solid var(--color-eldra-accent-bright, #e8c67a);
+  outline-offset: 2px;
+}
+
 :deep(.leaflet-container) {
   width: 100%;
   height: 100%;

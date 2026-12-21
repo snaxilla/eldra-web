@@ -40,6 +40,10 @@ import {
 // above: a genuinely NEW import should not add to the pre-existing
 // "imports after definePageMeta" debt count.
 import MapObjectOverlapChooser, { type OverlapCandidate } from '~/components/world/map/MapObjectOverlapChooser.vue'
+import MapPartyRail from '~/components/world/map/MapPartyRail.vue'
+import MapAddTokenPanel from '~/components/world/map/MapAddTokenPanel.vue'
+import MapTokenControls from '~/components/world/map/MapTokenControls.vue'
+import { defaultTokenSizeForExtent, type TokenSourceType } from '~/lib/eldra/map-token'
 
 definePageMeta({
   layout: 'world-workspace'
@@ -1265,11 +1269,28 @@ const stackLayersForScene = computed(() => {
   }))
 })
 
+// Tokens arrive already filtered and assigned to layers by the server; this is
+// only their Scene Graph shape.
+const mapTokens = useMapTokens(worldId, currentMapId)
+const tokenLayerObjects = computed<LayerObject[]>(() => mapTokens.tokens.value.map((token) => ({
+  objectId: token.id,
+  objectType: 'token',
+  objectSchemaVersion: '1',
+  visible: true,
+  name: token.name,
+  geometry: { type: 'point', coordinates: { x: token.x, y: token.y } },
+  properties: { ...token },
+  style: {},
+  createdAt: '',
+  updatedAt: '',
+})))
+
 const stackObjectSources = computed<Record<LayerContentType, LayerObject[]>>(() => ({
   'pins': pinLayerObjects.value,
   'image-overlays': runtimeImageOverlayObjects.value,
   'roads': runtimeRoadObjects.value,
   'labels': runtimeLabelObjects.value,
+  'tokens': tokenLayerObjects.value,
 }))
 
 const scene = computed<SceneModel>(() => {
@@ -1286,6 +1307,7 @@ const scene = computed<SceneModel>(() => {
   }
   const placementFor = (object: LayerObject, type: LayerContentType) => {
     const id = String(object.objectId)
+    if (type === 'tokens') return { layerId: String(object.properties.layerId), order: Number(object.properties.order) }
     return (type === 'pins' ? pinPlacements[id] : placements[id]) || null
   }
 
@@ -1672,6 +1694,13 @@ watch(
 // `mapImageUrl`, which cannot change for a map whose id didn't change, so
 // the renderer is never remounted by this handler.
 async function handleMapVisibilityStreamEvent(streamEvent: MapVisibilityStreamEvent) {
+  if (streamEvent.reason === 'broadcast' && streamEvent.scope === 'tokens') {
+    await mapTokens.load()
+    return
+  }
+  void mapTokens.load()
+  if (streamEvent.reason === 'catch-up') void mapTokens.loadRail()
+
   // Map Pin Configuration pass -- 'pin-settings' is a World-scoped catalog
   // (Pin Types/Marker Styles/Colors), unlike 'map'/'layer-objects'/'pins'
   // which are all scoped to the ACTIVE map. Deliberately handled here,
@@ -1749,6 +1778,173 @@ function selectRoad(id: string, options?: { force?: boolean }) {
 
 const selectedPin = computed(() => pins.value.find((p) => p.id === selectedPinId.value) || null)
 
+// ---- Tokens and the Party rail -------------------------------------------
+// The inspector shows one thing: a token, a roster character, or a pin.
+const selectedTokenId = ref('')
+const railCharacterId = ref('')
+const selectedToken = computed(() => mapTokens.tokens.value.find((token) => token.id === selectedTokenId.value) || null)
+
+function clearTokenSelection() {
+  selectedTokenId.value = ''
+  railCharacterId.value = ''
+}
+
+function selectToken(id: string) {
+  selectedPinId.value = null
+  selectedRoadId.value = null
+  searchSelectedEntity.value = null
+  closeLabelEditor()
+  railCharacterId.value = ''
+  selectedTokenId.value = id
+}
+
+function tokenForCharacter(entityId: string) {
+  return mapTokens.tokens.value.find((token) => token.sourceType === 'character' && token.source?.ref === entityId) || null
+}
+
+const placedCharacterIds = computed(() => mapTokens.tokens.value
+  .filter((token) => token.sourceType === 'character' && token.source)
+  .map((token) => token.source!.ref))
+
+// Opens the character. Never moves the camera.
+function openRosterCharacter(entityId: string) {
+  selectedPinId.value = null
+  selectedRoadId.value = null
+  searchSelectedEntity.value = null
+  closeLabelEditor()
+  selectedTokenId.value = tokenForCharacter(entityId)?.id || ''
+  railCharacterId.value = entityId
+}
+
+const inspectedCharacterId = computed(() => railCharacterId.value
+  || (selectedToken.value?.sourceType === 'character' ? selectedToken.value.source?.ref || '' : ''))
+const inspectedMember = computed(() => mapTokens.rail.value.members.find((member) => member.entityId === inspectedCharacterId.value) || null)
+
+const tokenContextEntity = computed(() => {
+  const token = selectedToken.value
+  const member = inspectedMember.value
+  if (!token && !member) return null
+  const source = token?.source
+  return {
+    resolved: true,
+    id: token?.id || member!.entityId,
+    title: token?.name || member!.name,
+    displayType: (token?.sourceType ?? 'character') === 'enemy' ? 'Enemy' : 'Character',
+    summary: source?.summary || member?.summary || '',
+    imageUrl: token?.artUrl || member?.imageUrl || '',
+    detailLines: source?.detailLines || [],
+    tags: token?.visibility === 'private' ? ['Hidden from players'] : [],
+  }
+})
+
+const inspectorLinks = computed(() => {
+  const source = selectedToken.value?.source
+  if (source) return { sheetUrl: source.sheetUrl, articleUrl: source.articleUrl }
+  const id = inspectedMember.value?.entityId
+  return id
+    ? { sheetUrl: `/worlds/${worldId.value}/entities/${id}/sheet`, articleUrl: `/worlds/${worldId.value}/entities/${id}` }
+    : { sheetUrl: '', articleUrl: '' }
+})
+
+type Placing = { sourceType: TokenSourceType; sourceRef: string; name: string }
+const placing = ref<Placing | null>(null)
+const showAddToken = ref(false)
+const addTokenVisible = ref(false)
+const mapRenderer = ref<{ clientPointToMap: (x: number, y: number) => { x: number; y: number } | null } | null>(null)
+
+async function placeToken(source: Placing, coords: { x: number; y: number }) {
+  const result = await mapTokens.place({
+    sourceType: source.sourceType,
+    sourceRef: source.sourceRef,
+    x: coords.x,
+    y: coords.y,
+    size: defaultTokenSizeForExtent(mapExtent.value),
+    // The Layers panel's "new tokens go here" (the server honors it for the
+    // Owner/GM only).
+    layerId: layerStack.activeLayerByType.value.tokens,
+    ...(source.sourceType === 'enemy' ? { visible: addTokenVisible.value } : {}),
+  })
+  if (result && layerStack.hiddenLayerIds.value.includes(result.token.layerId)) {
+    mapTokens.notice.value = 'Placed, but you have that token layer hidden in Layers.'
+  }
+}
+
+function onRosterDrop(payload: { entityId: string; clientX: number; clientY: number }) {
+  const coords = mapRenderer.value?.clientPointToMap(payload.clientX, payload.clientY)
+  const member = mapTokens.rail.value.members.find((item) => item.entityId === payload.entityId)
+  if (coords && member) void placeToken({ sourceType: 'character', sourceRef: member.entityId, name: member.name }, coords)
+}
+
+function startPlacingInspected() {
+  const member = inspectedMember.value
+  if (!member) return
+  placing.value = { sourceType: 'character', sourceRef: member.entityId, name: member.name }
+  // On a narrow screen the inspector covers the whole map.
+  if (window.matchMedia('(max-width: 767px)').matches) clearTokenSelection()
+}
+
+function closeAddToken() {
+  showAddToken.value = false
+  if (placing.value?.sourceType === 'enemy') placing.value = null
+}
+
+async function removeSelectedToken() {
+  const token = selectedToken.value
+  if (!token) return
+  clearTokenSelection()
+  await mapTokens.remove(token.id)
+}
+
+function onPlacingKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') placing.value = null
+}
+
+// Ownership and Party changes send no nudge, so the roster and controls are
+// also re-read periodically.
+let tokenRefreshTimer: ReturnType<typeof setInterval> | null = null
+onMounted(() => {
+  mapTokens.loadRail()
+  mapTokens.load()
+  window.addEventListener('keydown', onPlacingKeydown)
+  tokenRefreshTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible') return
+    void mapTokens.load()
+    void mapTokens.loadRail()
+  }, 30000)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onPlacingKeydown)
+  if (tokenRefreshTimer) clearInterval(tokenRefreshTimer)
+})
+
+watch(currentMapId, () => {
+  clearTokenSelection()
+  placing.value = null
+  if (import.meta.client) void mapTokens.load()
+})
+
+watch([selectedPinId, selectedRoadId, selectedLabelId, selectedOverlayId], (ids) => {
+  if (ids.some(Boolean)) clearTokenSelection()
+})
+
+watch(selectedToken, (token) => {
+  if (!token && selectedTokenId.value) {
+    selectedTokenId.value = ''
+    mapTokens.notice.value = 'The token you had selected was removed or hidden.'
+  }
+})
+
+const inspectorOpen = computed(() => Boolean(
+  tokenContextEntity.value
+  || (selectedPin.value && mode.value === 'play')
+  || searchSelectedEntity.value
+))
+// How far the rail must stand off the right edge to clear whatever is open.
+const rightPanelWidth = computed(() => {
+  if (showPinEditor.value || showImageOverlayEditor.value || selectedRoad.value || editingLabelDraft.value) return 420
+  return inspectorOpen.value ? 380 : 0
+})
+
 const selectedPinReadMoreUrl = computed(() => {
   if (!selectedPin.value?.entity?.id) return null
   return `/worlds/${worldId.value}/entities/${selectedPin.value.entity.id}`
@@ -1773,7 +1969,7 @@ const mapViewportInsets = computed(() => {
   if (!left) return { left: 0, right: 0 }
   let right = 0
   if (showPinEditor.value || showImageOverlayEditor.value) right = 420
-  else if (selectedPin.value && mode.value === 'play') right = 380
+  else if ((selectedPin.value && mode.value === 'play') || selectedTokenId.value || railCharacterId.value) right = 380
   return { left, right }
 })
 const savingPin = ref(false)
@@ -1841,13 +2037,14 @@ function onReorderObject(payload: { objectId: string; contentType: LayerContentT
 // Every object-row click also asks the renderer to bring the object into view
 // (a fresh request each time, so clicking the already-selected row refocuses
 // it). Layer-container rows never come through here.
-const focusRequest = ref<{ kind: 'pin' | 'label' | 'road' | 'overlay'; objectId: string; nonce: number } | null>(null)
+const focusRequest = ref<{ kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number } | null>(null)
 let focusNonce = 0
-const FOCUS_KIND_BY_CONTENT_TYPE: Record<LayerContentType, 'pin' | 'label' | 'road' | 'overlay'> = {
+const FOCUS_KIND_BY_CONTENT_TYPE: Record<LayerContentType, 'pin' | 'label' | 'road' | 'overlay' | 'token'> = {
   pins: 'pin',
   labels: 'label',
   roads: 'road',
-  'image-overlays': 'overlay'
+  'image-overlays': 'overlay',
+  'tokens': 'token'
 }
 
 function onSelectStackObject(payload: { layerId: string; contentType: LayerContentType; objectId: string }) {
@@ -1864,6 +2061,8 @@ function onSelectStackObject(payload: { layerId: string; contentType: LayerConte
   } else if (payload.contentType === 'roads') {
     selectedOverlayId.value = null
     selectRoad(payload.objectId, { force: true })
+  } else if (payload.contentType === 'tokens') {
+    selectToken(payload.objectId)
   } else if (payload.contentType === 'labels') {
     selectedOverlayId.value = null
     selectLabel(payload.objectId, { force: true })
@@ -1879,6 +2078,7 @@ const selectedForPanel = computed(() => {
   if (selectedRoadId.value) return { kind: 'road', id: String(selectedRoadId.value) }
   if (selectedLabelId.value) return { kind: 'label', id: String(selectedLabelId.value) }
   if (selectedOverlayId.value) return { kind: 'overlay', id: String(selectedOverlayId.value) }
+  if (selectedTokenId.value) return { kind: 'token', id: selectedTokenId.value }
   return null
 })
 
@@ -2091,6 +2291,14 @@ function openNewPinEditor(coords: { x: number; y: number }) {
 }
 
 function onMapClick(coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }) {
+  const source = placing.value
+  if (source) {
+    // A character is placed once; an enemy can be placed again and again.
+    if (source.sourceType === 'character') placing.value = null
+    void placeToken(source, { x: coords.x, y: coords.y })
+    return
+  }
+
   if (mode.value !== 'build') return
 
   if (activeBuildTool.value === 'pin') {
@@ -2109,6 +2317,7 @@ function onMapClick(coords: { x: number; y: number; nodeRef?: string | null; jun
 }
 
 function onMapDoubleClick(coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }) {
+  if (placing.value) return
   if (mode.value !== 'build' || activeBuildTool.value !== 'road') return
   void onRoadMapDoubleClick(coords)
 }
@@ -2139,6 +2348,7 @@ function chooseOverlapCandidate(candidate: OverlapCandidate) {
   if (candidate.kind === 'label') selectLabel(candidate.objectId, { force: true })
   if (candidate.kind === 'road') selectRoad(candidate.objectId, { force: true })
   if (candidate.kind === 'overlay') selectOverlay(candidate.objectId, { force: true })
+  if (candidate.kind === 'token') selectToken(candidate.objectId)
   closeOverlapChooser()
 }
 
@@ -2209,10 +2419,13 @@ async function reconcileAfterRoadMoveFailure(objectId: string, message: string) 
 // renderer's own cancel already restored ITS preview from a snapshot, and
 // a fresh fetch is what makes the rest of the page (any open editor,
 // `pins`/currentLabelObjects/currentRoadObjects) agree with that, too.
-async function handleMoveConflict(payload: { kind: 'pin' | 'label' | 'road' | 'overlay'; objectId: string }) {
+async function handleMoveConflict(payload: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string }) {
   const message = 'This object changed or was deleted by someone else while you were moving it. Your move was not saved; the latest version has been reloaded.'
 
-  if (payload.kind === 'pin') {
+  if (payload.kind === 'token') {
+    await mapTokens.load()
+    mapTokens.notice.value = message
+  } else if (payload.kind === 'pin') {
     await reconcileAfterPinMoveFailure(payload.objectId, message)
   } else if (payload.kind === 'label') {
     await reconcileAfterLabelMoveFailure(payload.objectId, message)
@@ -2247,7 +2460,13 @@ async function handleMoveObject(
     | { kind: 'pin' | 'label'; objectId: string; x: number; y: number }
     | { kind: 'road'; objectId: string; coordinates: Array<{ x: number; y: number }> }
     | { kind: 'overlay'; objectId: string; x: number; y: number }
+    | { kind: 'token'; objectId: string; x: number; y: number }
 ) {
+  if (payload.kind === 'token') {
+    await mapTokens.update(payload.objectId, { x: payload.x, y: payload.y })
+    return
+  }
+
   if (payload.kind === 'overlay') {
     const mapId = currentMapId.value
     if (!mapId || !mapExtent.value) return
@@ -2803,7 +3022,9 @@ watch(pendingSearchSelection, async (selection) => {
 
     <div v-if="mapImageUrl" class="absolute inset-0 z-0">
       <WorldMapLeaflet
+        ref="mapRenderer"
         :key="`${worldId}-${selectedMapSlug}-${mapImageUrl}`"
+        :class="{ 'eldra-placing': placing }"
         :map-image-url="mapImageUrl"
         :scene="scene"
         :tile-enabled="activeMap?.tileEnabled"
@@ -2817,8 +3038,9 @@ watch(pendingSearchSelection, async (selection) => {
         :selected-road-id="selectedRoadId"
         :selected-label-id="selectedLabelId"
         :selected-overlay-id="selectedOverlayId"
+        :selected-token-id="selectedTokenId || null"
         :editing-road-style="editingRoadStylePreview"
-        :build-mode="mode === 'build' && (activeBuildTool === 'pin' || activeBuildTool === 'road' || activeBuildTool === 'text')"
+        :build-mode="Boolean(placing) || (mode === 'build' && (activeBuildTool === 'pin' || activeBuildTool === 'road' || activeBuildTool === 'text'))"
         :road-mode="mode === 'build' && activeBuildTool === 'road'"
         :move-mode="mode === 'build' && activeBuildTool === 'move'"
         :label-interactive="mode === 'build'"
@@ -2828,6 +3050,7 @@ watch(pendingSearchSelection, async (selection) => {
         @select-road="selectRoad"
         @select-label="selectLabel"
         @select-overlay="selectOverlay"
+        @select-token="selectToken"
         @map-extent="(extent) => (mapExtent = extent)"
         @map-click="onMapClick"
         @map-double-click="onMapDoubleClick"
@@ -2926,6 +3149,20 @@ watch(pendingSearchSelection, async (selection) => {
       </button>
 
       <button
+        v-if="mapTokens.rail.value.isManager"
+        type="button"
+        class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        :aria-pressed="showAddToken"
+        @click="showAddToken ? closeAddToken() : (showAddToken = true)"
+      >
+        <UIcon
+          name="i-lucide-user-plus"
+          class="eldra-map-control-icon h-4 w-4"
+        />
+        <span>Add Token</span>
+      </button>
+
+      <button
         v-if="mode === 'build'"
         type="button"
         class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
@@ -2992,7 +3229,79 @@ watch(pendingSearchSelection, async (selection) => {
 
 
 
+    <MapAddTokenPanel
+      v-if="showAddToken && mapImageUrl"
+      v-model:visible="addTokenVisible"
+      :world-id="worldId"
+      :selected-ref="placing?.sourceType === 'enemy' ? placing.sourceRef : ''"
+      class="absolute bottom-24 top-32 z-30 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] h-fit"
+      @choose="(enemy) => (placing = { sourceType: 'enemy', sourceRef: enemy.ref, name: enemy.name })"
+      @close="closeAddToken"
+    />
+
+    <div
+      v-if="mapImageUrl && mapTokens.rail.value.contexts.length"
+      class="pointer-events-none absolute bottom-24 top-32 z-20 flex flex-col items-end transition-[right] duration-200"
+      :class="rightPanelWidth ? 'max-md:hidden' : ''"
+      :style="{ right: `calc(${rightPanelWidth}px + 0.75rem)` }"
+    >
+      <MapPartyRail
+        class="pointer-events-auto max-h-full"
+        :contexts="mapTokens.rail.value.contexts"
+        :selected-key="mapTokens.rail.value.selectedKey"
+        :members="mapTokens.rail.value.members"
+        :placed-ids="placedCharacterIds"
+        :active-id="inspectedCharacterId"
+        @select-context="mapTokens.selectContext"
+        @open="openRosterCharacter"
+        @drop="onRosterDrop"
+      />
+    </div>
+
+    <div
+      v-if="placing || mapTokens.notice.value"
+      class="eldra-ornate-panel eldra-glass-surface absolute bottom-20 left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 border px-4 py-2 text-sm text-eldra-text"
+      role="status"
+      aria-live="polite"
+    >
+      <span v-if="mapTokens.notice.value">{{ mapTokens.notice.value }}</span>
+      <span v-else>Click the map to place {{ placing?.name }}</span>
+      <button
+        type="button"
+        class="text-xs uppercase tracking-wider text-eldra-text-faint hover:text-eldra-text"
+        @click="mapTokens.notice.value ? (mapTokens.notice.value = '') : (placing = null)"
+      >
+        {{ mapTokens.notice.value ? 'Dismiss' : 'Cancel' }}
+      </button>
+    </div>
+
     <WorldEntityContextDrawer
+      v-if="tokenContextEntity"
+      open
+      content="detail"
+      :entity="tokenContextEntity"
+      :world-id="worldId"
+      :mode="mode"
+      @close="clearTokenSelection"
+    >
+      <template #footer>
+        <MapTokenControls
+          :token="selectedToken"
+          :sheet-url="inspectorLinks.sheetUrl"
+          :article-url="inspectorLinks.articleUrl"
+          :can-place="Boolean(inspectedMember?.canPlace) && (!selectedToken || selectedToken.canMove)"
+          :extent="mapExtent"
+          @place="startPlacingInspected"
+          @resize="(size) => selectedToken && mapTokens.update(selectedToken.id, { size })"
+          @rename="(name) => selectedToken && mapTokens.update(selectedToken.id, { name })"
+          @visibility="(visibility) => selectedToken && mapTokens.update(selectedToken.id, { visibility })"
+          @remove="removeSelectedToken"
+        />
+      </template>
+    </WorldEntityContextDrawer>
+
+    <WorldEntityContextDrawer
+      v-else
       :open="Boolean((selectedPin && mode === 'play') || searchSelectedEntity)"
       :entity="searchSelectedEntity || selectedPinContextEntity"
       :world-id="worldId"

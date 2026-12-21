@@ -44,7 +44,7 @@
 // 'layer-stack' = the authored layer list/order/membership/properties changed
 // (carries no layer names or ids -- clients refetch through the authorized
 // routes, exactly like every other scope).
-export type MapVisibilityChangeScope = 'map' | 'layer-objects' | 'pins' | 'pin-settings' | 'layer-stack'
+export type MapVisibilityChangeScope = 'map' | 'layer-objects' | 'pins' | 'pin-settings' | 'layer-stack' | 'tokens'
 
 type MapRealtimeClient = {
   id: string

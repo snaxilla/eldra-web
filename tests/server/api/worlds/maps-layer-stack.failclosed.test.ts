@@ -137,6 +137,6 @@ describe('stack storage lost after a private custom layer was persisted', () => 
     atomic.__setMapLayerStackStoreForTesting(atomic.createInMemoryMapLayerStackStore())
     const stack = await loadMapLayerStack('99999999-9999-4999-8999-999999999999')
     expect(stack.persisted).toBe(false)
-    expect(stack.layers.map((l) => l.layerId)).toEqual(['image-overlays', 'roads', 'pins', 'labels'])
+    expect(stack.layers.map((l) => l.layerId)).toEqual(['image-overlays', 'roads', 'pins', 'tokens', 'labels'])
   })
 })

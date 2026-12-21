@@ -20,7 +20,7 @@
 // layer objects for a NEWLY active map on their own, so refetching here
 // too would just be a redundant second fetch for that case.
 export type MapVisibilityStreamReason = 'broadcast' | 'catch-up'
-export type MapVisibilityStreamScope = 'map' | 'layer-objects' | 'pins' | 'layer-stack'
+export type MapVisibilityStreamScope = 'map' | 'layer-objects' | 'pins' | 'layer-stack' | 'tokens'
 
 export type MapVisibilityRefetchPlan = {
   refreshLayerObjects: boolean

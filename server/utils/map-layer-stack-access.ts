@@ -28,6 +28,10 @@ export async function requireStackWriteAccess(
   contentType?: LayerContentType | null
 ): Promise<MapVisibilityInfo> {
   const mapInfo = await requireMapSceneWriteAccess(principal, worldId, mapId)
+  // Token placements are managed by the Owner/GM only.
+  if (contentType === 'tokens') {
+    requireCapability(principal as Principal, 'world.character.edit_any', { kind: 'world', worldId })
+  }
   if (contentType === 'pins') {
     requireCapability(principal as Principal, 'world.map.edit', { kind: 'world', worldId })
   }

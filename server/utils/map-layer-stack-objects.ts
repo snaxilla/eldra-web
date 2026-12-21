@@ -6,8 +6,9 @@ import type { LayerContentType, PlacementObject } from '../../app/lib/eldra/map-
 import type { ObjectCatalog } from './map-layer-stack'
 import { deleteLayerObject, listLayerObjects } from './scene-layer-objects'
 import { deletePin, listPinIdsForMap } from './map-pins'
+import { deleteTokenRow, listTokenRows } from './map-token-store'
 
-const OBJECT_TYPE_BY_CONTENT_TYPE: Record<Exclude<LayerContentType, 'pins'>, string> = {
+const OBJECT_TYPE_BY_CONTENT_TYPE: Record<Exclude<LayerContentType, 'pins' | 'tokens'>, string> = {
   'image-overlays': 'image-overlay',
   'roads': 'road',
   'labels': 'label'
@@ -22,7 +23,7 @@ export function contentTypeForObjectType(objectType: unknown): LayerContentType 
   }
 }
 
-export function objectTypeForContentType(contentType: Exclude<LayerContentType, 'pins'>): string {
+export function objectTypeForContentType(contentType: Exclude<LayerContentType, 'pins' | 'tokens'>): string {
   return OBJECT_TYPE_BY_CONTENT_TYPE[contentType]
 }
 
@@ -30,6 +31,15 @@ export const defaultObjectCatalog: ObjectCatalog = {
   async list(mapId, contentType): Promise<PlacementObject[]> {
     if (contentType === 'pins') {
       return (await listPinIdsForMap(mapId)).map((id) => ({ id, contentType: 'pins' as const }))
+    }
+
+    if (contentType === 'tokens') {
+      return (await listTokenRows(mapId)).map((row) => ({
+        id: row.id,
+        contentType,
+        hintLayerId: row.layerId,
+        createdAt: row.createdAt
+      }))
     }
 
     const wanted = OBJECT_TYPE_BY_CONTENT_TYPE[contentType]
@@ -45,6 +55,7 @@ export const defaultObjectCatalog: ObjectCatalog = {
 
   async remove(mapId, contentType, objectId) {
     if (contentType === 'pins') return deletePin(objectId)
+    if (contentType === 'tokens') return deleteTokenRow(mapId, objectId)
     return deleteLayerObject(mapId, objectId)
   }
 }

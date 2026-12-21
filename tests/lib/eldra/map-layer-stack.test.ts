@@ -20,7 +20,7 @@ function layer(layerId: string, contentType: StackLayer['contentType'], members:
 describe('default stack', () => {
   it('uses the legacy bucket ids bottom->top so existing layer_id/visibility keys keep meaning', () => {
     const stack = buildDefaultStack()
-    expect(stack.map((l) => l.layerId)).toEqual(['image-overlays', 'roads', 'pins', 'labels'])
+    expect(stack.map((l) => l.layerId)).toEqual(['image-overlays', 'roads', 'pins', 'tokens', 'labels'])
     expect(stack.every((l) => l.members.length === 0 && l.opacity === 1 && !l.locked)).toBe(true)
   })
 })

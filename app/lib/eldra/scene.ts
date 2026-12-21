@@ -58,7 +58,7 @@ export type SceneLayer = {
   // Layer stack: what kind of objects this layer holds, and the layer's own
   // opacity (composes with each object's). SceneModel.layers is ordered
   // BOTTOM -> TOP: the array index IS the rendering rank.
-  contentType?: 'pins' | 'image-overlays' | 'roads' | 'labels'
+  contentType?: 'pins' | 'image-overlays' | 'roads' | 'labels' | 'tokens'
   opacity?: number
 }
 

@@ -96,6 +96,7 @@ function iconFor(type: LayerContentType) {
     case 'pins': return 'i-lucide-map-pin'
     case 'roads': return 'i-lucide-route'
     case 'labels': return 'i-lucide-type'
+    case 'tokens': return 'i-lucide-circle-user'
     default: return 'i-lucide-image'
   }
 }
@@ -214,7 +215,7 @@ function onOpacity(layerId: string, event: Event) {
 // ---- object rows -----------------------------------------------------------
 function isSelected(kind: LayerContentType, objectId: string) {
   const selectedKind = props.selected?.kind
-  const map: Record<LayerContentType, string> = { 'pins': 'pin', 'roads': 'road', 'labels': 'label', 'image-overlays': 'overlay' }
+  const map: Record<LayerContentType, string> = { 'pins': 'pin', 'roads': 'road', 'labels': 'label', 'image-overlays': 'overlay', 'tokens': 'token' }
   return selectedKind === map[kind] && String(props.selected?.id) === String(objectId)
 }
 

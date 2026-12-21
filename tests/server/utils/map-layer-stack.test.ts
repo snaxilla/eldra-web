@@ -55,7 +55,7 @@ describe('read path', () => {
     const stack = await loadMapLayerStack(MAP)
     expect(stack.persisted).toBe(false)
     expect(stack.revision).toBe(0)
-    expect(stack.layers.map((l) => l.layerId)).toEqual(['image-overlays', 'roads', 'pins', 'labels'])
+    expect(stack.layers.map((l) => l.layerId)).toEqual(['image-overlays', 'roads', 'pins', 'tokens', 'labels'])
     expect(store.snapshot(MAP)).toBeNull()
   })
 })

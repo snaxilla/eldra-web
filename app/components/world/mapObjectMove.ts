@@ -40,7 +40,7 @@
 // of this code; only noticed and recovered from on the client, after the
 // fact.
 
-export type MovableObjectKind = 'pin' | 'label' | 'road' | 'overlay'
+export type MovableObjectKind = 'pin' | 'label' | 'road' | 'overlay' | 'token'
 
 export type MapPoint = { x: number; y: number }
 

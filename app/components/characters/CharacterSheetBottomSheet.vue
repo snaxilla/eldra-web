@@ -17,6 +17,10 @@ withDefaults(defineProps<{
   label: 'Details'
 })
 
+// Inside a floating sheet window the scrim and sheet lay over the WINDOW, not
+// the browser viewport (provided by CharacterSheetView when `embedded`).
+const contained = inject<boolean>('eldra-character-sheet-contained', false)
+
 const emit = defineEmits<{
   close: []
 }>()
@@ -44,12 +48,13 @@ function onGripEnd() {
   <div
     v-if="open"
     class="eldra-bottom-sheet__scrim"
+    :class="contained ? 'is-contained' : ''"
     aria-hidden="true"
     @click="emit('close')"
   />
   <aside
     class="eldra-bottom-sheet"
-    :class="open ? 'is-open' : ''"
+    :class="[open ? 'is-open' : '', contained ? 'is-contained' : '']"
     :aria-label="label"
     :style="dragOffset ? { translate: `0 ${dragOffset}px` } : undefined"
     data-sheet-region="inspector"
@@ -84,6 +89,26 @@ function onGripEnd() {
   z-index: 61;
   height: min(85dvh, 44rem);
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+.eldra-bottom-sheet__scrim.is-contained,
+.eldra-bottom-sheet.is-contained {
+  position: absolute;
+}
+
+.eldra-bottom-sheet.is-contained {
+  height: min(85%, 44rem);
+  padding-bottom: 0;
+}
+
+/* A contained sheet sizes to its container, never the viewport: the wide
+   viewport rule below would otherwise centre a 44rem sheet on a ~440px window
+   and clip both sides. Higher specificity than that rule, so order is moot. */
+.eldra-bottom-sheet.is-contained {
+  left: 0;
+  right: 0;
+  width: auto;
+  transform: none;
 }
 
 .eldra-bottom-sheet.is-open {

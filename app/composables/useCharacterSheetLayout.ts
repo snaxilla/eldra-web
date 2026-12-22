@@ -159,17 +159,22 @@ export type CharacterSheetContext = {
 }
 
 export function useCharacterSheetLayout(
-  availability: Ref<CharacterSheetSectionAvailability> = ref({})
+  availability: Ref<CharacterSheetSectionAvailability> = ref({}),
+  // `syncRoute: false` is the floating (embedded) sheet: the active section is
+  // local state and the URL is neither read nor written.
+  options: { syncRoute?: boolean } = {}
 ) {
-  const route = useRoute()
-  const router = useRouter()
+  const syncRoute = options.syncRoute !== false
+  const route = syncRoute ? useRoute() : null
+  const router = syncRoute ? useRouter() : null
+  const localTab = ref<CharacterSheetSectionKey>(DEFAULT_CHARACTER_SHEET_SECTION)
 
   const sections = computed(() => availableCharacterSheetSections(availability.value))
 
   // The requested section, falling back to the default when this
   // character does not have it (e.g. `?tab=spells` on a non-caster).
   const activeTab = computed<CharacterSheetSectionKey>(() => {
-    const requested = normalizeCharacterSheetTab(route.query.tab)
+    const requested = syncRoute ? normalizeCharacterSheetTab(route!.query.tab) : localTab.value
     return sections.value.some((section) => section.key === requested) ? requested : DEFAULT_CHARACTER_SHEET_SECTION
   })
 
@@ -182,10 +187,14 @@ export function useCharacterSheetLayout(
   })
 
   function setActiveTab(tab: CharacterSheetSectionKey) {
-    router.replace({
-      path: route.path,
+    if (!syncRoute) {
+      localTab.value = tab
+      return
+    }
+    router!.replace({
+      path: route!.path,
       query: {
-        ...route.query,
+        ...route!.query,
         tab: tab === DEFAULT_CHARACTER_SHEET_SECTION ? undefined : tab
       }
     })

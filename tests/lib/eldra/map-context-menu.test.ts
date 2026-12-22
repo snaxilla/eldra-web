@@ -58,6 +58,18 @@ describe('object menus', () => {
     expect(ids(mapMenuActions(token, tokenFacts({ canMove: false, canManage: false, hasSheet: false, hasArticle: false })))).toEqual(['inspect'])
   })
 
+  it('offers Open Stat Block only when the viewer may see the stat block', () => {
+    expect(ids(mapMenuActions(token, tokenFacts({ canMove: true, canManage: true, hasSheet: false, hasArticle: false, hasStatBlock: true })))).toContain('open-statblock')
+    expect(ids(mapMenuActions(token, tokenFacts({ canMove: true, canManage: true, hasSheet: false, hasArticle: false })))).not.toContain('open-statblock')
+    expect(ids(mapMenuActions(token, tokenFacts({ canMove: false, canManage: false, hasSheet: false, hasArticle: false })))).not.toContain('open-statblock')
+  })
+
+  it('offers the floating Character Sheet separately from the sheet page', () => {
+    const labels = (facts: Parameters<typeof tokenFacts>[0]) => mapMenuActions(token, tokenFacts(facts)).filter(a => a.id === 'open-character-sheet' || a.id === 'open-sheet').map(a => `${a.id}:${a.label}`)
+    expect(labels({ canMove: true, canManage: false, hasSheet: true, hasArticle: false, hasCharacterSheet: true })).toEqual(['open-character-sheet:Open Character Sheet', 'open-sheet:Open Sheet Page'])
+    expect(labels({ canMove: true, canManage: false, hasSheet: true, hasArticle: false })).toEqual(['open-sheet:Open Sheet Page'])
+  })
+
   it('a controller can remove, and the destructive action names its target', () => {
     const remove = mapMenuActions(token, tokenFacts({ canMove: true, canManage: false, hasSheet: true, hasArticle: true })).find(a => a.id === 'remove-token')!
     expect(remove).toMatchObject({ destructive: true, label: 'Remove Goblin 2…' })

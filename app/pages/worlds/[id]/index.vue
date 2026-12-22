@@ -3,6 +3,8 @@
 // this file's own pre-existing "imports after definePageMeta" pattern --
 // the same exception precedent established elsewhere this session for
 // new imports.
+import FloatingWindowHost from '~/components/world/FloatingWindowHost.vue'
+import EnemyTokenPanel from '~/components/world/enemy/EnemyTokenPanel.vue'
 import {
   usePendingWorldSearchSelection,
   useWorldSearchSelectionToken,
@@ -1284,6 +1286,10 @@ const stackLayersForScene = computed(() => {
 // Tokens arrive already filtered and assigned to layers by the server; this is
 // only their Scene Graph shape.
 const mapTokens = useMapTokens(worldId, currentMapId)
+// Rolls made from an enemy's stat block (inspector or floating window) go
+// through the same Roll Event API as the character sheet.
+const mapRolls = useWorldRolls(worldId)
+const windowHost = ref<InstanceType<typeof FloatingWindowHost> | null>(null)
 const tokenLayerObjects = computed<LayerObject[]>(() => mapTokens.tokens.value.map((token) => ({
   objectId: token.id,
   objectType: 'token',
@@ -1839,19 +1845,38 @@ const inspectedCharacterId = computed(() => railCharacterId.value
   || (selectedToken.value?.sourceType === 'character' ? selectedToken.value.source?.ref || '' : ''))
 const inspectedMember = computed(() => mapTokens.rail.value.members.find((member) => member.entityId === inspectedCharacterId.value) || null)
 
+// An Owner/GM looking at an enemy placement sees its full stat block, health
+// and rolls (EnemyTokenPanel). Everyone else keeps the redacted token view.
+const inspectedEnemyToken = computed(() => {
+  const token = selectedToken.value
+  return token && token.sourceType === 'enemy' && token.canManage ? token : null
+})
+
+function openInspectedEnemyInWindow() {
+  const token = inspectedEnemyToken.value
+  if (!token) return
+  windowHost.value?.open({
+    kind: 'enemy-statblock',
+    key: `${currentMapId.value}:${token.id}`,
+    subject: { mapId: currentMapId.value, tokenId: token.id },
+    title: token.name
+  })
+}
+
 const tokenContextEntity = computed(() => {
   const token = selectedToken.value
   const member = inspectedMember.value
   if (!token && !member) return null
   const source = token?.source
+  const fullEnemy = Boolean(inspectedEnemyToken.value)
   return {
     resolved: true,
     id: token?.id || member!.entityId,
     title: token?.name || member!.name,
     displayType: (token?.sourceType ?? 'character') === 'enemy' ? 'Enemy' : 'Character',
-    summary: source?.summary || member?.summary || '',
-    imageUrl: token?.artUrl || member?.imageUrl || '',
-    detailLines: source?.detailLines || [],
+    summary: fullEnemy ? '' : source?.summary || member?.summary || '',
+    imageUrl: fullEnemy ? '' : token?.artUrl || member?.imageUrl || '',
+    detailLines: fullEnemy ? [] : source?.detailLines || [],
     tags: token?.visibility === 'private' ? ['Hidden from players'] : [],
   }
 })
@@ -2036,13 +2061,20 @@ const menuFacts = computed<MapMenuFacts>(() => {
         visibility: token.visibility,
         hasSheet: Boolean(token.source?.sheetUrl),
         hasArticle: Boolean(token.source?.articleUrl),
+        // Encounter-private: only an Owner/GM, only for an enemy placement.
+        hasStatBlock: token.sourceType === 'enemy' && token.canManage,
+        // The floating sheet is a working companion, so it is offered only to a
+        // viewer who may edit this character's sheet (owner or manager). Reading
+        // someone else's sheet stays with "Open Sheet Page"; the sheet's own
+        // routes still authorize every write regardless of this menu.
+        hasCharacterSheet: token.sourceType === 'character' && Boolean(token.source) && token.source?.canEditSheet === true,
       }
     }
   }
   if (menu?.target.kind === 'portrait') {
     const id = menu.target.id
     const member = rail.members.find((item) => item.entityId === id)
-    facts.portrait = { canPlace: Boolean(member?.canPlace), placed: placedCharacterIds.value.includes(id) }
+    facts.portrait = { canPlace: Boolean(member?.canPlace), placed: placedCharacterIds.value.includes(id), hasCharacterSheet: Boolean(member?.canPlace) }
   }
   return facts
 })
@@ -2155,6 +2187,33 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
       if (id === 'edit' && target.kind === 'pin') {
         void nextTick(() => { if (selectedPin.value && String(selectedPin.value.id) === target.id) editPin(selectedPin.value) })
       }
+      return
+    }
+    case 'open-statblock': {
+      if (target.kind !== 'token') return
+      const token = mapTokens.tokens.value.find((item) => item.id === target.id)
+      if (!token || token.sourceType !== 'enemy' || !token.canManage) return
+      windowHost.value?.open({
+        kind: 'enemy-statblock',
+        key: `${currentMapId.value}:${token.id}`,
+        subject: { mapId: currentMapId.value, tokenId: token.id },
+        title: token.name
+      })
+      return
+    }
+    case 'open-character-sheet': {
+      if (target.kind !== 'token' && target.kind !== 'portrait') return
+      const characterId = target.kind === 'token'
+        ? mapTokens.tokens.value.find((item) => item.id === target.id && item.sourceType === 'character')?.source?.ref
+        : mapTokens.rail.value.members.find((item) => item.entityId === target.id)?.entityId
+      if (!characterId) return menuNotice('That character is no longer available.')
+      windowHost.value?.open({
+        kind: 'character-sheet',
+        key: characterId,
+        subject: { characterId },
+        title: target.name || 'Character Sheet',
+        size: { width: 440, height: 640 }
+      })
       return
     }
     case 'open-sheet':
@@ -3632,6 +3691,12 @@ watch(pendingSearchSelection, async (selection) => {
       </button>
     </div>
 
+    <FloatingWindowHost
+      ref="windowHost"
+      :world-id="worldId"
+      :rolls="mapRolls"
+    />
+
     <WorldEntityContextDrawer
       v-if="tokenContextEntity"
       open
@@ -3641,6 +3706,29 @@ watch(pendingSearchSelection, async (selection) => {
       :mode="mode"
       @close="clearTokenSelection"
     >
+      <template
+        v-if="inspectedEnemyToken"
+        #lead
+      >
+        <button
+          type="button"
+          class="eldra-button mb-3 h-9 px-3 text-sm"
+          data-open-statblock-window
+          @click="openInspectedEnemyInWindow"
+        >
+          Open in floating window
+        </button>
+        <EnemyTokenPanel
+          :key="inspectedEnemyToken.id"
+          class="-mx-4"
+          :world-id="worldId"
+          :map-id="currentMapId"
+          :token-id="inspectedEnemyToken.id"
+          :token-name="inspectedEnemyToken.name"
+          :rolls="mapRolls"
+          @unavailable="clearTokenSelection"
+        />
+      </template>
       <template #footer>
         <MapTokenControls
           :token="selectedToken"

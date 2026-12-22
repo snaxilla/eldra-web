@@ -28,6 +28,8 @@ export type MapMenuActionId =
   | 'edit'
   | 'move'
   | 'open-sheet'
+  | 'open-statblock'
+  | 'open-character-sheet'
   | 'read-more'
   | 'toggle-visibility'
   | 'remove-token'
@@ -59,9 +61,9 @@ export type MapMenuFacts = {
   // A Road draft is in progress.
   roadDrafting: boolean
   // For a token target.
-  token?: { canMove: boolean, canManage: boolean, visibility?: 'world' | 'private', hasSheet: boolean, hasArticle: boolean }
+  token?: { canMove: boolean, canManage: boolean, visibility?: 'world' | 'private', hasSheet: boolean, hasArticle: boolean, hasStatBlock?: boolean, hasCharacterSheet?: boolean }
   // For a portrait target.
-  portrait?: { canPlace: boolean, placed: boolean }
+  portrait?: { canPlace: boolean, placed: boolean, hasCharacterSheet?: boolean }
 }
 
 const MAP_OBJECT_KINDS: readonly string[] = ['pin', 'label', 'road', 'overlay', 'token']
@@ -103,7 +105,10 @@ function objectActions(target: Extract<MapMenuTarget, { id: string }> & { kind: 
   if (target.kind === 'token') {
     const actions: MapMenuAction[] = [{ id: 'inspect', label: 'Inspect' }]
     const token = facts.token
-    if (token?.hasSheet) actions.push({ id: 'open-sheet', label: 'Open Sheet' })
+    if (token?.hasStatBlock) actions.push({ id: 'open-statblock', label: 'Open Stat Block' })
+    if (token?.hasCharacterSheet) actions.push({ id: 'open-character-sheet', label: 'Open Character Sheet' })
+    // The sheet's own page (navigates away from the map).
+    if (token?.hasSheet) actions.push({ id: 'open-sheet', label: 'Open Sheet Page' })
     if (token?.hasArticle) actions.push({ id: 'read-more', label: 'Read More' })
     if (token?.canManage) {
       actions.push({ id: 'toggle-visibility', label: token.visibility === 'world' ? 'Hide from Players' : 'Reveal to Players' })
@@ -125,6 +130,7 @@ function portraitActions(facts: MapMenuFacts): MapMenuAction[] {
     { id: 'inspect', label: 'Inspect' },
     { id: 'locate', label: 'Locate on Map' }
   ]
+  if (facts.portrait?.hasCharacterSheet) actions.splice(1, 0, { id: 'open-character-sheet', label: 'Open Character Sheet' })
   if (facts.portrait?.canPlace) {
     actions.push({ id: 'place-portrait', label: facts.portrait.placed ? 'Reposition on Map' : 'Place on Map' })
   }

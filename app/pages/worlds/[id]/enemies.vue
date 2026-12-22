@@ -11,6 +11,15 @@ definePageMeta({
   layout: 'world-workspace'
 })
 
+import {
+  initialsFor,
+  formatSize,
+  formatAlignment,
+  getEnemySummary,
+  enemyChallengeLabel,
+  enemyCreatureTypeLabel
+} from '~/lib/eldra/enemy-statblock-format'
+import EnemyStatBlock from '~/components/world/enemy/EnemyStatBlock.vue'
 import { render5eText } from '~/utils/render5e'
 import { renderMarkdown } from '~/utils/renderMarkdown'
 import { canEditWorldSettings } from '~/lib/eldra/world-settings-eligibility'
@@ -75,181 +84,6 @@ function imageUrlForEnemy(enemy: any) {
   return null
 }
 
-function initialsFor(name: string) {
-  const words = String(name || '')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-
-  if (!words.length) return '?'
-  return words.map(w => w[0]?.toUpperCase() || '').join('')
-}
-
-function enemyReadableText(value: any): string {
-  if (value === null || value === undefined) return ''
-
-  if (typeof value === 'number' || typeof value === 'boolean') {
-    return String(value)
-  }
-
-  if (typeof value === 'string') {
-    const trimmed = value.trim()
-    if (!trimmed || trimmed === '[object Object]') return ''
-
-    if (
-      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-      (trimmed.startsWith('[') && trimmed.endsWith(']'))
-    ) {
-      try {
-        return enemyReadableText(JSON.parse(trimmed))
-      } catch {}
-    }
-
-    return trimmed
-  }
-
-  if (Array.isArray(value)) {
-    return value
-      .map(enemyReadableText)
-      .map((item) => item.trim())
-      .filter((item) => item && item !== '[object Object]')
-      .filter((item, index, list) => list.indexOf(item) === index)
-      .join(' / ')
-  }
-
-  if (typeof value === 'object') {
-    const type = enemyReadableText(value.type || value.creature_type || value.creatureType || '')
-    const tags = Array.isArray(value.tags)
-      ? value.tags.map(enemyReadableText).filter(Boolean)
-      : []
-
-    if (type && tags.length) return `${type} (${tags.join(', ')})`
-    if (type) return type
-
-    for (const key of [
-      'label',
-      'name',
-      'title',
-      'value',
-      'cr',
-      'challenge_rating',
-      'challengeRating',
-      'alignment',
-      'size'
-    ]) {
-      const found = enemyReadableText(value[key])
-      if (found) return found
-    }
-
-    return Object.values(value)
-      .map(enemyReadableText)
-      .map((item) => item.trim())
-      .filter((item) => item && item !== '[object Object]')
-      .slice(0, 3)
-      .join(' / ')
-  }
-
-  return ''
-}
-
-function formatSize(value: any) {
-  const clean = enemyReadableText(value)
-  return clean || '-'
-}
-
-
-function formatAlignment(value: any) {
-  const clean = enemyReadableText(value)
-  return clean || '-'
-}
-
-
-function formatLanguages(value: any) {
-  const clean = enemyReadableText(value)
-  return clean || '-'
-}
-
-
-function formatCreatureType(value: any) {
-  const clean = enemyReadableText(value)
-  return clean || '-'
-}
-
-
-function scoreMod(score: number | null | undefined) {
-  if (typeof score !== 'number') return ''
-  const mod = Math.floor((score - 10) / 2)
-  return `${mod >= 0 ? '+' : ''}${mod}`
-}
-
-function actionTypeLabel(value: string) {
-  if (value === 'trait') return 'Trait'
-  if (value === 'bonus') return 'Bonus Action'
-  if (value === 'reaction') return 'Reaction'
-  if (value === 'legendary') return 'Legendary'
-  if (value === 'mythic') return 'Mythic'
-  if (value === 'lair') return 'Lair'
-  return 'Action'
-}
-
-function looksLikeDescriptiveParagraph(value: string) {
-  const text = String(value || '').trim()
-  if (!text) return false
-  if (text.length < 40) return false
-  if (!/[a-z]/i.test(text)) return false
-  if (text.includes('|')) return false
-  return true
-}
-
-function findFirstDescriptiveText(value: any): string {
-  if (value == null) return ''
-
-  if (typeof value === 'string') {
-    const text = value.trim()
-    return looksLikeDescriptiveParagraph(text) ? text : ''
-  }
-
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = findFirstDescriptiveText(item)
-      if (found) return found
-    }
-    return ''
-  }
-
-  if (typeof value === 'object') {
-    if (typeof value.entry === 'string') {
-      const text = value.entry.trim()
-      if (looksLikeDescriptiveParagraph(text)) return text
-    }
-
-    if (Array.isArray(value.entries)) {
-      const found = findFirstDescriptiveText(value.entries)
-      if (found) return found
-    }
-
-    if (Array.isArray(value.items)) {
-      const found = findFirstDescriptiveText(value.items)
-      if (found) return found
-    }
-  }
-
-  return ''
-}
-
-function getEnemySummary(enemy: any) {
-  const fluffSummary = findFirstDescriptiveText(enemy?.monsterProfile?.fluff_json?.entries)
-  if (fluffSummary) return fluffSummary
-
-  const storedSummary = String(enemy?.summary || '').trim()
-  if (looksLikeDescriptiveParagraph(storedSummary)) return storedSummary
-
-  return storedSummary
-}
-
-
-
 // The Build-mode "nothing selected" aside that used to reserve this
 // space is gone -- Page Presentation now opens from the explicit
 // "Customize Page" button in the header instead, independent of `mode`.
@@ -261,50 +95,6 @@ const enemyPageShellClass = computed(() => [
     ? 'mx-0 max-w-none xl:mr-[404px]'
     : 'mx-auto max-w-[1700px]'
 ])
-
-function enemyTitleCase(value: any) {
-  return enemyReadableText(value)
-    .replace(/_/g, ' ')
-    .replace(/-/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/\b\w/g, (letter) => letter.toUpperCase())
-}
-
-
-function parseJsonish(value: any) {
-  if (typeof value !== 'string') return value
-
-  const trimmed = value.trim()
-  if (!trimmed) return value
-
-  if (
-    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']'))
-  ) {
-    try {
-      return JSON.parse(trimmed)
-    } catch {
-      return value
-    }
-  }
-
-  return value
-}
-
-function enemyChallengeValue(enemy: any) {
-  const raw = parseJsonish(enemy?.statblock?.challenge_rating)
-
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    return String(raw.cr ?? raw.challenge_rating ?? raw.challengeRating ?? raw.value ?? '').trim()
-  }
-
-  return String(raw ?? '').replace(/^CR\s*/i, '').trim()
-}
-
-function enemyChallengeLabel(enemy: any) {
-  return enemyChallengeValue(enemy) || '—'
-}
 
 function enemyCrSortValue(label: any) {
   const clean = String(label || '').replace(/^CR\s*/i, '').trim()
@@ -323,16 +113,6 @@ function enemyCrSortValue(label: any) {
   const parsed = Number(clean)
   return Number.isFinite(parsed) ? parsed : 9998
 }
-
-function enemyCreatureTypeLabel(enemy: any) {
-  const formatted = formatCreatureType(enemy?.statblock?.creature_type)
-  const label = enemyTitleCase(formatted === '-' ? '' : formatted)
-
-  if (!label || label === '[Object Object]') return 'Unknown Type'
-
-  return label
-}
-
 
 function enemySearchHaystack(enemy: any) {
   return [
@@ -443,16 +223,6 @@ watch(enemyTypeFilter, () => {
 const selectedEnemy = computed(() => {
   if (!selectedEnemyId.value) return null
   return (enemies.value || []).find((enemy: any) => String(enemy.id) === String(selectedEnemyId.value)) || null
-})
-
-const selectedEnemySummary = computed(() => {
-  if (!selectedEnemy.value) return ''
-
-  if (selectedEnemy.value?.monsterProfile?.fluff_markdown) {
-    return selectedEnemy.value.monsterProfile.fluff_markdown
-  }
-  if (!selectedEnemy.value) return ''
-  return getEnemySummary(selectedEnemy.value)
 })
 
 watch(filteredEnemies, (items) => {
@@ -770,104 +540,7 @@ async function deleteEnemy() {
           </div>
 
           <div class="flex-1 overflow-y-auto px-5 py-5 space-y-5">
-            <div
-              v-if="selectedEnemy.imageUrl"
-              class="eldra-image-frame overflow-hidden rounded-none border bg-black/20"
-            >
-              <img
-                :src="selectedEnemy.imageUrl"
-                :alt="selectedEnemy.title"
-                class="h-64 w-full object-cover object-[center_12%]"
-              >
-            </div>
-
-            <div v-else class="flex h-64 items-center justify-center rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] text-4xl font-semibold text-[#d8ceb8]">
-              {{ initialsFor(selectedEnemy.title) }}
-            </div>
-
-            <div class="eldra-corner-runes rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] p-4">
-              <div class="grid grid-cols-2 gap-3 text-sm">
-                <div><span class="text-[#b5a88d]">CR:</span> <span class="text-white">{{ enemyChallengeLabel(selectedEnemy) }}</span></div>
-                <div><span class="text-[#b5a88d]">AC:</span> <span class="text-white">{{ selectedEnemy.statblock?.armor_class ?? '—' }}</span></div>
-                <div><span class="text-[#b5a88d]">HP:</span> <span class="text-white">{{ selectedEnemy.statblock?.hit_points_average ?? '—' }}</span></div>
-                <div><span class="text-[#b5a88d]">Type:</span> <span class="text-white">{{ enemyCreatureTypeLabel(selectedEnemy) }}</span></div>
-                <div><span class="text-[#b5a88d]">Size:</span> <span class="text-white">{{ formatSize(selectedEnemy.statblock?.size_json) }}</span></div>
-                <div><span class="text-[#b5a88d]">Align:</span> <span class="text-white">{{ formatAlignment(selectedEnemy.statblock?.alignment_json) }}</span></div>
-              </div>
-            </div>
-
-            <div class="eldra-corner-runes rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] p-4">
-              <div class="mb-3 text-xs uppercase tracking-[0.25em] text-[#9f9278]">Abilities</div>
-              <div class="grid grid-cols-3 gap-3 text-center">
-                <div class="rounded-none border border-[rgba(201,164,90,0.18)] bg-black/10 p-3">
-                  <div class="text-[11px] uppercase tracking-[0.18em] text-slate-500">STR</div>
-                  <div class="mt-1 text-lg font-semibold text-white">{{ selectedEnemy.statblock?.str_score ?? '—' }}</div>
-                  <div class="text-xs text-[#b5a88d]">{{ scoreMod(selectedEnemy.statblock?.str_score) }}</div>
-                </div>
-                <div class="rounded-none border border-[rgba(201,164,90,0.18)] bg-black/10 p-3">
-                  <div class="text-[11px] uppercase tracking-[0.18em] text-slate-500">DEX</div>
-                  <div class="mt-1 text-lg font-semibold text-white">{{ selectedEnemy.statblock?.dex_score ?? '—' }}</div>
-                  <div class="text-xs text-[#b5a88d]">{{ scoreMod(selectedEnemy.statblock?.dex_score) }}</div>
-                </div>
-                <div class="rounded-none border border-[rgba(201,164,90,0.18)] bg-black/10 p-3">
-                  <div class="text-[11px] uppercase tracking-[0.18em] text-slate-500">CON</div>
-                  <div class="mt-1 text-lg font-semibold text-white">{{ selectedEnemy.statblock?.con_score ?? '—' }}</div>
-                  <div class="text-xs text-[#b5a88d]">{{ scoreMod(selectedEnemy.statblock?.con_score) }}</div>
-                </div>
-                <div class="rounded-none border border-[rgba(201,164,90,0.18)] bg-black/10 p-3">
-                  <div class="text-[11px] uppercase tracking-[0.18em] text-slate-500">INT</div>
-                  <div class="mt-1 text-lg font-semibold text-white">{{ selectedEnemy.statblock?.int_score ?? '—' }}</div>
-                  <div class="text-xs text-[#b5a88d]">{{ scoreMod(selectedEnemy.statblock?.int_score) }}</div>
-                </div>
-                <div class="rounded-none border border-[rgba(201,164,90,0.18)] bg-black/10 p-3">
-                  <div class="text-[11px] uppercase tracking-[0.18em] text-slate-500">WIS</div>
-                  <div class="mt-1 text-lg font-semibold text-white">{{ selectedEnemy.statblock?.wis_score ?? '—' }}</div>
-                  <div class="text-xs text-[#b5a88d]">{{ scoreMod(selectedEnemy.statblock?.wis_score) }}</div>
-                </div>
-                <div class="rounded-none border border-[rgba(201,164,90,0.18)] bg-black/10 p-3">
-                  <div class="text-[11px] uppercase tracking-[0.18em] text-slate-500">CHA</div>
-                  <div class="mt-1 text-lg font-semibold text-white">{{ selectedEnemy.statblock?.cha_score ?? '—' }}</div>
-                  <div class="text-xs text-[#b5a88d]">{{ scoreMod(selectedEnemy.statblock?.cha_score) }}</div>
-                </div>
-              </div>
-            </div>
-
-            <div class="eldra-corner-runes rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] p-4 text-sm leading-7 text-slate-200">
-              <div class="mb-2 text-xs uppercase tracking-[0.25em] text-[#9f9278]">Languages</div>
-              {{ formatLanguages(selectedEnemy.statblock?.languages_json) }}
-            </div>
-
-            <div
-              v-if="selectedEnemySummary"
-              class="eldra-corner-runes rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] p-4 text-sm leading-7 text-slate-200"
-            >
-              <div class="mb-2 text-xs uppercase tracking-[0.25em] text-[#9f9278]">Summary</div>
-              <div
-                class="markdown-content eldra-rich-content text-[15px] leading-7 text-slate-200"
-                v-html="renderMarkdown(selectedEnemySummary)"
-              ></div>
-            </div>
-
-            <div
-              v-if="selectedEnemy.actions?.length"
-              class="eldra-corner-runes rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] p-4"
-            >
-              <div class="mb-3 text-xs uppercase tracking-[0.25em] text-[#9f9278]">Actions</div>
-
-              <div class="space-y-4">
-                <div
-                  v-for="action in selectedEnemy.actions"
-                  :key="`${action.action_type}-${action.id}`"
-                  class="rounded-none border border-[rgba(201,164,90,0.18)] bg-black/10 p-3"
-                >
-                  <div class="flex items-center justify-between gap-3">
-                    <div class="font-medium text-white">{{ action.name }}</div>
-                    <div class="text-[11px] uppercase tracking-[0.15em] text-slate-500">{{ actionTypeLabel(action.action_type) }}</div>
-                  </div>
-                  <div class="mt-2 text-sm leading-7 text-slate-200">{{ render5eText(action.text) }}</div>
-                </div>
-              </div>
-            </div>
+            <EnemyStatBlock :enemy="selectedEnemy" />
           </div>
 
           <div v-if="deleteError" class="px-5 pt-3 text-sm text-red-300">

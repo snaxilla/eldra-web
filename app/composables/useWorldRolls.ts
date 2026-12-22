@@ -66,6 +66,7 @@ import type { Ref } from 'vue'
 import { useDiceAnimationQueue } from '~/composables/useDiceAnimationQueue'
 import { prependUniqueRoll } from '~/lib/rolls/history'
 import type { RollEventRecord, RollSourceType, RollVisibility } from '~/lib/rolls/types'
+import { createSharedStreamRegistry } from '~/lib/rolls/shared-stream'
 
 export type RollRequestInput = {
   sourceType: RollSourceType
@@ -106,6 +107,8 @@ function extractRollErrorMessage(error: unknown): string {
     String(error)
   )
 }
+
+const sharedRollStreams = createSharedStreamRegistry(worldId => new EventSource(`/api/worlds/${worldId}/rolls/stream`))
 
 export function useWorldRolls(worldId: Ref<string> | string) {
   const pending = ref(false)
@@ -303,7 +306,12 @@ export function useWorldRolls(worldId: Ref<string> | string) {
   // during SSR.
   // ---------------------------------------------------------------------
 
-  let eventSource: EventSource | null = null
+  // One EventSource per WORLD per browser tab, shared by every composable
+  // instance (a map page's tray, an embedded floating Character Sheet, ...)
+  // -- each instance still gets every event and handles it itself, but
+  // opening a second view does not open a second connection. See
+  // app/lib/rolls/shared-stream.ts.
+  let unsubscribe: (() => void) | null = null
 
   function handleRollBroadcast(event: MessageEvent) {
     try {
@@ -319,10 +327,7 @@ export function useWorldRolls(worldId: Ref<string> | string) {
   }
 
   function subscribeToRollBroadcasts() {
-    if (eventSource) return
-
-    eventSource = new EventSource(`/api/worlds/${resolvedWorldId()}/rolls/stream`)
-    eventSource.addEventListener('roll', handleRollBroadcast)
+    if (unsubscribe) return
     // No `onerror` handling beyond letting it exist: EventSource retries
     // a dropped connection on its own (the platform's own reconnect,
     // this task's own "disconnect/reconnect" behavior) -- there is
@@ -330,11 +335,12 @@ export function useWorldRolls(worldId: Ref<string> | string) {
     // happens, since `history` already reflects everything up to the
     // drop and `refreshHistory`/`loadMoreHistory` remain available
     // regardless of stream state.
+    unsubscribe = sharedRollStreams.subscribe(resolvedWorldId(), 'roll', handleRollBroadcast)
   }
 
   function unsubscribeFromRollBroadcasts() {
-    eventSource?.close()
-    eventSource = null
+    unsubscribe?.()
+    unsubscribe = null
   }
 
   onMounted(subscribeToRollBroadcasts)

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { directusServiceRequest } from './directus'
 import { asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
 import type { TokenSourceType, TokenVisibility } from '../../app/lib/eldra/map-token'
+import { normalizeStoredHealth, type TokenHealthState } from '../../app/lib/eldra/map-token-health'
 
 const COLLECTION = 'map_tokens'
 
@@ -21,9 +22,18 @@ export type MapTokenRow = {
   visibility: TokenVisibility
   layerId: string
   createdAt: string | null
+  // Enemy placements only. Never part of a token view; read through the
+  // dedicated health service.
+  health: TokenHealthState
+  hpRevision: number
+  hpRequestIds: string[]
 }
 
-export type MapTokenInsert = Omit<MapTokenRow, 'id' | 'createdAt'> & { createdByAccountId: string }
+export type MapTokenInsert = Omit<MapTokenRow, 'id' | 'createdAt' | 'health' | 'hpRevision' | 'hpRequestIds'> & {
+  createdByAccountId: string
+  // Initial health for an enemy placement; omitted (uninitialized) otherwise.
+  health?: TokenHealthState
+}
 export type MapTokenPatch = Partial<Pick<MapTokenRow, 'name' | 'x' | 'y' | 'size' | 'visibility'>>
 
 function toToken(row: DirectusRow): MapTokenRow {
@@ -41,7 +51,10 @@ function toToken(row: DirectusRow): MapTokenRow {
     // Anything unrecognized stays hidden from Players.
     visibility: row.visibility === 'world' ? 'world' : 'private',
     layerId: String(row.layer_id ?? ''),
-    createdAt: asStringOrNull(row.created_at)
+    createdAt: asStringOrNull(row.created_at),
+    health: normalizeStoredHealth({ maxHp: row.max_hp, currentHp: row.current_hp, tempHp: row.temp_hp }),
+    hpRevision: Number.isInteger(row.hp_revision) && Number(row.hp_revision) >= 0 ? Number(row.hp_revision) : 0,
+    hpRequestIds: Array.isArray(row.hp_request_ids) ? row.hp_request_ids.filter((id: unknown): id is string => typeof id === 'string') : []
   }
 }
 
@@ -78,6 +91,11 @@ export async function insertTokenRow(input: MapTokenInsert): Promise<MapTokenRow
         size: input.size,
         visibility: input.visibility,
         layer_id: input.layerId,
+        // Only enemy placements carry health fields, so a character token never
+        // depends on them existing.
+        ...(input.health
+          ? { max_hp: input.health.maxHp, current_hp: input.health.currentHp, temp_hp: input.health.tempHp, hp_revision: 0, hp_request_ids: [] }
+          : {}),
         created_by_account_id: input.createdByAccountId,
         created_at: now,
         updated_at: now
@@ -104,4 +122,48 @@ export async function deleteTokenRow(mapId: string, id: string): Promise<void> {
   const row = (await listTokenRows(mapId)).find(item => item.id === id)
   if (!row) return
   await directusServiceRequest(`/items/${COLLECTION}/${encodeURIComponent(row.id)}`, { method: 'DELETE' })
+}
+
+// One token, read past Directus's response cache (same reasoning as
+// listTokenRows). Null when it no longer exists.
+export async function readTokenRowFresh(id: string): Promise<MapTokenRow | null> {
+  const res = await directusServiceRequest(`/items/${COLLECTION}`, {
+    method: 'GET',
+    query: {
+      filter: { _and: [{ id: { _eq: id } }, { slot_key: { _neq: `uncached:${randomUUID()}` } }] },
+      limit: 1
+    }
+  }) as DirectusListResponse
+  const row = (res?.data ?? [])[0]
+  return row ? toToken(row) : null
+}
+
+export type TokenHealthWrite = {
+  health: TokenHealthState
+  hpRequestIds: string[]
+}
+
+// Writes health only if the row is still at `expectedRevision`. Returns the new
+// row, or null when the guard no longer matched (someone else wrote first, or
+// the token was removed). Never creates a row.
+export async function writeTokenHealthGuarded(id: string, expectedRevision: number, next: TokenHealthWrite): Promise<MapTokenRow | null> {
+  const revisionGuard = expectedRevision === 0
+    ? { _or: [{ hp_revision: { _eq: 0 } }, { hp_revision: { _null: true } }] }
+    : { hp_revision: { _eq: expectedRevision } }
+  const res = await directusServiceRequest(`/items/${COLLECTION}`, {
+    method: 'PATCH',
+    body: {
+      query: { filter: { _and: [{ id: { _eq: id } }, revisionGuard] }, limit: 1 },
+      data: {
+        max_hp: next.health.maxHp,
+        current_hp: next.health.currentHp,
+        temp_hp: next.health.tempHp,
+        hp_revision: expectedRevision + 1,
+        hp_request_ids: next.hpRequestIds,
+        updated_at: new Date().toISOString()
+      }
+    }
+  }) as DirectusListResponse
+  const row = Array.isArray(res?.data) ? res.data[0] : null
+  return row ? toToken(row) : null
 }

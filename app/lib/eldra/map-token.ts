@@ -38,6 +38,10 @@ export type MapTokenSource = {
   articleUrl: string
   sheetUrl: string
   detailLines: string[]
+  // Character sources only: the viewer may edit this character's sheet (the same
+  // owner/manager rule the sheet's own write routes enforce). Unlike `canMove`,
+  // it does not depend on Campaign placement or a locked layer.
+  canEditSheet?: boolean
 }
 
 export type PartyContext = {

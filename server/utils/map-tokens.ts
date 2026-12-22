@@ -14,8 +14,18 @@ import { directusServiceRequest } from './directus'
 import type { DirectusListResponse, DirectusRow } from './directus-row'
 import { isLayerReadable, requireMapReadAccess, type MapVisibilityInfo } from './map-visibility'
 import { loadMapLayerStack, type LoadedStack } from './map-layer-stack'
-import { deleteTokenRow, insertTokenRow, listTokenRows, updateTokenRow, type MapTokenPatch, type MapTokenRow } from './map-token-store'
+import { deleteTokenRow, insertTokenRow, listTokenRows, readTokenRowFresh, updateTokenRow, writeTokenHealthGuarded, type MapTokenPatch, type MapTokenRow } from './map-token-store'
+import { loadEnemyDetail, sourceMaxHitPoints, type EnemyDetail } from './enemy-detail'
 import { resolvePlacements } from '../../app/lib/eldra/map-layer-stack'
+import {
+  HEALTH_REQUEST_ID_PATTERN,
+  applyHealthOp,
+  isTokenHealthInitialized,
+  parseTokenHealthOp,
+  rememberRequestId,
+  type TokenHealthState,
+  type TokenHealthView
+} from '../../app/lib/eldra/map-token-health'
 import {
   characterSlotKey,
   clampTokenSize,
@@ -224,7 +234,10 @@ async function viewsFor(context: TokenContext, rows: MapTokenRow[]): Promise<Map
               summary: source.summary,
               articleUrl: source.isEntity ? `/worlds/${context.worldId}/entities/${source.ref}` : '',
               sheetUrl: source.type === 'character' ? `/worlds/${context.worldId}/entities/${source.ref}/sheet` : '',
-              detailLines: source.detailLines
+              detailLines: source.detailLines,
+              ...(source.type === 'character'
+                ? { canEditSheet: canControlCharacter(context.principal, { worldId: context.worldId, entityType: source.entityType, ownerAccountId: source.ownerAccountId }) }
+                : {})
             }
           }
         : {})
@@ -345,6 +358,12 @@ export async function placeMapToken(
   }
 
   const layer = destinationLayer(context, input.layerId)
+  // This creature's own health starts from the source's average -- once, now.
+  // A source with no usable value starts uninitialized rather than invented.
+  const startingHp = sourceMaxHitPoints(await loadEnemyDetail(worldId, sourceRef))
+  const health: TokenHealthState = startingHp === null
+    ? { maxHp: null, currentHp: null, tempHp: 0 }
+    : { maxHp: startingHp, currentHp: startingHp, tempHp: 0 }
   const taken = new Set(rows.map(row => row.slotKey))
   for (let attempt = 0; attempt < 20; attempt++) {
     const copy = nextEnemyCopy(mapId, sourceRef, taken)
@@ -355,7 +374,8 @@ export async function placeMapToken(
       name: enemyCopyName(normalizeTokenName(source.title) || 'Enemy', copy),
       // Staged privately unless the GM asks for it to be visible.
       visibility: input.visible === true ? 'world' : 'private',
-      layerId: layer.layerId
+      layerId: layer.layerId,
+      health
     })
     if (inserted) return { token: await viewOf(context, inserted), created: true }
     taken.add(slotKey)
@@ -472,4 +492,110 @@ export async function getPartyRail(principal: Principal | null, worldId: string,
   }
 
   return { isManager: manager, contexts, selectedKey: selected?.key ?? '', members }
+}
+
+
+// ---- Encounter-private enemy information (Owner/GM only) --------------------
+//
+// The Enemies CATALOGUE is readable by any world reader (enemies.get.ts). That
+// is a statement about the reference library. A PLACED enemy is different: its
+// stat block, its current health and whether it is even revealed belong to the
+// encounter. A visible token never grants any of it; only the Owner/GM, and
+// only through the routes below.
+
+async function managerEnemyToken(principal: Principal | null, worldId: string, mapId: string, tokenId: string) {
+  const context = await openContext(principal, worldId, mapId)
+  const { row, source } = await readableToken(context, tokenId)
+  if (!context.manager) throw forbidden('Only an Owner or GM can see an enemy\'s stat block or health.')
+  if (row.sourceType !== 'enemy') throw notFound()
+  return { context, row, source }
+}
+
+export type EnemyTokenStatBlock = Pick<EnemyDetail, 'title' | 'summary' | 'imageUrl' | 'statblock' | 'actions' | 'monsterProfile'> & { tokenName: string }
+
+export async function getEnemyTokenStatBlock(principal: Principal | null, worldId: string, mapId: string, tokenId: string): Promise<EnemyTokenStatBlock> {
+  const { row } = await managerEnemyToken(principal, worldId, mapId, tokenId)
+  const detail = await loadEnemyDetail(worldId, row.sourceRef)
+  if (!detail) throw createError({ statusCode: 404, statusMessage: 'The enemy this token places is no longer available.' })
+  return {
+    tokenName: row.name,
+    title: detail.title,
+    summary: detail.summary,
+    imageUrl: detail.imageUrl,
+    statblock: detail.statblock,
+    actions: detail.actions,
+    monsterProfile: detail.monsterProfile
+  }
+}
+
+async function healthView(worldId: string, row: MapTokenRow): Promise<TokenHealthView> {
+  const initialized = isTokenHealthInitialized(row.health)
+  // The source is consulted only to OFFER a starting value, and only while
+  // this placement has none of its own.
+  const sourceMaxHp = initialized ? null : sourceMaxHitPoints(await loadEnemyDetail(worldId, row.sourceRef))
+  return { ...row.health, initialized, revision: row.hpRevision, sourceMaxHp }
+}
+
+export async function getEnemyTokenHealth(principal: Principal | null, worldId: string, mapId: string, tokenId: string): Promise<TokenHealthView> {
+  const { row } = await managerEnemyToken(principal, worldId, mapId, tokenId)
+  const fresh = await readTokenRowFresh(row.id)
+  if (!fresh) throw notFound()
+  return healthView(worldId, fresh)
+}
+
+// One writer per token at a time within this application instance. Combined
+// with the revision guard in the store, a change is a read-modify-write that no
+// other change in this process can interleave with.
+const healthLocks = new Map<string, Promise<unknown>>()
+
+async function withHealthLock<T>(tokenId: string, work: () => Promise<T>): Promise<T> {
+  const previous = healthLocks.get(tokenId) ?? Promise.resolve()
+  const run = previous.catch(() => undefined).then(work)
+  const tail = run.catch(() => undefined)
+  healthLocks.set(tokenId, tail)
+  try {
+    return await run
+  } finally {
+    if (healthLocks.get(tokenId) === tail) healthLocks.delete(tokenId)
+  }
+}
+
+const HEALTH_WRITE_ATTEMPTS = 5
+
+export async function applyEnemyTokenHealth(
+  principal: Principal | null,
+  worldId: string,
+  mapId: string,
+  tokenId: string,
+  body: unknown
+): Promise<{ health: TokenHealthView, applied: boolean }> {
+  const { row: seen } = await managerEnemyToken(principal, worldId, mapId, tokenId)
+  const input = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>
+  const requestId = typeof input.requestId === 'string' ? input.requestId : ''
+  if (!HEALTH_REQUEST_ID_PATTERN.test(requestId)) throw createError({ statusCode: 400, statusMessage: 'requestId is required' })
+  const change = parseTokenHealthOp(input)
+  if (!change) throw createError({ statusCode: 400, statusMessage: 'Unrecognized or invalid health change' })
+  const expectedRevision = Number.isInteger(input.expectedRevision) ? Number(input.expectedRevision) : null
+
+  return withHealthLock(seen.id, async () => {
+    for (let attempt = 0; attempt < HEALTH_WRITE_ATTEMPTS; attempt++) {
+      const row = await readTokenRowFresh(seen.id)
+      if (!row) throw notFound()
+      // A retry of a change that already landed: report where things stand.
+      if (row.hpRequestIds.includes(requestId)) return { health: await healthView(worldId, row), applied: false }
+      // An absolute edit made against a stale screen is refused, not merged.
+      if (expectedRevision !== null && expectedRevision !== row.hpRevision && (change.op === 'set-current' || change.op === 'set-temp' || change.op === 'set-max')) {
+        throw createError({ statusCode: 409, statusMessage: 'This enemy\'s health changed since you opened it. Review the new value and try again.', data: { health: await healthView(worldId, row) } })
+      }
+      const sourceMax = change.op === 'init-from-source' ? sourceMaxHitPoints(await loadEnemyDetail(worldId, row.sourceRef)) : null
+      const result = applyHealthOp(row.health, change, sourceMax)
+      if (!result.ok) throw createError({ statusCode: 422, statusMessage: result.reason })
+      const written = await writeTokenHealthGuarded(row.id, row.hpRevision, {
+        health: result.state,
+        hpRequestIds: rememberRequestId(row.hpRequestIds, requestId)
+      })
+      if (written) return { health: await healthView(worldId, written), applied: true }
+    }
+    throw createError({ statusCode: 409, statusMessage: 'This enemy\'s health is being changed elsewhere. Try again.' })
+  })
 }

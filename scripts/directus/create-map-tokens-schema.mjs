@@ -11,6 +11,17 @@
 import { pathToFileURL } from 'node:url'
 import { createDirectusClient, findSchemaProblems, listCollections, listFields, provisionCollection, resolveDirectusConfig } from './lib/schema-helpers.mjs'
 
+// Per-placement enemy health (additive; every field nullable or defaulted, so
+// existing rows and older application code are unaffected). Null max_hp means
+// "never initialized" -- no value is invented. See map-tokens.md, "Enemy health".
+export const MAP_TOKEN_HEALTH_FIELDS = [
+  { field: 'max_hp', type: 'integer', note: 'This placement\'s own maximum HP. Null = not initialized; never derived from the source after placement.' },
+  { field: 'current_hp', type: 'integer', note: 'This placement\'s own current HP. Null = not initialized.' },
+  { field: 'temp_hp', type: 'integer', defaultValue: 0, note: 'This placement\'s own temporary HP.' },
+  { field: 'hp_revision', type: 'integer', defaultValue: 0, note: 'Bumped by every applied health change; the optimistic-concurrency guard.' },
+  { field: 'hp_request_ids', type: 'json', note: 'Recently applied health request ids, so a retried request is not applied twice.' }
+]
+
 export const MAP_TOKEN_COLLECTION = {
   collection: 'map_tokens',
   icon: 'person_pin_circle',
@@ -29,7 +40,8 @@ export const MAP_TOKEN_COLLECTION = {
     { field: 'layer_id', type: 'string', required: true, maxLength: 80, note: 'Creation hint; layer members win.' },
     { field: 'created_by_account_id', type: 'string', required: true },
     { field: 'created_at', type: 'timestamp', required: true },
-    { field: 'updated_at', type: 'timestamp', required: true }
+    { field: 'updated_at', type: 'timestamp', required: true },
+    ...MAP_TOKEN_HEALTH_FIELDS
   ]
 }
 

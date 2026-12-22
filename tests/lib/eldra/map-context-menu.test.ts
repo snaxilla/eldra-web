@@ -1,0 +1,163 @@
+import { describe, expect, it } from 'vitest'
+import {
+  candidatesForMode,
+  centerRectAt,
+  clampMenuPosition,
+  mapMenuActions,
+  resolveContextTarget,
+  resolveLocate,
+  type ContextCandidate,
+  type MapMenuFacts
+} from '../../../app/lib/eldra/map-context-menu'
+
+const facts = (over: Partial<MapMenuFacts> = {}): MapMenuFacts => ({
+  mode: 'play',
+  isManager: false,
+  placeableCharacters: 1,
+  needsPartyChoice: false,
+  locatableCharacters: 1,
+  roadDrafting: false,
+  ...over
+})
+const ids = (actions: Array<{ id: string }>) => actions.map(action => action.id)
+const map = { kind: 'map', x: 10, y: 20 } as const
+
+describe('empty map menu', () => {
+  it('Owner/GM in Play: add a combatant, place, locate; no Build actions', () => {
+    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player'])
+  })
+
+  it('a Player never gets enemy placement or Build actions', () => {
+    const actions = ids(mapMenuActions(map, facts()))
+    expect(actions).toEqual(['place-character', 'locate-player'])
+  })
+
+  it('Build mode offers the four authoring actions and nothing else', () => {
+    expect(ids(mapMenuActions(map, facts({ mode: 'build', isManager: true })))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road'])
+  })
+
+  it('names the road action truthfully while a draft is in progress', () => {
+    const labels = (drafting: boolean) => mapMenuActions(map, facts({ mode: 'build', roadDrafting: drafting })).find(a => a.id === 'road')!.label
+    expect(labels(false)).toBe('Start Road')
+    expect(labels(true)).toBe('Add Road Point Here')
+  })
+
+  it('explains an unavailable picker rather than hiding it', () => {
+    const actions = mapMenuActions(map, facts({ placeableCharacters: 0, locatableCharacters: 0, needsPartyChoice: true }))
+    expect(actions.map(a => a.disabledReason)).toEqual(['Choose a Party first', 'Choose a Party first'])
+    const none = mapMenuActions(map, facts({ locatableCharacters: 0 })).find(a => a.id === 'locate-player')!
+    expect(none.disabledReason).toBe('No one is placed on this map')
+  })
+})
+
+describe('object menus', () => {
+  const token = { kind: 'token', id: 't1', name: 'Goblin 2' } as const
+  const tokenFacts = (t: NonNullable<MapMenuFacts['token']>) => facts({ token: t })
+
+  it('a redacted enemy token offers no sheet, article, hide or remove to a viewer without control', () => {
+    expect(ids(mapMenuActions(token, tokenFacts({ canMove: false, canManage: false, hasSheet: false, hasArticle: false })))).toEqual(['inspect'])
+  })
+
+  it('a controller can remove, and the destructive action names its target', () => {
+    const remove = mapMenuActions(token, tokenFacts({ canMove: true, canManage: false, hasSheet: true, hasArticle: true })).find(a => a.id === 'remove-token')!
+    expect(remove).toMatchObject({ destructive: true, label: 'Remove Goblin 2…' })
+  })
+
+  it('only a manager can hide or reveal, and the label follows the current state', () => {
+    const label = (visibility: 'world' | 'private') => mapMenuActions(token, tokenFacts({ canMove: true, canManage: true, visibility, hasSheet: false, hasArticle: false })).find(a => a.id === 'toggle-visibility')!.label
+    expect(label('world')).toBe('Hide from Players')
+    expect(label('private')).toBe('Reveal to Players')
+  })
+
+  it('a pin is inspected in Play and edited or moved in Build', () => {
+    const pin = { kind: 'pin', id: 'p', name: 'Well' } as const
+    expect(ids(mapMenuActions(pin, facts()))).toEqual(['inspect'])
+    expect(ids(mapMenuActions(pin, facts({ mode: 'build' })))).toEqual(['edit', 'move'])
+  })
+
+  it('a portrait offers Locate to everyone and placement only to someone who may place', () => {
+    const portrait = { kind: 'portrait', id: 'c', name: 'Yani' } as const
+    expect(ids(mapMenuActions(portrait, facts({ portrait: { canPlace: false, placed: true } })))).toEqual(['inspect', 'locate'])
+    const placed = mapMenuActions(portrait, facts({ portrait: { canPlace: true, placed: true } }))
+    expect(placed.map(a => a.label)).toContain('Reposition on Map')
+  })
+})
+
+describe('what a right-click targets', () => {
+  const candidate = (kind: ContextCandidate['kind'], objectId: string, stackRank: number, distancePx = 0): ContextCandidate => ({ kind, objectId, label: objectId, distancePx, stackRank })
+
+  it('nothing under the pointer is the map', () => {
+    expect(resolveContextTarget([], 'play')).toEqual({ decision: 'map' })
+  })
+
+  it('exactly one object is that object, even if another is selected elsewhere', () => {
+    expect(resolveContextTarget([candidate('token', 't', 1)], 'play')).toMatchObject({ decision: 'object', candidate: { objectId: 't' } })
+  })
+
+  it('stacked objects are never guessed: the viewer chooses, topmost first', () => {
+    const decision = resolveContextTarget([candidate('pin', 'low', 1), candidate('token', 'high', 5)], 'play')
+    expect(decision.decision).toBe('choose')
+    expect((decision as { candidates: ContextCandidate[] }).candidates.map(c => c.objectId)).toEqual(['high', 'low'])
+  })
+
+  it('Play only answers for pins and tokens; Build adds the authored types', () => {
+    const all = [candidate('label', 'l', 1), candidate('road', 'r', 1), candidate('overlay', 'o', 1)]
+    expect(resolveContextTarget(all, 'play')).toEqual({ decision: 'map' })
+    expect(candidatesForMode(all, 'build')).toHaveLength(3)
+  })
+})
+
+describe('positioning and coordinates', () => {
+  const viewport = { viewportWidth: 1000, viewportHeight: 700 }
+
+  it('keeps a menu inside the viewport at every edge', () => {
+    const size = { width: 240, height: 180 }
+    for (const [x, y] of [[0, 0], [990, 10], [10, 690], [995, 695], [500, 350]]) {
+      const { left, top } = clampMenuPosition({ x, y, ...size, ...viewport })
+      expect(left).toBeGreaterThanOrEqual(8)
+      expect(top).toBeGreaterThanOrEqual(8)
+      expect(left + size.width).toBeLessThanOrEqual(viewport.viewportWidth - 8)
+      expect(top + size.height).toBeLessThanOrEqual(viewport.viewportHeight - 8)
+    }
+  })
+
+  it('opens beside the pointer when there is room, and flips when there is not', () => {
+    expect(clampMenuPosition({ x: 100, y: 100, width: 240, height: 180, ...viewport })).toEqual({ left: 100, top: 100 })
+    expect(clampMenuPosition({ x: 900, y: 600, width: 240, height: 180, ...viewport })).toEqual({ left: 660, top: 420 })
+  })
+
+  it('survives a viewport smaller than the menu', () => {
+    const { left, top } = clampMenuPosition({ x: 50, y: 50, width: 240, height: 180, viewportWidth: 200, viewportHeight: 150 })
+    expect(left).toBe(8)
+    expect(top).toBe(8)
+  })
+
+  it('centres a new overlay on the clicked point and keeps it on the map', () => {
+    const extent = { width: 2000, height: 1400 }
+    expect(centerRectAt({ x: 1000, y: 700 }, { width: 400, height: 200 }, extent)).toEqual({ x: 800, y: 600, width: 400, height: 200 })
+    expect(centerRectAt({ x: 10, y: 1390 }, { width: 400, height: 200 }, extent)).toEqual({ x: 0, y: 1200, width: 400, height: 200 })
+    expect(centerRectAt({ x: 1999, y: 5 }, { width: 400, height: 200 }, extent)).toEqual({ x: 1600, y: 0, width: 400, height: 200 })
+  })
+})
+
+describe('Locate', () => {
+  const tokens = [
+    { id: 't-yani', layerId: 'tokens', sourceType: 'character', source: { ref: 'yani' } },
+    { id: 't-wraith', layerId: 'tokens', sourceType: 'enemy', source: { ref: 'yani' } },
+    { id: 't-sam', layerId: 'mine', sourceType: 'character', source: { ref: 'sam' } }
+  ]
+  const never = () => false
+
+  it('finds the character token the viewer can see, and only a character token', () => {
+    expect(resolveLocate(tokens, 'yani', never)).toEqual({ result: 'focus', tokenId: 't-yani', restoreLayerId: null })
+  })
+
+  it('has one neutral answer for absent and hidden alike', () => {
+    expect(resolveLocate(tokens, 'nobody', never)).toEqual({ result: 'unavailable' })
+    expect(resolveLocate([], 'yani', never)).toEqual({ result: 'unavailable' })
+  })
+
+  it('reports a layer the viewer hid for themselves so it can be shown again', () => {
+    expect(resolveLocate(tokens, 'sam', layerId => layerId === 'mine')).toEqual({ result: 'focus', tokenId: 't-sam', restoreLayerId: 'mine' })
+  })
+})

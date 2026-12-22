@@ -16,6 +16,8 @@ const emit = defineEmits<{
   'select-context': [key: string]
   'open': [entityId: string]
   'drop': [payload: { entityId: string, clientX: number, clientY: number }]
+  // Right-click, the Menu key, or the Actions button on a portrait.
+  'menu': [payload: { entityId: string, clientX: number, clientY: number }]
 }>()
 
 const DRAG_THRESHOLD_PX = 8
@@ -65,6 +67,29 @@ function onCancel() {
 
 function onKey(event: KeyboardEvent) {
   if (event.key === 'Escape') onCancel()
+}
+
+function openMenu(entityId: string, clientX: number, clientY: number) {
+  // A menu request ends any drag in progress without placing anything.
+  onCancel()
+  emit('menu', { entityId, clientX, clientY })
+}
+
+function onContextMenu(event: MouseEvent, entityId: string) {
+  event.preventDefault()
+  openMenu(entityId, event.clientX, event.clientY)
+}
+
+function onActionsKey(event: KeyboardEvent, entityId: string) {
+  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+  event.preventDefault()
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  openMenu(entityId, rect.left + rect.width / 2, rect.top + rect.height / 2)
+}
+
+function onActionsButton(event: MouseEvent, entityId: string) {
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  openMenu(entityId, rect.left, rect.bottom)
 }
 
 function onClick(event: MouseEvent, entityId: string) {
@@ -132,48 +157,68 @@ onBeforeUnmount(() => {
     <div
       ref="list"
       class="flex min-h-0 w-full flex-col items-center gap-2 overflow-y-auto py-1">
-      <button
+      <div
         v-for="member in props.members"
         :key="member.entityId"
-        type="button"
-        class="relative flex w-14 shrink-0 select-none flex-col items-center gap-0.5"
-        :class="scrollable ? 'touch-pan-y' : 'touch-none'"
-        :data-character-id="member.entityId"
-        :aria-label="`${member.name}${props.placedIds.includes(member.entityId) ? ', on this map' : ''}`"
-        :aria-pressed="props.activeId === member.entityId"
-        :title="member.canPlace ? `${member.name} — drag onto the map to place` : member.name"
-        @pointerdown="onDown($event, member)"
-        @pointermove="onMove"
-        @pointerup="onUp"
-        @pointercancel="onCancel"
-        @lostpointercapture="onCancel"
-        @click="onClick($event, member.entityId)"
+        class="relative w-14 shrink-0"
       >
-        <span
-          class="flex size-12 items-center justify-center overflow-hidden rounded-full border-2 bg-eldra-panel/95 text-base font-bold text-eldra-text-strong shadow-[0_6px_14px_rgba(0,0,0,0.45)]"
-          :class="props.activeId === member.entityId ? 'border-eldra-accent-bright' : 'border-eldra-accent/55'"
+        <button
+          type="button"
+          class="relative flex w-full select-none flex-col items-center gap-0.5"
+          :class="scrollable ? 'touch-pan-y' : 'touch-none'"
+          :data-character-id="member.entityId"
+          :aria-label="`${member.name}${props.placedIds.includes(member.entityId) ? ', on this map' : ''}`"
+          :aria-pressed="props.activeId === member.entityId"
+          :title="member.canPlace ? `${member.name} — drag onto the map to place` : member.name"
+          @pointerdown="onDown($event, member)"
+          @pointermove="onMove"
+          @pointerup="onUp"
+          @pointercancel="onCancel"
+          @lostpointercapture="onCancel"
+          @click="onClick($event, member.entityId)"
+          @contextmenu="onContextMenu($event, member.entityId)"
+          @keydown="onActionsKey($event, member.entityId)"
         >
-          <img
-            v-if="member.imageUrl && !broken.includes(member.imageUrl)"
-            :src="member.imageUrl"
-            alt=""
-            draggable="false"
-            class="pointer-events-none size-full object-cover"
-            @error="broken.push(member.imageUrl)"
+          <span
+            class="flex size-12 items-center justify-center overflow-hidden rounded-full border-2 bg-eldra-panel/95 text-base font-bold text-eldra-text-strong shadow-[0_6px_14px_rgba(0,0,0,0.45)]"
+            :class="props.activeId === member.entityId ? 'border-eldra-accent-bright' : 'border-eldra-accent/55'"
           >
-          <span v-else>{{ member.name.charAt(0).toUpperCase() }}</span>
-        </span>
-        <span
-          v-if="props.placedIds.includes(member.entityId)"
-          class="eldra-rail-placed absolute right-0 top-0 flex size-5 items-center justify-center rounded-full border border-eldra-accent/55 bg-eldra-accent text-eldra-ink"
+            <img
+              v-if="member.imageUrl && !broken.includes(member.imageUrl)"
+              :src="member.imageUrl"
+              alt=""
+              draggable="false"
+              class="pointer-events-none size-full object-cover"
+              @error="broken.push(member.imageUrl)"
+            >
+            <span v-else>{{ member.name.charAt(0).toUpperCase() }}</span>
+          </span>
+          <span
+            v-if="props.placedIds.includes(member.entityId)"
+            class="eldra-rail-placed absolute right-0 top-0 flex size-5 items-center justify-center rounded-full border border-eldra-accent/55 bg-eldra-accent text-eldra-ink"
+          >
+            <UIcon
+              name="i-lucide-map-pin"
+              class="size-3"
+            />
+          </span>
+          <span class="w-full truncate bg-eldra-panel/90 px-1 text-center text-[0.65rem] text-eldra-text">{{ member.name }}</span>
+        </button>
+        <button
+          type="button"
+          class="absolute left-0 top-0 flex size-5 items-center justify-center rounded-full border border-eldra-accent/55 bg-eldra-panel text-eldra-text-soft hover:text-eldra-text-strong focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent-bright [@media(pointer:coarse)]:size-7"
+          :aria-label="`Actions for ${member.name}`"
+          aria-haspopup="menu"
+          :data-actions-for="member.entityId"
+          @click="onActionsButton($event, member.entityId)"
+          @keydown="onActionsKey($event, member.entityId)"
         >
           <UIcon
-            name="i-lucide-map-pin"
+            name="i-lucide-ellipsis"
             class="size-3"
           />
-        </span>
-        <span class="w-full truncate bg-eldra-panel/90 px-1 text-center text-[0.65rem] text-eldra-text">{{ member.name }}</span>
-      </button>
+        </button>
+      </div>
     </div>
 
     <div

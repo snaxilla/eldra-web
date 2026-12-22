@@ -43,6 +43,18 @@ import MapObjectOverlapChooser, { type OverlapCandidate } from '~/components/wor
 import MapPartyRail from '~/components/world/map/MapPartyRail.vue'
 import MapAddTokenPanel from '~/components/world/map/MapAddTokenPanel.vue'
 import MapTokenControls from '~/components/world/map/MapTokenControls.vue'
+import MapContextMenu, { type MapMenuPicker } from '~/components/world/map/MapContextMenu.vue'
+import {
+  LOCATE_UNAVAILABLE_MESSAGE,
+  centerRectAt,
+  mapMenuActions,
+  resolveContextTarget,
+  resolveLocate,
+  type ContextCandidate,
+  type MapMenuActionId,
+  type MapMenuFacts,
+  type MapMenuTarget
+} from '~/lib/eldra/map-context-menu'
 import { defaultTokenSizeForExtent, type TokenSourceType } from '~/lib/eldra/map-token'
 
 definePageMeta({
@@ -1468,6 +1480,7 @@ const imageOverlaySizeNotice = ref('')
 // selecting their row in the Layers panel.
 function openImageOverlayEditor() {
   setActiveBuildTool('image-overlay')
+  pendingOverlayAnchor.value = null
 
   imageOverlaySaveError.value = ''
   imageOverlaySizeNotice.value = ''
@@ -1497,7 +1510,12 @@ function openExistingOverlayEditor(object: LayerObject) {
   showImageOverlayEditor.value = true
 }
 
+// Where "Add Image Overlay" was chosen from the map menu; the new overlay is
+// centred there once its picture is known.
+const pendingOverlayAnchor = ref<{ x: number; y: number } | null>(null)
+
 function closeImageOverlayEditor(nextTool: BuildTool = 'select') {
+  pendingOverlayAnchor.value = null
   showImageOverlayEditor.value = false
   editingImageOverlay.value = null
   imageOverlaySaveError.value = ''
@@ -1533,7 +1551,8 @@ watch(
       : "This image's dimensions couldn't be read, so it was placed as a square. Turn off \"Keep aspect ratio\" and set Width and Height to match the picture."
     if (!natural) draft.keepAspect = false
     const rect = initialOverlayRect(natural, mapExtent.value, { index: currentImageOverlayObjects.value.length })
-    Object.assign(draft, rect)
+    const anchor = pendingOverlayAnchor.value
+    Object.assign(draft, anchor ? centerRectAt(anchor, rect, mapExtent.value) : rect)
   }
 )
 
@@ -1850,7 +1869,10 @@ type Placing = { sourceType: TokenSourceType; sourceRef: string; name: string }
 const placing = ref<Placing | null>(null)
 const showAddToken = ref(false)
 const addTokenVisible = ref(false)
-const mapRenderer = ref<{ clientPointToMap: (x: number, y: number) => { x: number; y: number } | null } | null>(null)
+const mapRenderer = ref<{
+  clientPointToMap: (x: number, y: number) => { x: number; y: number } | null
+  workspaceCenter: () => { x: number; y: number } | null
+} | null>(null)
 
 async function placeToken(source: Placing, coords: { x: number; y: number }) {
   const result = await mapTokens.place({
@@ -1885,7 +1907,22 @@ function startPlacingInspected() {
 
 function closeAddToken() {
   showAddToken.value = false
+  combatantAnchor.value = null
   if (placing.value?.sourceType === 'enemy') placing.value = null
+}
+
+// "Add Combatant…" from the map menu: the map point stays held, in map
+// coordinates, while the enemy list is open.
+const combatantAnchor = ref<{ x: number; y: number } | null>(null)
+
+function chooseEnemy(enemy: { ref: string; name: string }) {
+  const anchor = combatantAnchor.value
+  if (!anchor) {
+    placing.value = { sourceType: 'enemy', sourceRef: enemy.ref, name: enemy.name }
+    return
+  }
+  closeAddToken()
+  void placeToken({ sourceType: 'enemy', sourceRef: enemy.ref, name: enemy.name }, anchor)
 }
 
 async function removeSelectedToken() {
@@ -1898,6 +1935,290 @@ async function removeSelectedToken() {
 function onPlacingKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') placing.value = null
 }
+
+// ---- Map context menu -------------------------------------------------------
+// One menu for the empty map, map objects and Party portraits. The renderer
+// reports WHERE and WHAT; lib/eldra/map-context-menu.ts decides what is offered;
+// every action below calls the handler the visible tool already uses, so the
+// server checks stay the only authorization. The list is a computed over live
+// data, so a menu left open loses actions the moment the viewer loses them.
+type ContextMenuState = {
+  target: MapMenuTarget
+  title: string
+  clientX: number
+  clientY: number
+  mapId: string
+  mode: 'play' | 'build'
+  snap: { x: number; y: number; nodeRef?: string; junctionRef?: { roadId: string; endpoint: 'start' | 'end' } } | null
+}
+const contextMenu = ref<ContextMenuState | null>(null)
+
+function closeContextMenu() {
+  contextMenu.value = null
+}
+
+function openContextMenu(target: MapMenuTarget, clientX: number, clientY: number, extra: { title?: string; snap?: ContextMenuState['snap'] } = {}) {
+  closeOverlapChooser()
+  contextMenu.value = {
+    target,
+    title: extra.title ?? (target.kind === 'map' ? 'Map' : target.name),
+    clientX,
+    clientY,
+    mapId: currentMapId.value,
+    mode: mode.value,
+    snap: extra.snap ?? null,
+  }
+}
+
+function openObjectMenu(candidate: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; label: string }, clientX: number, clientY: number) {
+  openContextMenu({ kind: candidate.kind, id: candidate.objectId, name: candidate.label }, clientX, clientY)
+}
+
+function onMapContextMenu(payload: {
+  clientX: number
+  clientY: number
+  x: number
+  y: number
+  snap: ContextMenuState['snap']
+  candidates: ContextCandidate[]
+  source: 'pointer' | 'keyboard'
+}) {
+  if (!mapImageUrl.value) return
+  const decision = resolveContextTarget(payload.candidates, mode.value)
+  if (decision.decision === 'object') {
+    openObjectMenu(decision.candidate, payload.clientX, payload.clientY)
+  } else if (decision.decision === 'choose') {
+    // Stacked objects: the viewer picks which one this is about.
+    closeContextMenu()
+    overlapChooserCandidates.value = decision.candidates
+    overlapChooserPosition.value = { x: payload.clientX, y: payload.clientY }
+    overlapChooserForMenu.value = { source: payload.source }
+  } else {
+    openContextMenu({ kind: 'map', x: payload.x, y: payload.y }, payload.clientX, payload.clientY, { snap: payload.snap })
+  }
+}
+
+// The visible Actions button: the same empty-map menu, at the centre of the
+// part of the map that is not covered by panels.
+function openActionsButton(event: MouseEvent) {
+  const centre = mapRenderer.value?.workspaceCenter()
+  if (!centre) return
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  openContextMenu({ kind: 'map', x: centre.x, y: centre.y }, rect.left, rect.bottom + 4, { title: 'Map · centre of view' })
+}
+
+function onRailMenu(payload: { entityId: string; clientX: number; clientY: number }) {
+  const member = mapTokens.rail.value.members.find((item) => item.entityId === payload.entityId)
+  if (!member) return
+  openContextMenu({ kind: 'portrait', id: member.entityId, name: member.name }, payload.clientX, payload.clientY)
+}
+
+const menuLocatableMembers = computed(() => mapTokens.rail.value.members.filter((member) => placedCharacterIds.value.includes(member.entityId)))
+
+const menuFacts = computed<MapMenuFacts>(() => {
+  const rail = mapTokens.rail.value
+  const menu = contextMenu.value
+  const facts: MapMenuFacts = {
+    mode: mode.value,
+    isManager: rail.isManager,
+    placeableCharacters: rail.members.filter((member) => member.canPlace).length,
+    needsPartyChoice: rail.contexts.length > 1 && !rail.selectedKey,
+    locatableCharacters: menuLocatableMembers.value.length,
+    roadDrafting: roadDraftVertices.value.length > 0,
+  }
+  if (menu?.target.kind === 'token') {
+    const id = menu.target.id
+    const token = mapTokens.tokens.value.find((item) => item.id === id)
+    if (token) {
+      facts.token = {
+        canMove: token.canMove,
+        canManage: token.canManage,
+        visibility: token.visibility,
+        hasSheet: Boolean(token.source?.sheetUrl),
+        hasArticle: Boolean(token.source?.articleUrl),
+      }
+    }
+  }
+  if (menu?.target.kind === 'portrait') {
+    const id = menu.target.id
+    const member = rail.members.find((item) => item.entityId === id)
+    facts.portrait = { canPlace: Boolean(member?.canPlace), placed: placedCharacterIds.value.includes(id) }
+  }
+  return facts
+})
+
+function menuTargetExists(target: MapMenuTarget): boolean {
+  const id = 'id' in target ? target.id : ''
+  switch (target.kind) {
+    case 'map': return true
+    case 'token': return mapTokens.tokens.value.some((token) => token.id === id)
+    case 'pin': return pins.value.some((pin) => String(pin.id) === id)
+    case 'label': return currentLabelObjects.value.some((object) => String(object.objectId) === id)
+    case 'road': return currentRoadObjects.value.some((object) => String(object.objectId) === id)
+    case 'overlay': return currentImageOverlayObjects.value.some((object) => String(object.objectId) === id)
+    case 'portrait': return mapTokens.rail.value.members.some((member) => member.entityId === id)
+  }
+}
+
+// What this menu may offer RIGHT NOW. Another map, another mode, a vanished
+// target or a changed permission all shrink it, down to nothing.
+const menuState = computed(() => {
+  const menu = contextMenu.value
+  if (!menu) return null
+  const stale = menu.mapId !== currentMapId.value || menu.mode !== mode.value || !menuTargetExists(menu.target)
+  return { menu, actions: stale ? [] : mapMenuActions(menu.target, menuFacts.value), stale }
+})
+
+const menuPickers = computed<Record<string, MapMenuPicker>>(() => ({
+  'locate-player': {
+    title: 'Locate Player',
+    emptyText: 'No one is placed on this map.',
+    items: menuLocatableMembers.value.map((member) => ({ id: member.entityId, label: member.name })),
+  },
+  'place-character': {
+    title: 'Place Character',
+    emptyText: 'No character can be placed.',
+    items: mapTokens.rail.value.members
+      .filter((member) => member.canPlace)
+      .map((member) => ({ id: member.entityId, label: member.name, hint: placedCharacterIds.value.includes(member.entityId) ? 'On map' : '' })),
+  },
+}))
+
+function menuNotice(message: string) {
+  mapTokens.notice.value = message
+}
+
+// Runs a menu action after re-checking it against live data.
+function runMenuAction(id: MapMenuActionId, itemId = '') {
+  const state = menuState.value
+  if (!state) return
+  const { menu } = state
+  const offered = state.actions.find((action) => action.id === id && !action.disabledReason)
+  closeContextMenu()
+  if (!offered) {
+    menuNotice('That action is no longer available.')
+    return
+  }
+  const target = menu.target
+  const point = target.kind === 'map' ? { x: target.x, y: target.y } : null
+
+  switch (id) {
+    case 'add-combatant':
+      if (!point) return
+      placing.value = null
+      combatantAnchor.value = point
+      showAddToken.value = true
+      return
+    case 'place-character': {
+      const member = mapTokens.rail.value.members.find((item) => item.entityId === itemId && item.canPlace)
+      if (!point || !member) return menuNotice('That character can no longer be placed.')
+      void placeToken({ sourceType: 'character', sourceRef: member.entityId, name: member.name }, point)
+      return
+    }
+    case 'locate-player':
+    case 'locate':
+      void locateCharacter(id === 'locate' && 'id' in target ? target.id : itemId)
+      return
+    case 'add-pin':
+      if (!point) return
+      setActiveBuildTool('pin')
+      openNewPinEditor(point)
+      return
+    case 'add-label':
+      if (!point) return
+      setActiveBuildTool('text')
+      openNewLabelDraft(point)
+      return
+    case 'add-overlay':
+      if (!point) return
+      openImageOverlayEditor()
+      pendingOverlayAnchor.value = point
+      return
+    case 'road':
+      if (!point) return
+      setActiveBuildTool('road')
+      onRoadMapClick(menu.snap ?? point)
+      return
+    case 'inspect':
+      if (target.kind === 'token') selectToken(target.id)
+      else if (target.kind === 'portrait') openRosterCharacter(target.id)
+      else if (target.kind === 'pin') selectPin(target.id, { force: true })
+      return
+    case 'edit':
+    case 'move': {
+      if (target.kind === 'map' || target.kind === 'portrait' || target.kind === 'token') return
+      setActiveBuildTool(id === 'move' ? 'move' : 'select')
+      const contentType = (Object.keys(FOCUS_KIND_BY_CONTENT_TYPE) as LayerContentType[]).find((type) => FOCUS_KIND_BY_CONTENT_TYPE[type] === target.kind)
+      if (contentType) selectBuildObject(contentType, target.id)
+      // A pin's own Edit lives on its selected-pin card; open that editor
+      // directly (the card's Edit button does the same).
+      if (id === 'edit' && target.kind === 'pin') {
+        void nextTick(() => { if (selectedPin.value && String(selectedPin.value.id) === target.id) editPin(selectedPin.value) })
+      }
+      return
+    }
+    case 'open-sheet':
+    case 'read-more': {
+      if (target.kind !== 'token') return
+      const source = mapTokens.tokens.value.find((token) => token.id === target.id)?.source
+      const url = id === 'open-sheet' ? source?.sheetUrl : source?.articleUrl
+      if (url) void navigateTo(url)
+      return
+    }
+    case 'toggle-visibility': {
+      if (target.kind !== 'token') return
+      const token = mapTokens.tokens.value.find((item) => item.id === target.id)
+      if (token) void mapTokens.update(token.id, { visibility: token.visibility === 'world' ? 'private' : 'world' })
+      return
+    }
+    case 'remove-token':
+      if (target.kind !== 'token') return
+      if (selectedTokenId.value === target.id) clearTokenSelection()
+      void mapTokens.remove(target.id)
+      return
+    case 'place-portrait': {
+      if (target.kind !== 'portrait') return
+      placing.value = { sourceType: 'character', sourceRef: target.id, name: target.name }
+      if (window.matchMedia('(max-width: 767px)').matches) clearTokenSelection()
+      return
+    }
+  }
+}
+
+// Brings a character's token into view on THIS map. Camera only: it never
+// places, moves or selects anything. Not finding one says only that nothing
+// visible to this viewer exists -- a hidden placement looks the same.
+let locateNoticeTimer: ReturnType<typeof setTimeout> | null = null
+
+async function locateCharacter(entityId: string) {
+  // Re-read what this viewer may see, so a deleted or newly hidden token is not located.
+  await mapTokens.load()
+  const located = resolveLocate(mapTokens.tokens.value, entityId, (layerId) => layerStack.isHiddenByMe(layerId))
+  if (located.result === 'unavailable') {
+    menuNotice(LOCATE_UNAVAILABLE_MESSAGE)
+    if (locateNoticeTimer) clearTimeout(locateNoticeTimer)
+    locateNoticeTimer = setTimeout(() => {
+      if (mapTokens.notice.value === LOCATE_UNAVAILABLE_MESSAGE) mapTokens.notice.value = ''
+    }, 4000)
+    return
+  }
+  // The viewer's OWN hidden layer is theirs to undo. Anything hidden from them
+  // by the GM never reaches this list at all.
+  if (located.restoreLayerId) {
+    layerStack.togglePersonalVisibility(located.restoreLayerId)
+    const layer = layerStack.layers.value.find((item) => item.layerId === located.restoreLayerId)
+    menuNotice(`Showing "${layer?.name || 'that layer'}" again. You had hidden it for yourself.`)
+  } else if (mapTokens.notice.value === LOCATE_UNAVAILABLE_MESSAGE) {
+    mapTokens.notice.value = ''
+  }
+  focusRequest.value = { kind: 'token', objectId: located.tokenId, nonce: ++focusNonce, highlight: true }
+}
+
+// Nothing a menu was opened for survives a change of map or mode.
+watch([currentMapId, mode], closeContextMenu)
+watch(() => menuState.value?.stale, (stale) => {
+  if (stale) menuNotice('That is no longer available.')
+})
 
 // Ownership and Party changes send no nudge, so the roster and controls are
 // also re-read periodically.
@@ -2037,7 +2358,7 @@ function onReorderObject(payload: { objectId: string; contentType: LayerContentT
 // Every object-row click also asks the renderer to bring the object into view
 // (a fresh request each time, so clicking the already-selected row refocuses
 // it). Layer-container rows never come through here.
-const focusRequest = ref<{ kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number } | null>(null)
+const focusRequest = ref<{ kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number; highlight?: boolean } | null>(null)
 let focusNonce = 0
 const FOCUS_KIND_BY_CONTENT_TYPE: Record<LayerContentType, 'pin' | 'label' | 'road' | 'overlay' | 'token'> = {
   pins: 'pin',
@@ -2054,7 +2375,13 @@ function onSelectStackObject(payload: { layerId: string; contentType: LayerConte
   }
   if (activeBuildTool.value !== 'select' && activeBuildTool.value !== 'move') setActiveBuildTool('select')
   focusRequest.value = { kind: FOCUS_KIND_BY_CONTENT_TYPE[payload.contentType], objectId: payload.objectId, nonce: ++focusNonce }
+  selectBuildObject(payload.contentType, payload.objectId)
+}
 
+// Selects an object the way a Layers-panel row does (opening its editor), but
+// without moving the camera. Shared with the map context menu.
+function selectBuildObject(contentType: LayerContentType, objectId: string) {
+  const payload = { contentType, objectId }
   if (payload.contentType === 'pins') {
     selectedOverlayId.value = null
     selectPin(payload.objectId, { force: true })
@@ -2333,7 +2660,12 @@ function onMapDoubleClick(coords: { x: number; y: number; nodeRef?: string | nul
 const overlapChooserCandidates = ref<OverlapCandidate[]>([])
 const overlapChooserPosition = ref<{ x: number; y: number } | null>(null)
 
+// When set, picking from the chooser opens that object's context menu instead
+// of selecting it (a right-click on stacked objects).
+const overlapChooserForMenu = ref<{ source: 'pointer' | 'keyboard' } | null>(null)
+
 function handleOverlapCandidates(payload: { candidates: OverlapCandidate[]; clientX: number; clientY: number }) {
+  overlapChooserForMenu.value = null
   overlapChooserCandidates.value = payload.candidates
   overlapChooserPosition.value = { x: payload.clientX, y: payload.clientY }
 }
@@ -2341,9 +2673,16 @@ function handleOverlapCandidates(payload: { candidates: OverlapCandidate[]; clie
 function closeOverlapChooser() {
   overlapChooserCandidates.value = []
   overlapChooserPosition.value = null
+  overlapChooserForMenu.value = null
 }
 
 function chooseOverlapCandidate(candidate: OverlapCandidate) {
+  if (overlapChooserForMenu.value) {
+    const position = overlapChooserPosition.value
+    closeOverlapChooser()
+    if (position) openObjectMenu(candidate, position.x, position.y)
+    return
+  }
   if (candidate.kind === 'pin') selectPin(candidate.objectId, { force: true })
   if (candidate.kind === 'label') selectLabel(candidate.objectId, { force: true })
   if (candidate.kind === 'road') selectRoad(candidate.objectId, { force: true })
@@ -3057,6 +3396,7 @@ watch(pendingSearchSelection, async (selection) => {
         @move-object="handleMoveObject"
         @move-conflict="handleMoveConflict"
         @overlap-candidates="handleOverlapCandidates"
+        @context-menu="onMapContextMenu"
       />
     </div>
 
@@ -3149,6 +3489,20 @@ watch(pendingSearchSelection, async (selection) => {
       </button>
 
       <button
+        type="button"
+        class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        aria-haspopup="menu"
+        :aria-expanded="Boolean(contextMenu)"
+        @click="openActionsButton"
+      >
+        <UIcon
+          name="i-lucide-menu"
+          class="eldra-map-control-icon h-4 w-4"
+        />
+        <span>Actions</span>
+      </button>
+
+      <button
         v-if="mapTokens.rail.value.isManager"
         type="button"
         class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
@@ -3235,13 +3589,15 @@ watch(pendingSearchSelection, async (selection) => {
       :world-id="worldId"
       :selected-ref="placing?.sourceType === 'enemy' ? placing.sourceRef : ''"
       class="absolute bottom-24 top-32 z-30 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] h-fit"
-      @choose="(enemy) => (placing = { sourceType: 'enemy', sourceRef: enemy.ref, name: enemy.name })"
+      :anchored="Boolean(combatantAnchor)"
+      @choose="chooseEnemy"
       @close="closeAddToken"
     />
 
     <div
       v-if="mapImageUrl && mapTokens.rail.value.contexts.length"
       class="pointer-events-none absolute bottom-24 top-32 z-20 flex flex-col items-end transition-[right] duration-200"
+      data-map-occluder
       :class="rightPanelWidth ? 'max-md:hidden' : ''"
       :style="{ right: `calc(${rightPanelWidth}px + 0.75rem)` }"
     >
@@ -3255,6 +3611,7 @@ watch(pendingSearchSelection, async (selection) => {
         @select-context="mapTokens.selectContext"
         @open="openRosterCharacter"
         @drop="onRosterDrop"
+        @menu="onRailMenu"
       />
     </div>
 
@@ -3409,6 +3766,20 @@ watch(pendingSearchSelection, async (selection) => {
       :client-y="overlapChooserPosition.y"
       @choose="chooseOverlapCandidate"
       @close="closeOverlapChooser"
+    />
+
+    <MapContextMenu
+      v-if="menuState"
+      :key="`${menuState.menu.clientX}-${menuState.menu.clientY}-${menuState.menu.target.kind}`"
+      :title="menuState.menu.title"
+      :x="menuState.menu.clientX"
+      :y="menuState.menu.clientY"
+      :actions="menuState.actions"
+      :pickers="menuPickers"
+      :unavailable="menuState.stale ? 'This is no longer available.' : ''"
+      @action="runMenuAction"
+      @pick="(payload) => runMenuAction(payload.actionId, payload.itemId)"
+      @close="closeContextMenu"
     />
 
   </div>

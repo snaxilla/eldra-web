@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Owner/GM: choose an enemy, then click the map once per copy. Lists what
 // GET /api/worlds/:id/enemies already returns; the box only filters that list.
-const props = defineProps<{ worldId: string, selectedRef: string, visible: boolean }>()
+const props = defineProps<{ worldId: string, selectedRef: string, visible: boolean, anchored?: boolean }>()
 
 const emit = defineEmits<{
   'choose': [enemy: { ref: string, name: string }]
@@ -32,14 +32,14 @@ const enemies = computed(() => {
   >
     <div class="flex items-center justify-between">
       <h2 class="text-xs font-semibold uppercase tracking-[0.2em] text-eldra-text-faint">
-        Add Token
+        {{ props.anchored ? 'Add Combatant' : 'Add Token' }}
       </h2>
       <button
         type="button"
         class="text-xs uppercase tracking-wider text-eldra-text-faint hover:text-eldra-text"
         @click="emit('close')"
       >
-        Done
+        {{ props.anchored ? 'Cancel' : 'Done' }}
       </button>
     </div>
 
@@ -51,6 +51,12 @@ const enemies = computed(() => {
       >
       Players can see it
     </label>
+    <p
+      v-if="props.anchored"
+      class="text-[0.7rem] text-eldra-text-faint"
+    >
+      Choose an enemy to place where you right-clicked.
+    </p>
     <p class="text-[0.7rem] text-eldra-text-faint">
       {{ props.visible ? 'Players see its name and portrait.' : 'Staged privately until you reveal it.' }}
     </p>

@@ -304,7 +304,7 @@ const props = defineProps<{
   // object row is clicked. A NEW object (fresh `nonce`) per click, so
   // clicking the already-selected row refocuses it. View-only: never
   // alters selection, scene data or coordinates.
-  focusRequest?: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number } | null
+  focusRequest?: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number; highlight?: boolean } | null
 }>()
 
 // Named-tuple defineEmits syntax (this repo's own established convention --
@@ -359,6 +359,19 @@ const emit = defineEmits<{
   // position a fixed-positioned chooser popover with no coordinate
   // translation of its own.
   'overlap-candidates': [payload: { candidates: MoveCandidate[]; clientX: number; clientY: number }]
+  // A right-click (or the keyboard/long-press equivalent) on the map. `x`/`y`
+  // are map coordinates from the renderer's own conversion, `snap` is the road
+  // snap target at that point (if any), and `candidates` are EVERY object under
+  // the pointer; the page decides which are eligible in the current mode.
+  'context-menu': [payload: {
+    clientX: number
+    clientY: number
+    x: number
+    y: number
+    snap: { x: number; y: number; nodeRef?: string; junctionRef?: RoadJunctionRef } | null
+    candidates: MoveCandidate[]
+    source: 'pointer' | 'keyboard'
+  }]
   // Universal Move tool, remote-conflict handling -- fired instead of
   // 'move-object' when a drag was cancelled because the object it was
   // dragging changed or was deleted remotely WHILE the gesture was still
@@ -399,6 +412,21 @@ type LeafletPositionableLayer = {
   setBounds?: (bounds: unknown) => void
 }
 type LeafletClickEvent = { originalEvent?: MouseEvent }
+// Locate briefly rings the token it brought into view.
+let locateHighlightId = ''
+let locateHighlightTimer: ReturnType<typeof setTimeout> | null = null
+const LOCATE_HIGHLIGHT_MS = 2200
+
+function flashToken(objectId: string) {
+  if (locateHighlightTimer) clearTimeout(locateHighlightTimer)
+  locateHighlightId = objectId
+  renderTokens()
+  locateHighlightTimer = setTimeout(() => {
+    locateHighlightId = ''
+    locateHighlightTimer = null
+    renderTokens()
+  }, LOCATE_HIGHLIGHT_MS)
+}
 let tokenLayer: LeafletLayerGroupLike | null = null
 let labelLayer: LeafletLayerGroupLike | null = null
 let roadRubberBandLine: any = null
@@ -844,8 +872,12 @@ async function ensureMap() {
   // The user taking over (dragging, or any zoom after the focus move has
   // settled) ends the focus-only edge padding.
   map.on('dragstart zoomstart', () => {
-    if (Date.now() < focusPaddingSettleUntil) return
+    if (Date.now() < focusPaddingSettleUntil || !focusPaddingOverride) return
     focusPaddingOverride = null
+    // The padded bounds are still installed on the map; put the ordinary ones
+    // back once this gesture ends (not mid-drag, which would fight the user's
+    // hand), so a focus never leaves the bounds loosened.
+    map.once('moveend', () => applyMaxBounds())
   })
 
   // Viewport Fit / Resize fix -- the ONE place a genuine user view change
@@ -1231,7 +1263,7 @@ function beginObjectDrag(
 // as-is) candidate whose on-screen hit area covers `containerPoint`. Pure
 // screen-pixel hit-testing; the actual decision (single/preferred/
 // ambiguous/none) is resolveHitDecision's job, not this function's.
-function findMovableHitCandidates(containerPoint: { x: number; y: number }): MoveCandidate[] {
+function findMovableHitCandidates(containerPoint: { x: number; y: number }, forContextMenu = false): MoveCandidate[] {
   const candidates: MoveCandidate[] = []
 
   for (const pin of resolvedPins.value || []) {
@@ -1280,7 +1312,7 @@ function findMovableHitCandidates(containerPoint: { x: number; y: number }): Mov
   // overlays are never candidates, so a large overlay can't swallow panning
   // or clicks meant for other objects.
   // (Only when it is actually draggable -- a locked layer registers no target.)
-  if (props.selectedOverlayId && moveTargets.has(moveTargetKey('overlay', String(props.selectedOverlayId)))) {
+  if (props.selectedOverlayId && (forContextMenu || moveTargets.has(moveTargetKey('overlay', String(props.selectedOverlayId))))) {
     const overlayObject = (resolvedImageOverlays.value || []).find(
       (o) => String(o.objectId) === String(props.selectedOverlayId)
     )
@@ -1310,7 +1342,7 @@ function findMovableHitCandidates(containerPoint: { x: number; y: number }): Mov
 
   // Outside the Move tool only pins and tokens respond to a click, so only
   // they are offered.
-  return props.moveMode ? candidates : candidates.filter((candidate) => candidate.kind === 'pin' || candidate.kind === 'token')
+  return props.moveMode || forContextMenu ? candidates : candidates.filter((candidate) => candidate.kind === 'pin' || candidate.kind === 'token')
 }
 
 // Whichever single movable object is currently selected, any kind -- the
@@ -1343,6 +1375,9 @@ function currentSelection(): { kind: MovableObjectKind; objectId: string } | nul
 // (the 'preferred' case).
 function startMoveGesture(kind: MovableObjectKind, objectId: string, nativeEvent: PointerEvent) {
   if (!map) return
+  // Only the primary button (or a touch/pen contact) grabs an object; a
+  // right-click opens the context menu and never starts a drag.
+  if (nativeEvent.button > 0) return
 
   const containerPoint = map.mouseEventToContainerPoint(nativeEvent)
   const candidates = findMovableHitCandidates(containerPoint)
@@ -1846,7 +1881,7 @@ function escapeHtml(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
 }
 
-function makeTokenHtml(token: StackedObject, selected: boolean): string {
+function makeTokenHtml(token: StackedObject, selected: boolean, located = false): string {
   const name = String(token.name || 'Token')
   const art = String(token.properties?.artUrl || '')
   const classes = [
@@ -1854,6 +1889,7 @@ function makeTokenHtml(token: StackedObject, selected: boolean): string {
     token.properties?.sourceType === 'enemy' ? 'eldra-token-enemy' : '',
     token.properties?.visibility === 'private' ? 'eldra-token-private' : '',
     selected ? 'eldra-token-selected' : '',
+    located ? 'eldra-token-locate' : '',
   ].filter(Boolean).join(' ')
   return `<div class="${classes}" data-token-id="${escapeHtml(token.objectId)}">`
     + `<span class="eldra-token-initial">${escapeHtml(name.charAt(0).toUpperCase())}</span>`
@@ -1896,7 +1932,7 @@ function renderTokens() {
       alt: String(token.name || 'Token'),
       icon: L.divIcon({
         className: 'eldra-leaflet-token',
-        html: makeTokenHtml(token, id === props.selectedTokenId),
+        html: makeTokenHtml(token, id === props.selectedTokenId, id === locateHighlightId),
         iconSize: [size, size],
         iconAnchor: [size / 2, size / 2],
         tooltipAnchor: [0, -size / 2],
@@ -1927,6 +1963,64 @@ function renderTokens() {
   }
 }
 
+// ---- context menu ------------------------------------------------------------
+// One entry point for the pointer (right-click, long-press) and the keyboard
+// (Menu key / Shift+F10 on a focused marker). It only REPORTS what is at the
+// point; the page decides what to offer. Never places, moves or pans anything.
+function reportContextMenu(clientX: number, clientY: number, source: 'pointer' | 'keyboard'): boolean {
+  if (!map) return false
+  const containerPoint = map.mouseEventToContainerPoint({ clientX, clientY } as MouseEvent)
+  const latlng = map.containerPointToLatLng(containerPoint)
+  const snapTarget = findNearbySnapTarget(latlng)
+  emit('context-menu', {
+    clientX,
+    clientY,
+    ...coordsFromLatLng(latlng),
+    snap: snapTarget ? snapTargetToCoords(snapTarget) : null,
+    candidates: findMovableHitCandidates(containerPoint, true),
+    source,
+  })
+  return true
+}
+
+function handleMapContextMenu(event: MouseEvent) {
+  const target = event.target as Element | null
+  // The zoom buttons keep the browser's own menu.
+  if (target?.closest('.leaflet-control')) return
+  event.preventDefault()
+  event.stopPropagation()
+  const drag = activeObjectDrag
+  // A held press that has not moved is a long-press: drop it and show the menu.
+  // A drag that is moving keeps going.
+  if (drag) {
+    if (drag.moved) return
+    cancelObjectDrag()
+  }
+  reportContextMenu(event.clientX, event.clientY, 'pointer')
+}
+
+function handleMapKeydown(event: KeyboardEvent) {
+  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+  const marker = (event.target as Element | null)?.closest('.leaflet-marker-icon')
+  if (!marker) return
+  event.preventDefault()
+  const rect = marker.getBoundingClientRect()
+  // A pin's anchor is its tip, a token's is its centre; use whichever finds it.
+  const points = [
+    { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+    { x: rect.left + rect.width / 2, y: rect.bottom - 2 },
+  ]
+  for (const point of points) {
+    if (!map) return
+    const containerPoint = map.mouseEventToContainerPoint({ clientX: point.x, clientY: point.y } as MouseEvent)
+    if (findMovableHitCandidates(containerPoint, true).length) {
+      reportContextMenu(point.x, point.y, 'keyboard')
+      return
+    }
+  }
+  reportContextMenu(points[0]!.x, points[0]!.y, 'keyboard')
+}
+
 // Map coordinates under a viewport point, or null when the point is not on the
 // map itself (a panel or control is in the way).
 function clientPointToMap(clientX: number, clientY: number): { x: number; y: number } | null {
@@ -1936,7 +2030,19 @@ function clientPointToMap(clientX: number, clientY: number): { x: number; y: num
   return coordsFromLatLng(map.mouseEventToLatLng({ clientX, clientY } as MouseEvent))
 }
 
-defineExpose({ clientPointToMap })
+// The map point at the middle of the part of the map no panel covers.
+function workspaceCenter(): { x: number; y: number } | null {
+  if (!map || !rootEl.value) return null
+  const rect = rootEl.value.getBoundingClientRect()
+  const left = viewportInset('left')
+  const right = viewportInset('right')
+  return coordsFromLatLng(map.mouseEventToLatLng({
+    clientX: rect.left + (left + rect.width - right) / 2,
+    clientY: rect.top + rect.height / 2,
+  } as MouseEvent))
+}
+
+defineExpose({ clientPointToMap, workspaceCenter })
 
 function renderLabels() {
   if (!L || !map) return
@@ -2042,10 +2148,10 @@ function hasViewportInsets() {
 // insets and clamp the freshly focused view back toward the map edge. It is
 // dropped as soon as the user takes over (see the dragstart/zoomstart
 // listener in ensureMap), so ordinary behavior resumes.
-let focusPaddingOverride: FocusInsets | null = null
+let focusPaddingOverride: (FocusInsets & { vertical?: number }) | null = null
 let focusPaddingSettleUntil = 0
 
-function insetMaxBounds(zoom?: number, insets?: FocusInsets) {
+function insetMaxBounds(zoom?: number, insets?: FocusInsets & { vertical?: number }) {
   const explicit = insets ?? focusPaddingOverride
   const left = explicit ? explicit.left : viewportInset('left')
   const right = explicit ? explicit.right : viewportInset('right')
@@ -2053,9 +2159,10 @@ function insetMaxBounds(zoom?: number, insets?: FocusInsets) {
   const unitsPerPx = 1 / Math.pow(2, zoom ?? map.getZoom())
   const sw = currentBounds.getSouthWest()
   const ne = currentBounds.getNorthEast()
+  const vertical = (explicit?.vertical ?? 0) * unitsPerPx
   return L.latLngBounds(
-    [sw.lat, sw.lng - left * unitsPerPx],
-    [ne.lat, ne.lng + right * unitsPerPx]
+    [sw.lat - vertical, sw.lng - left * unitsPerPx],
+    [ne.lat + vertical, ne.lng + right * unitsPerPx]
   )
 }
 
@@ -2197,7 +2304,7 @@ function measureFocusInsets(): FocusInsets {
 
   const containerRect = container.getBoundingClientRect()
   const panels: { left: number; right: number }[] = []
-  for (const element of document.querySelectorAll<HTMLElement>('.eldra-ornate-panel')) {
+  for (const element of document.querySelectorAll<HTMLElement>('.eldra-ornate-panel, [data-map-occluder]')) {
     if (container.contains(element)) continue
     const position = getComputedStyle(element).position
     if (position !== 'absolute' && position !== 'fixed') continue
@@ -2253,12 +2360,13 @@ async function focusObject(request: NonNullable<typeof props.focusRequest>) {
   // One programmatic unit, like applyFit: the bounds are padded for the
   // TARGET zoom first, so the (clamped) center is attainable and no later
   // bounds correction can undo it.
-  focusPaddingOverride = focusBoundsPaddingPx(insets)
+  focusPaddingOverride = focusBoundsPaddingPx(insets, { width: size.x, height: size.y })
   focusPaddingSettleUntil = Date.now() + 1500
   withProgrammaticViewChange(() => {
     map.setMaxBounds(insetMaxBounds(zoom, focusPaddingOverride!))
     map.setView(visibleCenter(center, zoom, insets), zoom, { animate: !prefersReducedMotion() })
   })
+  if (request.highlight && request.kind === 'token') flashToken(String(request.objectId))
 }
 
 // Cover-fit starting zoom -- "fill the viewport, crop the overflow axis"
@@ -2643,6 +2751,10 @@ watch(
   () => props.moveMode,
   (active) => {
     if (!active) cancelObjectDrag()
+    // Drag handlers are attached while rendering, so a mode switch must repaint.
+    renderPins()
+    renderLabels()
+    renderRoads()
   }
 )
 
@@ -2680,11 +2792,16 @@ onMounted(async () => {
   setupResizeObserver()
   await renderMap()
   document.addEventListener('keydown', handleMoveToolKeydown)
+  rootEl.value?.addEventListener('contextmenu', handleMapContextMenu)
+  rootEl.value?.addEventListener('keydown', handleMapKeydown)
 })
 
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', handleMoveToolKeydown)
+  rootEl.value?.removeEventListener('contextmenu', handleMapContextMenu)
+  rootEl.value?.removeEventListener('keydown', handleMapKeydown)
+  if (locateHighlightTimer) clearTimeout(locateHighlightTimer)
   // A drag mid-gesture at unmount time (e.g. navigating away) must still
   // release pointer capture and re-enable panning on whatever `map`
   // instance it holds, even though that instance is about to be removed
@@ -2750,6 +2867,24 @@ onBeforeUnmount(() => {
 :deep(.eldra-token-private) {
   border-style: dashed;
   opacity: 0.65;
+}
+
+:deep(.eldra-token-locate) {
+  box-shadow: 0 0 0 6px rgb(232 198 122 / 0.6), 0 0 22px 10px rgb(232 198 122 / 0.45);
+}
+
+/* The pulse is skipped for an OS reduced-motion preference; Eldra's own
+   reduced-motion setting is handled globally (themes/accessibility.css cuts
+   every animation to one 0.01ms iteration). The static ring above stays. */
+@media (prefers-reduced-motion: no-preference) {
+  :deep(.eldra-token-locate) {
+    animation: eldra-token-locate-pulse 0.7s ease-in-out 3;
+  }
+}
+
+@keyframes eldra-token-locate-pulse {
+  0%, 100% { box-shadow: 0 0 0 4px rgb(232 198 122 / 0.5), 0 0 14px 6px rgb(232 198 122 / 0.35); }
+  50% { box-shadow: 0 0 0 12px rgb(232 198 122 / 0.15), 0 0 30px 16px rgb(232 198 122 / 0.6); }
 }
 
 :deep(.eldra-token-selected) {

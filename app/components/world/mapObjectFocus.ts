@@ -152,10 +152,22 @@ export function extentFocusZoom(input: {
 }
 
 // How far the ordinary maxBounds padding must grow so the focused center is
-// attainable: the obscured insets plus the edge margin, per side.
-export function focusBoundsPaddingPx(insets: FocusInsets): FocusInsets {
-  return {
-    left: finitePositive(insets.left) + FOCUS_EDGE_MARGIN_PX,
-    right: finitePositive(insets.right) + FOCUS_EDGE_MARGIN_PX
+// attainable: the obscured insets plus the edge margin, per side. Given the
+// container size, the padding also covers a target ON a map edge: the view's
+// edge then has to travel up to one container width/height past the map edge
+// to bring that target to the middle of the usable workspace. The extra
+// padding exists only while the focus override is active (see the renderer's
+// focusPaddingOverride, dropped when the user pans or zooms).
+export function focusBoundsPaddingPx(
+  insets: FocusInsets,
+  container?: { width: number; height: number }
+): FocusInsets & { vertical?: number } {
+  const reachX = container ? finitePositive(container.width) : 0
+  const reachY = container ? finitePositive(container.height) : 0
+  const padding: FocusInsets & { vertical?: number } = {
+    left: finitePositive(insets.left) + FOCUS_EDGE_MARGIN_PX + reachX,
+    right: finitePositive(insets.right) + FOCUS_EDGE_MARGIN_PX + reachX
   }
+  if (reachY) padding.vertical = reachY + FOCUS_EDGE_MARGIN_PX
+  return padding
 }

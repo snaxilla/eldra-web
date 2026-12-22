@@ -145,6 +145,14 @@ describe('centering in the usable workspace', () => {
   it('pads the bounds beyond the obscured area so an edge object can still be placed inside the workspace', () => {
     expect(focusBoundsPaddingPx({ left: 660, right: 344 })).toEqual({ left: 660 + FOCUS_EDGE_MARGIN_PX, right: 344 + FOCUS_EDGE_MARGIN_PX })
   })
+
+  it('with the container size, also reaches a target on a map edge, vertically too', () => {
+    expect(focusBoundsPaddingPx({ left: 660, right: 344 }, { width: 1320, height: 900 })).toEqual({
+      left: 660 + FOCUS_EDGE_MARGIN_PX + 1320,
+      right: 344 + FOCUS_EDGE_MARGIN_PX + 1320,
+      vertical: 900 + FOCUS_EDGE_MARGIN_PX
+    })
+  })
 })
 
 describe('wiring (source guard)', () => {

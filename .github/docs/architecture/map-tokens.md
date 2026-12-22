@@ -109,8 +109,46 @@ custom token layer's GM-only audience and lock are lost. A token's own
 visibility is kept, but a visible token that was only hidden by its layer would
 reappear. Before rolling back, hide such tokens individually.
 
+## Context menus and Locate
+
+One shared menu (`MapContextMenu.vue`) and one pure action model
+(`app/lib/eldra/map-context-menu.ts`) serve the empty map, map objects and Party
+portraits. The model only decides which actions are *offered*; every write still
+goes through the existing endpoints, which do their own authorization.
+
+- **Open it**: right-click the map canvas, a pin or a token; right-click a Party
+  portrait; the toolbar **Actions** button (empty-map menu at the middle of the
+  uncovered map); a portrait's **⋯** button; the Menu key or Shift+F10 on a
+  focused marker; a long-press on touch.
+- **Empty map, Play**: Add Combatant… (GM; the existing enemy picker, token placed
+  at the clicked point), Place Character… and Locate Player…
+- **Empty map, Build**: Add Pin, Add Text / Label, Add Image Overlay, Start Road
+  (the clicked point becomes the first vertex; while drafting it reads Add Road
+  Point Here). These call the existing tool handlers.
+- **Object**: Inspect, Open Sheet / Read More (only when the token's `source`
+  carries links, so a redacted enemy shows neither), Hide/Reveal, Remove
+  (names the token and asks to confirm), and in Build Edit/Move. Overlapping
+  objects go through the existing overlap chooser, which then opens the menu.
+- **Locate**: re-loads the map's tokens, then focuses the token with the existing
+  focus path (usable-workspace centring, readable zoom) and highlights it briefly
+  (static ring under reduced motion). An unplaced or unauthorised placement shows
+  "Not placed on this map". A token layer hidden only by the viewer's own toggle
+  is restored with a notice; shared audience is never changed.
+- Locate centres even a token on a map edge: the existing focus padding
+  (`focusBoundsPaddingPx`) now also reaches one container width/height past the
+  edge, horizontally and vertically. As before it is dropped when the user
+  pans or zooms, and the ordinary bounds are re-installed when that gesture
+  ends.
+- A menu is closed when the map or mode changes, and its target is re-checked
+  before any action runs.
+
+Known baseline: map pages log "Hydration completed but contains mismatches."
+once on load. It is identical at commit 4487d09 (before the context menus), for
+GM and Player, tiled and untiled, so it is not introduced by this feature.
+
+Deferred: Measure, Notes, Locate across maps, Delete for non-token objects, a
+right-click that selects an unselected overlay, any Battle mode.
+
 ## Not implemented
 
-No grid, movement budget, turns, collision, HP or status, fog or vision, and no
-custom context menu. A token's id and map position are what a later "Locate"
-needs; the existing object focus already accepts kind `token`.
+No grid, movement budget, turns, collision, HP or status, fog or vision.

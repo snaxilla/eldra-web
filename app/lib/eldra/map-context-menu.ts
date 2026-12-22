@@ -1,0 +1,242 @@
+// World Map context menu -- the one action model behind every menu on the map:
+// an empty spot, a map object, and a Party portrait. Pure (no DOM, no Leaflet),
+// so what is offered, what a right-click targets, and where the menu sits are
+// unit-testable.
+//
+// Offering an action is a convenience, never authorization: every action runs
+// through the endpoint that already checks it, and the page re-derives the list
+// from live data right before running anything.
+
+export type MapMenuMode = 'play' | 'build'
+
+export type MapObjectKind = 'pin' | 'label' | 'road' | 'overlay' | 'token'
+
+export type MapMenuTarget =
+  | { kind: 'map', x: number, y: number }
+  | { kind: MapObjectKind, id: string, name: string }
+  | { kind: 'portrait', id: string, name: string }
+
+export type MapMenuActionId =
+  | 'add-combatant'
+  | 'locate-player'
+  | 'place-character'
+  | 'add-pin'
+  | 'add-label'
+  | 'add-overlay'
+  | 'road'
+  | 'inspect'
+  | 'edit'
+  | 'move'
+  | 'open-sheet'
+  | 'read-more'
+  | 'toggle-visibility'
+  | 'remove-token'
+  | 'locate'
+  | 'place-portrait'
+
+export type MapMenuAction = {
+  id: MapMenuActionId
+  label: string
+  // Opens a second list (Locate Player…, Place Character…) instead of acting.
+  picker?: boolean
+  // Names its target in a confirmation step before it runs.
+  destructive?: boolean
+  confirmMessage?: string
+  // Unavailable right now, and why. Shown, not hidden, so the menu is honest.
+  disabledReason?: string
+}
+
+export type MapMenuFacts = {
+  mode: MapMenuMode
+  // Owner/GM: may add enemy tokens.
+  isManager: boolean
+  // Characters this viewer may place right now (Party roster, canPlace).
+  placeableCharacters: number
+  // More than one Campaign/Party and none chosen yet.
+  needsPartyChoice: boolean
+  // Roster characters whose token this viewer can see on this map.
+  locatableCharacters: number
+  // A Road draft is in progress.
+  roadDrafting: boolean
+  // For a token target.
+  token?: { canMove: boolean, canManage: boolean, visibility?: 'world' | 'private', hasSheet: boolean, hasArticle: boolean }
+  // For a portrait target.
+  portrait?: { canPlace: boolean, placed: boolean }
+}
+
+const MAP_OBJECT_KINDS: readonly string[] = ['pin', 'label', 'road', 'overlay', 'token']
+
+export function isMapObjectKind(value: unknown): value is MapObjectKind {
+  return typeof value === 'string' && MAP_OBJECT_KINDS.includes(value)
+}
+
+function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
+  if (facts.mode === 'build') {
+    return [
+      { id: 'add-pin', label: 'Add Pin' },
+      { id: 'add-label', label: 'Add Text / Label' },
+      { id: 'add-overlay', label: 'Add Image Overlay' },
+      { id: 'road', label: facts.roadDrafting ? 'Add Road Point Here' : 'Start Road' }
+    ]
+  }
+
+  const actions: MapMenuAction[] = []
+  if (facts.isManager) actions.push({ id: 'add-combatant', label: 'Add Combatant…' })
+  actions.push({
+    id: 'place-character',
+    label: 'Place Character…',
+    picker: true,
+    ...(facts.placeableCharacters > 0
+      ? {}
+      : { disabledReason: facts.needsPartyChoice ? 'Choose a Party first' : 'No character can be placed' })
+  })
+  actions.push({
+    id: 'locate-player',
+    label: 'Locate Player…',
+    picker: true,
+    ...(facts.locatableCharacters > 0 ? {} : { disabledReason: facts.needsPartyChoice ? 'Choose a Party first' : 'No one is placed on this map' })
+  })
+  return actions
+}
+
+function objectActions(target: Extract<MapMenuTarget, { id: string }> & { kind: MapObjectKind }, facts: MapMenuFacts): MapMenuAction[] {
+  if (target.kind === 'token') {
+    const actions: MapMenuAction[] = [{ id: 'inspect', label: 'Inspect' }]
+    const token = facts.token
+    if (token?.hasSheet) actions.push({ id: 'open-sheet', label: 'Open Sheet' })
+    if (token?.hasArticle) actions.push({ id: 'read-more', label: 'Read More' })
+    if (token?.canManage) {
+      actions.push({ id: 'toggle-visibility', label: token.visibility === 'world' ? 'Hide from Players' : 'Reveal to Players' })
+    }
+    if (token?.canMove) {
+      actions.push({ id: 'remove-token', label: `Remove ${target.name}…`, destructive: true, confirmMessage: 'The character or enemy it comes from is not changed.' })
+    }
+    return actions
+  }
+
+  // Authored objects: Play lets a viewer look at a pin; Build edits and moves.
+  return facts.mode === 'build'
+    ? [{ id: 'edit', label: 'Edit' }, { id: 'move', label: 'Move' }]
+    : [{ id: 'inspect', label: 'Inspect' }]
+}
+
+function portraitActions(facts: MapMenuFacts): MapMenuAction[] {
+  const actions: MapMenuAction[] = [
+    { id: 'inspect', label: 'Inspect' },
+    { id: 'locate', label: 'Locate on Map' }
+  ]
+  if (facts.portrait?.canPlace) {
+    actions.push({ id: 'place-portrait', label: facts.portrait.placed ? 'Reposition on Map' : 'Place on Map' })
+  }
+  return actions
+}
+
+export function mapMenuActions(target: MapMenuTarget, facts: MapMenuFacts): MapMenuAction[] {
+  if (target.kind === 'map') return emptyMapActions(facts)
+  if (target.kind === 'portrait') return portraitActions(facts)
+  return objectActions(target, facts)
+}
+
+export function mapMenuTitle(target: MapMenuTarget): string {
+  if (target.kind === 'map') return 'Map'
+  return target.name || (target.kind === 'portrait' ? 'Character' : 'Object')
+}
+
+// ---- what a right-click targets ---------------------------------------------
+
+export type ContextCandidate = {
+  kind: MapObjectKind
+  objectId: string
+  label: string
+  distancePx: number
+  stackRank?: number
+}
+
+// Objects that answer a click in each mode. Play is limited to what Play
+// already lets a viewer interact with; Build adds the authored object types.
+export function candidatesForMode(candidates: ContextCandidate[], mode: MapMenuMode): ContextCandidate[] {
+  return mode === 'build'
+    ? candidates
+    : candidates.filter(candidate => candidate.kind === 'pin' || candidate.kind === 'token')
+}
+
+export type ContextTargetDecision =
+  | { decision: 'map' }
+  | { decision: 'object', candidate: ContextCandidate }
+  | { decision: 'choose', candidates: ContextCandidate[] }
+
+// Nothing under the pointer is the map itself; exactly one object is that
+// object; several are never guessed at -- the viewer picks, topmost first.
+// The current selection is deliberately NOT preferred: a right-click on one
+// object must not act on another that merely happens to be selected.
+export function resolveContextTarget(candidates: ContextCandidate[], mode: MapMenuMode): ContextTargetDecision {
+  const eligible = candidatesForMode(candidates, mode)
+  if (eligible.length === 0) return { decision: 'map' }
+  if (eligible.length === 1) return { decision: 'object', candidate: eligible[0]! }
+  const sorted = [...eligible].sort((a, b) => {
+    const rankA = a.stackRank ?? -1
+    const rankB = b.stackRank ?? -1
+    return rankA !== rankB ? rankB - rankA : a.distancePx - b.distancePx
+  })
+  return { decision: 'choose', candidates: sorted }
+}
+
+// ---- placement on screen ----------------------------------------------------
+
+// Keeps a menu of the given size fully inside the viewport, as near the
+// requested point as it can. Opens to the left/up of the point when there is no
+// room to the right/below.
+export function clampMenuPosition(input: {
+  x: number
+  y: number
+  width: number
+  height: number
+  viewportWidth: number
+  viewportHeight: number
+  margin?: number
+}): { left: number, top: number } {
+  const margin = input.margin ?? 8
+  const maxLeft = input.viewportWidth - input.width - margin
+  const maxTop = input.viewportHeight - input.height - margin
+  let left = input.x
+  let top = input.y
+  if (left > maxLeft) left = input.x - input.width
+  if (top > maxTop) top = input.y - input.height
+  return {
+    left: Math.max(margin, Math.min(left, Math.max(margin, maxLeft))),
+    top: Math.max(margin, Math.min(top, Math.max(margin, maxTop)))
+  }
+}
+
+// An overlay added from the menu is centred on the clicked point and kept
+// inside the map.
+export function centerRectAt(
+  point: { x: number, y: number },
+  rect: { width: number, height: number },
+  extent: { width: number, height: number }
+): { x: number, y: number, width: number, height: number } {
+  const x = Math.max(0, Math.min(point.x - rect.width / 2, Math.max(0, extent.width - rect.width)))
+  const y = Math.max(0, Math.min(point.y - rect.height / 2, Math.max(0, extent.height - rect.height)))
+  return { x, y, width: rect.width, height: rect.height }
+}
+
+export const LOCATE_UNAVAILABLE_MESSAGE = 'Not placed on this map'
+
+// ---- Locate ------------------------------------------------------------------
+
+export type LocatableToken = { id: string, layerId: string, sourceType: string, source?: { ref: string } }
+
+export type LocateResult =
+  | { result: 'unavailable' }
+  | { result: 'focus', tokenId: string, restoreLayerId: string | null }
+
+// Which token Locate brings into view. `tokens` is only what the server already
+// lets this viewer see, so nothing hidden can be found here; "no token" and "a
+// hidden token" are the same answer. A layer the viewer hid for themselves is
+// reported so the page can show it again -- it is their own display choice, and
+// no shared setting is involved.
+export function resolveLocate(tokens: LocatableToken[], entityId: string, isHiddenByMe: (layerId: string) => boolean): LocateResult {
+  const token = tokens.find(item => item.sourceType === 'character' && item.source?.ref === entityId)
+  if (!token) return { result: 'unavailable' }
+  return { result: 'focus', tokenId: token.id, restoreLayerId: isHiddenByMe(token.layerId) ? token.layerId : null }
+}

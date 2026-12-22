@@ -152,3 +152,114 @@ right-click that selects an unselected overlay, any Battle mode.
 ## Not implemented
 
 No grid, movement budget, turns, collision, HP or status, fog or vision.
+
+## Enemy health, stat blocks and floating windows
+
+### Catalogue access versus encounter-private information
+The Enemies catalogue (`enemies.get.ts`) is readable by any world reader. That is
+unchanged and is source-definition data. What is private to the GM is *this
+placement*: its current/temp/max HP, its stat-block panel on the token and its roll
+buttons. Those come only from the Owner/GM routes under
+`tokens/[tokenId]/` (`statblock`, `health`), all `Cache-Control: private, no-store`.
+Player token payloads never carry health.
+
+### Per-placement health
+Additive `map_tokens` fields: `max_hp`, `current_hp`, `temp_hp`, `hp_revision`,
+`hp_request_ids`. Enemy placements copy max HP from the source once, at placement
+time. A source update never changes an existing instance; hide/reveal/move never
+touch health. A source with no usable HP leaves the fields blank (no fabricated
+value); the GM can start it from the stat block or enter a max.
+Rules live in `app/lib/eldra/map-token-health.ts`.
+
+**Existing placements** keep null health (uninitialized) until the GM uses
+"Start at N" or sets a max. Nothing is initialized silently.
+
+### Concurrency and retry durability
+Where state lives: `current_hp`, `temp_hp`, `max_hp`, `hp_revision` and
+`hp_request_ids` (the last 16 operation ids) are columns of the SAME `map_tokens`
+row and change in ONE `PATCH`, so there is no separate persistence step that can
+tear. Nothing about a retry is held in memory; an application restart between a
+successful write and its retry is safe (verified over real HTTP, and in the
+integration test by reloading the service module).
+
+- A write that lands but whose response is lost: the retry carries the same
+  `requestId`, finds it in `hp_request_ids`, and returns the current state with
+  `applied: false`. HP changes once.
+- A write that never reaches Directus: nothing changed, the id was not recorded,
+  the retry applies once.
+- Bound: only the last 16 ids are remembered. A retry of an operation that has
+  since been pushed out by 16 newer ones on the same token would apply again. The
+  client retries immediately (one retry, same id), so this is not reachable in
+  practice, but it is the exact guarantee.
+
+Directus REST cannot compare-and-set (measured: a batch PATCH filtered on revision
+let 12 of 12 same-revision writers win). So read-modify-write is serialized by a
+per-token in-process lock, which is sufficient for the single-application-instance
+deployment this document already assumes. `hp_revision` is a best-effort guard that
+refuses a writer working from a stale read, and absolute edits (`set-*`) may carry
+`expectedRevision` and get 409 if stale. Two app instances would NOT be serialized
+against each other; that needs a database-level compare-and-set (a new role and
+URL), deliberately not built.
+
+### Enemy rolls
+Only explicit 5etools tags are read: attack = `{@atk}` plus `{@hit N}` (1d20±N),
+damage = strict `{@damage NdM±K}`. Rolls are GM `custom` rolls labelled with the
+token and action, with a private/table audience choice. They are not server-validated
+enemy actions. Multiattack, saves and prose get no buttons.
+
+### Floating windows
+`useFloatingWindows` (registry) + `FloatingWindow(Host).vue`: move, resize, minimize,
+raise, viewport clamp, keyboard (arrows move, Shift+arrows resize, Escape minimizes).
+Geometry/minimized state only is stored in localStorage, keyed by account, world and
+window identity. Protected content is closed on logout, account change or a
+401/403/404, including while a window sits idle: while any window is open the host
+re-reads `/api/auth/me` every 15 s and on tab focus, and probes each window's own
+read (the sheet's assembly, or the enemy token's GM-only health). The PC window embeds `CharacterSheetView` (`embedded`), reusing the
+canonical sheet and its write authorization. "Open Character Sheet" is offered only
+when the token's `source.canEditSheet` is true (owner or manager; unlike `canMove`
+it does not depend on Campaign placement); reading someone else's sheet stays with
+"Open Sheet Page". Every sheet write is still authorized by its own route.
+A contained sheet's inspector (bottom sheet) sizes to the window, and Escape closes
+an open inspector before it minimizes the window. The roll stream is one
+reference-counted connection per World (`app/lib/rolls/shared-stream.ts`), so a
+window does not open a second one. Two views of one character (window and full page
+in another tab) share state through the server; neither pushes to the other, so a
+change made in one shows in the other on reload/reopen, as with two full-page tabs.
+
+### Schema requirements
+Run `node scripts/directus/alter-map-tokens-enemy-health.mjs` (or `bootstrap.mjs`)
+BEFORE deploying the app, since enemy placement writes include these fields. All
+five are on `map_tokens`, additive and nullable-or-defaulted:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `max_hp` | integer | null | This placement's own maximum. Null = not initialized |
+| `current_hp` | integer | null | Current HP. Null = not initialized |
+| `temp_hp` | integer | 0 | Temporary HP |
+| `hp_revision` | integer | 0 | Bumped by every applied change; stale-writer guard |
+| `hp_request_ids` | json | null | Last 16 applied operation ids (retry dedupe) |
+
+Existing placements keep null health until the GM initializes them.
+`create-map-tokens-schema.mjs` carries the same fields, so a fresh install and the
+alter script converge.
+
+### Known limits
+- **PC views reload to sync.** A Character Sheet in a floating window and the same
+  sheet in the full page (another tab) share state through the server. Neither
+  pushes changes to the other; a change shows after reload or reopen.
+- **Dedupe memory is 16 operations.** Enemy-health dedupe keeps the last 16
+  operation ids per token; a retry of an older operation would apply again.
+- **One app instance.** Health read-modify-write is serialized in-process, so the
+  guarantee holds for a single application instance only.
+
+### Rollback
+The five health columns are backward-compatible: older code ignores them, so health
+becomes invisible and nothing breaks. That does NOT make a rollback harmless: the
+token and layer hazards in "Rolling back" above still apply, and older code also
+loses the GM stat-block and floating-window features. Do not treat a rollback as
+unconditionally safe; read that section first.
+
+### Follow-ups
+- **Live PC-state synchronization** between simultaneously open views of one
+  character (and across tabs). Not implemented; it needs a design (push channel vs.
+  refetch-on-focus) before any code.

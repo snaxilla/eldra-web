@@ -249,6 +249,14 @@
   color: rgb(var(--eldra-accent-bright-rgb) / 0.9);
 }
 
+/* Touch: comfortable targets on a coarse pointer (toolbar, tool HUD). */
+@media (pointer: coarse) {
+  .eldra-map-control-touch {
+    min-height: 2.75rem;
+    min-width: 2.75rem;
+  }
+}
+
 /* ------------------------------------------------------------------
    Rollable controls (Phase 4B, V2 Character Sheet) -- an ability, save,
    skill, attack, or damage value that starts a real server-side roll.

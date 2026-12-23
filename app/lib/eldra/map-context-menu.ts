@@ -72,15 +72,60 @@ export function isMapObjectKind(value: unknown): value is MapObjectKind {
   return typeof value === 'string' && MAP_OBJECT_KINDS.includes(value)
 }
 
+// ---- creation actions (one definition, two entry points) ---------------------
+//
+// Right-click on the map and the toolbar's Add… list the SAME creation actions
+// from this table, and both run through the page's one `startCreation`. They
+// differ only in where the new object starts: a right-click carries the clicked
+// map coordinate; the toolbar carries none, so the existing placement tool is
+// activated and the viewer chooses the spot.
+
+export type MapCreationActionId = 'add-pin' | 'add-label' | 'add-overlay' | 'road'
+export type MapCreationInvocation = 'point' | 'toolbar'
+export type MapBuildToolId = 'pin' | 'text' | 'image-overlay' | 'road'
+
+const CREATION_DEFINITIONS: ReadonlyArray<{ id: MapCreationActionId, tool: MapBuildToolId, label: string, toolbarLabel?: string }> = [
+  { id: 'add-pin', tool: 'pin', label: 'Add Pin' },
+  { id: 'add-label', tool: 'text', label: 'Add Text / Label' },
+  { id: 'add-overlay', tool: 'image-overlay', label: 'Add Image Overlay' },
+  { id: 'road', tool: 'road', label: 'Start Road', toolbarLabel: 'Draw Road' }
+]
+
+export function isCreationActionId(id: string): id is MapCreationActionId {
+  return CREATION_DEFINITIONS.some(definition => definition.id === id)
+}
+
+// Available only while authoring (Build). Whether the viewer may author at all
+// is what puts them in Build in the first place; the endpoints still decide.
+export function mapCreationActions(facts: Pick<MapMenuFacts, 'mode' | 'roadDrafting'>, invocation: MapCreationInvocation): MapMenuAction[] {
+  if (facts.mode !== 'build') return []
+  return CREATION_DEFINITIONS.map((definition) => {
+    let label = definition.label
+    if (definition.id === 'road') {
+      if (invocation === 'point' && facts.roadDrafting) label = 'Add Road Point Here'
+      else if (invocation === 'toolbar') label = definition.toolbarLabel ?? label
+    }
+    return { id: definition.id, label }
+  })
+}
+
+export type CreationPlan = { tool: MapBuildToolId, point: { x: number, y: number } | null }
+
+// What running a creation action means: which tool becomes active and whether
+// it starts at a given coordinate. No point = the viewer places it.
+export function planCreation(id: MapCreationActionId, point: { x: number, y: number } | null): CreationPlan {
+  const definition = CREATION_DEFINITIONS.find(item => item.id === id)!
+  return { tool: definition.tool, point: point ? { x: point.x, y: point.y } : null }
+}
+
+// A tool that waits for the viewer to choose a spot or finish a draft: these
+// show the active-tool indicator with a Cancel.
+export function isPlacementTool(tool: string | null | undefined): tool is MapBuildToolId {
+  return tool === 'pin' || tool === 'text' || tool === 'image-overlay' || tool === 'road'
+}
+
 function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
-  if (facts.mode === 'build') {
-    return [
-      { id: 'add-pin', label: 'Add Pin' },
-      { id: 'add-label', label: 'Add Text / Label' },
-      { id: 'add-overlay', label: 'Add Image Overlay' },
-      { id: 'road', label: facts.roadDrafting ? 'Add Road Point Here' : 'Start Road' }
-    ]
-  }
+  if (facts.mode === 'build') return mapCreationActions(facts, 'point')
 
   const actions: MapMenuAction[] = []
   if (facts.isManager) actions.push({ id: 'add-combatant', label: 'Add Combatant…' })
@@ -137,7 +182,9 @@ function portraitActions(facts: MapMenuFacts): MapMenuAction[] {
   return actions
 }
 
-export function mapMenuActions(target: MapMenuTarget, facts: MapMenuFacts): MapMenuAction[] {
+export function mapMenuActions(target: MapMenuTarget, facts: MapMenuFacts, invocation: MapCreationInvocation = 'point'): MapMenuAction[] {
+  // The toolbar's Add… list: creation actions only, none at a coordinate.
+  if (invocation === 'toolbar') return target.kind === 'map' ? mapCreationActions(facts, 'toolbar') : []
   if (target.kind === 'map') return emptyMapActions(facts)
   if (target.kind === 'portrait') return portraitActions(facts)
   return objectActions(target, facts)

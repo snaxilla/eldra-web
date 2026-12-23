@@ -49,10 +49,14 @@ import MapContextMenu, { type MapMenuPicker } from '~/components/world/map/MapCo
 import {
   LOCATE_UNAVAILABLE_MESSAGE,
   centerRectAt,
+  isPlacementTool,
   mapMenuActions,
+  planCreation,
   resolveContextTarget,
   resolveLocate,
   type ContextCandidate,
+  type MapCreationActionId,
+  type MapCreationInvocation,
   type MapMenuActionId,
   type MapMenuFacts,
   type MapMenuTarget
@@ -1975,6 +1979,9 @@ type ContextMenuState = {
   mapId: string
   mode: 'play' | 'build'
   snap: { x: number; y: number; nodeRef?: string; junctionRef?: { roadId: string; endpoint: 'start' | 'end' } } | null
+  // 'point': opened on the map at a coordinate. 'toolbar': the Add… list, which
+  // carries no coordinate -- the viewer chooses where after picking.
+  invocation: MapCreationInvocation
 }
 const contextMenu = ref<ContextMenuState | null>(null)
 
@@ -1982,7 +1989,7 @@ function closeContextMenu() {
   contextMenu.value = null
 }
 
-function openContextMenu(target: MapMenuTarget, clientX: number, clientY: number, extra: { title?: string; snap?: ContextMenuState['snap'] } = {}) {
+function openContextMenu(target: MapMenuTarget, clientX: number, clientY: number, extra: { title?: string; snap?: ContextMenuState['snap']; invocation?: MapCreationInvocation } = {}) {
   closeOverlapChooser()
   contextMenu.value = {
     target,
@@ -1992,6 +1999,7 @@ function openContextMenu(target: MapMenuTarget, clientX: number, clientY: number
     mapId: currentMapId.value,
     mode: mode.value,
     snap: extra.snap ?? null,
+    invocation: extra.invocation ?? 'point',
   }
 }
 
@@ -2030,6 +2038,14 @@ function openActionsButton(event: MouseEvent) {
   if (!centre) return
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
   openContextMenu({ kind: 'map', x: centre.x, y: centre.y }, rect.left, rect.bottom + 4, { title: 'Map · centre of view' })
+}
+
+// Build's Add…: the same creation actions as a right-click on the map, but with
+// no coordinate -- picking one activates its placement tool and the viewer
+// chooses the spot (never the toolbar position or the centre of the view).
+function openAddMenu(event: MouseEvent | KeyboardEvent) {
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  openContextMenu({ kind: 'map', x: 0, y: 0 }, rect.left, rect.bottom + 4, { title: 'Add', invocation: 'toolbar' })
 }
 
 function onRailMenu(payload: { entityId: string; clientX: number; clientY: number }) {
@@ -2098,7 +2114,7 @@ const menuState = computed(() => {
   const menu = contextMenu.value
   if (!menu) return null
   const stale = menu.mapId !== currentMapId.value || menu.mode !== mode.value || !menuTargetExists(menu.target)
-  return { menu, actions: stale ? [] : mapMenuActions(menu.target, menuFacts.value), stale }
+  return { menu, actions: stale ? [] : mapMenuActions(menu.target, menuFacts.value, menu.invocation), stale }
 })
 
 const menuPickers = computed<Record<string, MapMenuPicker>>(() => ({
@@ -2120,6 +2136,37 @@ function menuNotice(message: string) {
   mapTokens.notice.value = message
 }
 
+// The one place a creation action runs, for the right-click menu (with the
+// clicked coordinate) and the toolbar's Add… (without one). Both reuse the
+// existing tools, editors and handlers; nothing is written here -- saving still
+// goes through the editors and endpoints, which resolve the destination layer
+// (ensureDestination) and refuse a locked or incompatible one.
+function startCreation(id: MapCreationActionId, point: { x: number; y: number } | null, snap: ContextMenuState['snap'] = null) {
+  if (mode.value !== 'build') return
+  const plan = planCreation(id, point)
+  switch (plan.tool) {
+    case 'image-overlay':
+      // Opens the media picker; with a point, the new overlay is centred there
+      // once its picture is known, otherwise it gets the editor's default spot.
+      openImageOverlayEditor()
+      pendingOverlayAnchor.value = plan.point
+      return
+    case 'pin':
+      setActiveBuildTool('pin')
+      if (plan.point) openNewPinEditor(plan.point)
+      return
+    case 'text':
+      setActiveBuildTool('text')
+      if (plan.point) openNewLabelDraft(plan.point)
+      return
+    case 'road':
+      // Already drawing: keep the draft (switching to the same tool is a no-op).
+      setActiveBuildTool('road')
+      if (plan.point) onRoadMapClick(snap ?? plan.point)
+      return
+  }
+}
+
 // Runs a menu action after re-checking it against live data.
 function runMenuAction(id: MapMenuActionId, itemId = '') {
   const state = menuState.value
@@ -2132,7 +2179,7 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
     return
   }
   const target = menu.target
-  const point = target.kind === 'map' ? { x: target.x, y: target.y } : null
+  const point = target.kind === 'map' && menu.invocation === 'point' ? { x: target.x, y: target.y } : null
 
   switch (id) {
     case 'add-combatant':
@@ -2152,24 +2199,10 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
       void locateCharacter(id === 'locate' && 'id' in target ? target.id : itemId)
       return
     case 'add-pin':
-      if (!point) return
-      setActiveBuildTool('pin')
-      openNewPinEditor(point)
-      return
     case 'add-label':
-      if (!point) return
-      setActiveBuildTool('text')
-      openNewLabelDraft(point)
-      return
     case 'add-overlay':
-      if (!point) return
-      openImageOverlayEditor()
-      pendingOverlayAnchor.value = point
-      return
     case 'road':
-      if (!point) return
-      setActiveBuildTool('road')
-      onRoadMapClick(menu.snap ?? point)
+      startCreation(id, point, menu.snap)
       return
     case 'inspect':
       if (target.kind === 'token') selectToken(target.id)
@@ -2611,7 +2644,27 @@ function undoLastRoadVertex() {
   roadDraftVertices.value = roadDraftVertices.value.slice(0, -1)
 }
 
+// Leaves the active placement tool for Select. setActiveBuildTool already
+// discards whatever that tool left unsaved (road draft, new pin/label draft,
+// image-overlay editor), so no orphaned draft survives; there is no unsaved
+// confirmation in these editors today, and none is added here.
+function cancelActiveTool() {
+  if (mode.value !== 'build' || !isPlacementTool(activeBuildTool.value)) return
+  closeOverlapChooser()
+  setActiveBuildTool('select')
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null
+  if (!element || typeof element.closest !== 'function') return false
+  return Boolean(element.closest('input, textarea, select, [contenteditable="true"]'))
+}
+
 function onBuildKeydown(event: KeyboardEvent) {
+  // A menu, dialog or field that already handled this Escape owns it: closing
+  // the Add… / context menu must not also cancel a road draft behind it.
+  if (event.defaultPrevented || contextMenu.value || placing.value) return
+
   if (mode.value === 'build' && activeBuildTool.value === 'text' && editingLabelDraft.value) {
     if (event.key === 'Escape') {
       event.preventDefault()
@@ -2620,15 +2673,23 @@ function onBuildKeydown(event: KeyboardEvent) {
     return
   }
 
-  if (mode.value !== 'build' || activeBuildTool.value !== 'road') return
-  if (roadDraftVertices.value.length === 0) return
+  if (mode.value !== 'build') return
 
-  if (event.key === 'Escape') {
+  if (activeBuildTool.value === 'road' && roadDraftVertices.value.length > 0) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      cancelRoadDraft()
+    } else if (event.key === 'Backspace' && !isTypingTarget(event.target)) {
+      event.preventDefault()
+      undoLastRoadVertex()
+    }
+    return
+  }
+
+  // Nothing left to cancel inside the tool: Escape leaves it.
+  if (event.key === 'Escape' && isPlacementTool(activeBuildTool.value) && !isTypingTarget(event.target) && !document.querySelector('[role="dialog"][data-state="open"], [aria-modal="true"]:not([aria-label="World navigation"])')) {
     event.preventDefault()
-    cancelRoadDraft()
-  } else if (event.key === 'Backspace') {
-    event.preventDefault()
-    undoLastRoadVertex()
+    cancelActiveTool()
   }
 }
 
@@ -3409,6 +3470,9 @@ watch(pendingSearchSelection, async (selection) => {
     <MapBuildBanner
       :show="mode === 'build'"
       :active-tool="activeBuildTool"
+      :cancellable="isPlacementTool(activeBuildTool)"
+      :right-inset="rightPanelWidth"
+      @cancel="cancelActiveTool"
     />
 
     <div
@@ -3530,13 +3594,13 @@ watch(pendingSearchSelection, async (selection) => {
 
     <div
       v-if="mapImageUrl"
-      class="absolute top-20 z-20 inline-flex items-center gap-2 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] transition-[left] duration-200"
+      class="absolute top-20 z-20 flex max-w-[calc(100vw-var(--eldra-map-inset-left,0px)-2rem)] flex-wrap items-center gap-2 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] transition-[left] duration-200"
       role="toolbar"
       aria-label="Map tools"
     >
       <button
         type="button"
-        class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
         :aria-pressed="showLayerPanel"
         @click="showLayerPanel = !showLayerPanel"
       >
@@ -3548,8 +3612,9 @@ watch(pendingSearchSelection, async (selection) => {
       </button>
 
       <button
+        v-if="mode !== 'build'"
         type="button"
-        class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
         aria-haspopup="menu"
         :aria-expanded="Boolean(contextMenu)"
         @click="openActionsButton"
@@ -3564,7 +3629,7 @@ watch(pendingSearchSelection, async (selection) => {
       <button
         v-if="mapTokens.rail.value.isManager"
         type="button"
-        class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
         :aria-pressed="showAddToken"
         @click="showAddToken ? closeAddToken() : (showAddToken = true)"
       >
@@ -3578,17 +3643,7 @@ watch(pendingSearchSelection, async (selection) => {
       <button
         v-if="mode === 'build'"
         type="button"
-        class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="activeBuildTool === 'road'"
-        @click="setActiveBuildTool('road')"
-      >
-        Road
-      </button>
-
-      <button
-        v-if="mode === 'build'"
-        type="button"
-        class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
         :aria-pressed="activeBuildTool === 'select'"
         @click="setActiveBuildTool('select')"
       >
@@ -3598,7 +3653,7 @@ watch(pendingSearchSelection, async (selection) => {
       <button
         v-if="mode === 'build'"
         type="button"
-        class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
         :aria-pressed="activeBuildTool === 'move'"
         @click="setActiveBuildTool('move')"
       >
@@ -3608,39 +3663,20 @@ watch(pendingSearchSelection, async (selection) => {
       <button
         v-if="mode === 'build'"
         type="button"
-        class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="activeBuildTool === 'pin'"
-        @click="setActiveBuildTool('pin')"
-      >
-        Pin
-      </button>
-
-      <button
-        v-if="mode === 'build'"
-        type="button"
-        class="eldra-map-control rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="activeBuildTool === 'text'"
-        @click="setActiveBuildTool('text')"
-      >
-        Text
-      </button>
-
-      <button
-        v-if="mode === 'build'"
-        type="button"
-        class="eldra-map-control inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="activeBuildTool === 'image-overlay'"
-        @click="openImageOverlayEditor"
+        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        aria-haspopup="menu"
+        :aria-expanded="contextMenu?.invocation === 'toolbar'"
+        :aria-pressed="isPlacementTool(activeBuildTool)"
+        data-map-add-button
+        @click="openAddMenu"
       >
         <UIcon
-          name="i-lucide-image"
+          name="i-lucide-plus"
           class="eldra-map-control-icon h-4 w-4"
         />
-        <span>Add Overlay</span>
+        <span>Add…</span>
       </button>
     </div>
-
-
 
     <MapAddTokenPanel
       v-if="showAddToken && mapImageUrl"

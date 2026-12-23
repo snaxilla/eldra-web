@@ -3,7 +3,11 @@ import {
   candidatesForMode,
   centerRectAt,
   clampMenuPosition,
+  isCreationActionId,
+  isPlacementTool,
+  mapCreationActions,
   mapMenuActions,
+  planCreation,
   resolveContextTarget,
   resolveLocate,
   type ContextCandidate,
@@ -171,5 +175,61 @@ describe('Locate', () => {
 
   it('reports a layer the viewer hid for themselves so it can be shown again', () => {
     expect(resolveLocate(tokens, 'sam', layerId => layerId === 'mine')).toEqual({ result: 'focus', tokenId: 't-sam', restoreLayerId: 'mine' })
+  })
+})
+
+describe('creation actions shared by right-click and toolbar Add…', () => {
+  const build = (over: Partial<MapMenuFacts> = {}) => facts({ mode: 'build', ...over })
+
+  it('lists exactly the same actions, in the same order, for both entry points', () => {
+    const menu = mapMenuActions(map, build(), 'point')
+    const toolbar = mapMenuActions(map, build(), 'toolbar')
+    expect(ids(toolbar)).toEqual(ids(menu))
+    expect(ids(toolbar)).toEqual(['add-pin', 'add-label', 'add-overlay', 'road'])
+  })
+
+  it('offers nothing to create outside Build, from either entry point', () => {
+    expect(mapCreationActions(facts(), 'toolbar')).toEqual([])
+    expect(mapMenuActions(map, facts({ isManager: true }), 'toolbar')).toEqual([])
+  })
+
+  it('the toolbar never offers gameplay actions (combatants, place, locate)', () => {
+    const all = ids(mapMenuActions(map, build({ isManager: true }), 'toolbar'))
+    expect(all).not.toContain('add-combatant')
+    expect(all).not.toContain('place-character')
+    expect(all).not.toContain('locate-player')
+  })
+
+  it('only the contextual road label differs between the entry points', () => {
+    const label = (invocation: 'point' | 'toolbar', roadDrafting: boolean) =>
+      mapCreationActions({ mode: 'build', roadDrafting }, invocation).find(a => a.id === 'road')!.label
+    expect(label('point', true)).toBe('Add Road Point Here')
+    expect(label('toolbar', true)).toBe('Draw Road')
+    expect(label('toolbar', false)).toBe('Draw Road')
+  })
+
+  it('a toolbar list is never offered for an object or portrait target', () => {
+    expect(mapMenuActions({ kind: 'pin', id: '1', name: 'P' }, build(), 'toolbar')).toEqual([])
+  })
+
+  it('a right-click plan carries the clicked point; the toolbar plan carries none', () => {
+    expect(planCreation('add-pin', { x: 5, y: 6 })).toEqual({ tool: 'pin', point: { x: 5, y: 6 } })
+    expect(planCreation('add-pin', null)).toEqual({ tool: 'pin', point: null })
+    expect(planCreation('add-label', null).tool).toBe('text')
+    expect(planCreation('add-overlay', { x: 1, y: 2 }).tool).toBe('image-overlay')
+    expect(planCreation('road', null).tool).toBe('road')
+  })
+
+  it('every offered creation action has a plan, and only they are creation ids', () => {
+    for (const action of mapCreationActions({ mode: 'build', roadDrafting: false }, 'toolbar')) {
+      expect(isCreationActionId(action.id)).toBe(true)
+    }
+    expect(isCreationActionId('add-combatant')).toBe(false)
+    expect(isCreationActionId('move')).toBe(false)
+  })
+
+  it('placement tools are the four creation tools; Select and Move are not', () => {
+    for (const tool of ['pin', 'text', 'image-overlay', 'road']) expect(isPlacementTool(tool)).toBe(true)
+    for (const tool of ['select', 'move', '', null, undefined]) expect(isPlacementTool(tool)).toBe(false)
   })
 })

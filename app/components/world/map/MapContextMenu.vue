@@ -126,7 +126,7 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
-const itemClass = 'flex w-full items-center justify-between gap-2 rounded-none px-2 py-1.5 text-left text-xs text-eldra-text-soft transition hover:bg-eldra-accent/14 hover:text-eldra-text-strong focus-visible:bg-eldra-accent/14 focus-visible:text-eldra-text-strong focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright aria-disabled:cursor-not-allowed aria-disabled:opacity-50'
+const itemClass = 'flex min-h-8 w-full items-center justify-between gap-2 rounded-none px-2 py-1.5 [@media(pointer:coarse)]:min-h-11 text-left text-xs text-eldra-text-soft transition hover:bg-eldra-accent/14 hover:text-eldra-text-strong focus-visible:bg-eldra-accent/14 focus-visible:text-eldra-text-strong focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright aria-disabled:cursor-not-allowed aria-disabled:opacity-50'
 </script>
 
 <template>

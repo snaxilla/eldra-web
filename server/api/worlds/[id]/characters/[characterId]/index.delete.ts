@@ -26,11 +26,12 @@
 // Either is sufficient; neither is required in addition to the other.
 // This does not broaden who holds `edit_any`/`npc.manage` -- it adds a
 // second, independent path, exactly as the brief requires.
-import { createError, defineEventHandler, getRouterParam } from 'h3'
+import { defineCharacterWriteHandler, markCharacterChanged } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam } from 'h3'
 import { can, requireCapability } from '../../../../../utils/authorization'
 import { executeCharacterDeletion, planCharacterDeletion } from '../../../../../utils/character-deletion'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 
@@ -70,6 +71,7 @@ export default defineEventHandler(async (event) => {
   // Executes the SAME plan authorization was just decided from -- no
   // second dependency scan.
   const result = await executeCharacterDeletion(plan)
+  markCharacterChanged(characterId, 'deleted')
 
   return {
     success: true,

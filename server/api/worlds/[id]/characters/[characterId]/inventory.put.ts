@@ -29,12 +29,16 @@
 // world.character.edit_own may edit a PC they own. NPCs and unassigned PCs
 // remain Owner/GM-only.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
-import { saveCharacterInventory } from '../../../../../utils/character-inventory'
+import { loadCharacterInventory, saveCharacterInventory } from '../../../../../utils/character-inventory'
+import { inventoryLockKey, withCharacterLock } from '../../../../../utils/character-write-lock'
+import { readBaseField, staleWriteConflict } from '../../../../../utils/character-stale-write'
+import { mergeKeyedList } from '../../../../../../app/lib/characters/stale-merge'
 import { normalizeStoredInventory } from '../../../../../../app/lib/characters/inventory'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 
@@ -55,7 +59,21 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  await saveCharacterInventory(characterId, stored)
+  const base = readBaseField(body, normalizeStoredInventory)
 
-  return { stored }
+  const saved = await withCharacterLock(inventoryLockKey(characterId), async () => {
+    if (!base) {
+      await saveCharacterInventory(characterId, stored)
+      return stored
+    }
+
+    const server = (await loadCharacterInventory(characterId)) ?? base
+    const merged = mergeKeyedList(base.items, stored.items, server.items, 'items')
+    if (!merged.ok) throw staleWriteConflict(merged.conflicts, server)
+    const next = { ...stored, items: merged.merged }
+    await saveCharacterInventory(characterId, next)
+    return next
+  })
+
+  return { stored: saved }
 })

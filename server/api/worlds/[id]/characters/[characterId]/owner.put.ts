@@ -14,11 +14,12 @@
 //     Account is a current member of THIS World via `membershipExists`,
 //     regardless of which capability let the caller in.
 // Either is sufficient; neither is required in addition to the other.
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler, markCharacterChanged } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { can, requireCapability } from '../../../../../utils/authorization'
 import { assignCharacterOwner } from '../../../../../utils/character-ownership'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 
@@ -47,6 +48,9 @@ export default defineEventHandler(async (event) => {
   }
 
   const result = await assignCharacterOwner(worldId, characterId, accountId, principal.accountId)
+  // Ownership decides who may read/control a private character: watchers
+  // are re-authorized on delivery, so a former owner is told access was lost.
+  markCharacterChanged(characterId, 'access')
 
   return result
 })

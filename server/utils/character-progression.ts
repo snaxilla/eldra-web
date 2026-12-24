@@ -23,6 +23,7 @@ import {
   type StoredCharacterProgression
 } from '../../app/lib/characters/progression'
 import { dxFetch } from './entity-factory'
+import { markCharacterChanged } from './character-change-scope'
 
 export const CHARACTER_PROGRESSION_BLOCK_KEY = 'progression'
 
@@ -90,5 +91,6 @@ export async function saveCharacterProgression(
     })
   }
 
+  markCharacterChanged(characterId, 'progression')
   return stored
 }

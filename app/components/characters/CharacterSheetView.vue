@@ -844,19 +844,32 @@ async function saveNotes(next: StoredCharacterNotes) {
   noteDraft.value = next
   notesSaving.value = true
   notesError.value = ''
+  const endWrite = sheet.sync.beginLocalWrite()
+  let reload = false
 
   try {
-    await $fetch(`/api/worlds/${worldId.value}/characters/${characterId.value}/notes`, {
+    // `base` lets the server keep fields someone else saved meanwhile; a field
+    // both sides changed answers 409 and the panel's own conflict UI takes over.
+    const result = await $fetch<{ stored?: StoredCharacterNotes }>(`/api/worlds/${worldId.value}/characters/${characterId.value}/notes`, {
       method: 'PUT',
-      body: next
+      body: { ...next, base: previous },
+      headers: sheet.sync.headers()
     })
+    if (result?.stored) {
+      noteDraft.value = result.stored
+      // Another writer's field was merged in: nothing else to do, the merged
+      // record is already applied above.
+    }
   } catch (saveError: any) {
     noteDraft.value = previous
+    reload = (saveError?.statusCode ?? saveError?.status) === 409
     notesError.value =
       saveError?.data?.statusMessage || saveError?.statusMessage || 'Failed to save notes'
   } finally {
     notesSaving.value = false
+    endWrite()
   }
+  if (reload) sheet.sync.refresh()
 }
 
 // ---------------------------------------------------------------------------

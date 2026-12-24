@@ -27,6 +27,7 @@ import {
   type StoredCharacterNotes
 } from '../../app/lib/characters/character-notes'
 import { dxFetch } from './entity-factory'
+import { markCharacterChanged } from './character-change-scope'
 
 export const CHARACTER_NOTES_BLOCK_KEY = 'notes'
 
@@ -88,5 +89,6 @@ export async function saveCharacterNotes(
     })
   }
 
+  markCharacterChanged(characterId, 'notes')
   return stored
 }

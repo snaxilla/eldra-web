@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { reconcileDraftField } from '~/lib/characters/live-sync'
 import { CHARACTER_SHEET_INTERACTION_KEY } from './characterSheetInteractionState'
 // Notes for Character Sheet V2 -- the second V1 feature rebuilt on the new
 // Character Architecture, following CharacterInventoryPanel.vue's pattern.
@@ -75,16 +76,47 @@ const notesState = inject(CHARACTER_SHEET_INTERACTION_KEY, null)?.notes ?? null
 if (notesState && !notesState.draft) notesState.draft = { ...props.notes }
 const draft: StoredCharacterNotes = notesState?.draft ?? reactive<StoredCharacterNotes>({ ...props.notes })
 
+// When the SAVED notes change underneath the draft (another view, tab or
+// account saved them), each field reconciles on its own: an untouched field
+// simply follows the server; a field with an unsaved local edit that now
+// disagrees with a newer saved value is NOT overwritten and NOT silently kept
+// -- it is flagged so the user chooses (see `conflicts` in the template).
+// `undefined` means no conflict for that field (a value, even '', is the newer saved text).
+const conflicts = reactive<Partial<Record<CharacterNoteField, string>>>({})
+const hasConflict = (field: CharacterNoteField) => conflicts[field] !== undefined
+const conflictFields = () => CHARACTER_NOTE_FIELDS.filter(hasConflict)
+
 watch(
   () => props.notes,
-  (value) => {
-    for (const field of CHARACTER_NOTE_FIELDS) draft[field] = value[field]
+  (value, previous) => {
+    for (const field of CHARACTER_NOTE_FIELDS) {
+      const result = reconcileDraftField(draft[field], previous?.[field] ?? '', value[field])
+      draft[field] = result.draft
+      if (result.conflict) conflicts[field] = result.conflict.remote
+      else conflicts[field] = undefined
+    }
   }
 )
 
+function useRemoteNote(field: CharacterNoteField) {
+  draft[field] = conflicts[field] ?? ''
+  conflicts[field] = undefined
+}
+
+function keepMyNote(field: CharacterNoteField) {
+  conflicts[field] = undefined
+  // The draft still differs from what is saved; saving it is now an explicit
+  // choice, taken the normal way (leaving the field).
+}
+
 function onBlur(field: CharacterNoteField) {
+  if (hasConflict(field)) return // unresolved: never overwrite the newer saved note by leaving the field
   if (draft[field] === props.notes[field]) return
-  emit('save', { ...draft })
+  // Saving is whole-record. A DIFFERENT field that is still in conflict keeps
+  // its saved value in this write rather than the local text.
+  const next = { ...draft }
+  for (const conflicted of conflictFields()) next[conflicted] = props.notes[conflicted]
+  emit('save', next)
 }
 </script>
 
@@ -118,6 +150,16 @@ function onBlur(field: CharacterNoteField) {
         :placeholder="CHARACTER_NOTE_FIELD_PLACEHOLDERS[field]"
         @blur="onBlur(field)"
       />
+      <p
+        v-if="hasConflict(field)"
+        class="mt-1 flex flex-wrap items-center gap-2 border border-amber-700/60 bg-amber-950/30 px-2 py-1 text-xs text-amber-200"
+        role="status"
+        data-testid="note-conflict"
+      >
+        <span>Changed elsewhere while you were editing.</span>
+        <button type="button" class="underline" data-testid="note-conflict-use-theirs" @click.prevent="useRemoteNote(field)">Use their version</button>
+        <button type="button" class="underline" data-testid="note-conflict-keep-mine" @click.prevent="keepMyNote(field)">Keep mine</button>
+      </p>
     </label>
   </div>
 </template>

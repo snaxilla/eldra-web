@@ -29,11 +29,12 @@
 // exactly the same as how .../recovery.post.ts trusts assembleCharacter's
 // own re-check rather than duplicating it.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import { resolveCombatAction } from '../../../../../utils/character-combat'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 

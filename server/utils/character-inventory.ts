@@ -35,6 +35,7 @@ import {
   type StoredInventory
 } from '../../app/lib/characters/inventory'
 import { dxFetch } from './entity-factory'
+import { markCharacterChanged } from './character-change-scope'
 
 export const INVENTORY_BLOCK_KEY = 'inventory'
 
@@ -95,5 +96,6 @@ export async function saveCharacterInventory(
     })
   }
 
+  markCharacterChanged(characterId, 'inventory')
   return stored
 }

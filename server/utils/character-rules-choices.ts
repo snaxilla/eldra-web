@@ -47,6 +47,7 @@ import {
   type StoredRulesChoices
 } from '../../app/lib/characters/rules-choices'
 import { dxFetch } from './entity-factory'
+import { markCharacterChanged } from './character-change-scope'
 
 export const RULES_CHOICES_BLOCK_KEY = 'rules_choices'
 
@@ -107,5 +108,6 @@ export async function saveCharacterRulesChoices(
     })
   }
 
+  markCharacterChanged(characterId, 'choices')
   return stored
 }

@@ -20,12 +20,13 @@
 // world.character.edit_own may edit a PC they own. NPCs and unassigned PCs
 // remain Owner/GM-only.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import { saveCharacterAbilityScores } from '../../../../../utils/character-ability-scores'
 import { normalizeStoredAbilityScores } from '../../../../../../app/lib/characters/ability-scores'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 

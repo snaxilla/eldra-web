@@ -8,6 +8,17 @@ import { clearEldraSessionCookie, getEldraSessionToken, revokeEldraSession } fro
 import { clearLocalSessionCookie, getLocalSessionToken, resolveLocalSession, revokeLocalSession } from '../../utils/local-sessions'
 
 export default defineEventHandler(async (event) => {
+  // End this browser's live character streams on the server too, so a logout
+  // from one tab/device does not leave another tab's stream delivering. Runs
+  // first, while the cookies are still readable; never blocks the logout.
+  try {
+    const { buildStreamSessionKeys } = await import('../../utils/stream-session')
+    const { closeCharacterSyncStreamsForSession } = await import('../../utils/character-sync-bridge')
+    closeCharacterSyncStreamsForSession(buildStreamSessionKeys(event))
+  } catch {
+    // Best-effort: ending streams must never block or fail a logout.
+  }
+
   // Password Recovery for Invited Players: a local session, if any.
   // Checked and cleared independently of the other two branches below --
   // a recovery-eligible account's login only ever set this ONE cookie

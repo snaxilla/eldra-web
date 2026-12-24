@@ -185,6 +185,11 @@ export function useAuth() {
       credentials: 'include'
     })
 
+    // Release the shared character-change stream and every watch before the
+    // signed-out state is visible: nothing from this session may keep
+    // receiving (or displaying) character activity.
+    closeCharacterLiveSync()
+
     state.value.ready = true
     state.value.authenticated = false
     state.value.user = null

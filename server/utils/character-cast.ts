@@ -134,6 +134,7 @@
 // safe for the pre-existing client-driven PUT-based expend-slot path this
 // module's own resource mutation reuses.
 
+import { spellcastingLockKey, withCharacterLock } from './character-write-lock'
 import { createError } from 'h3'
 import type { CharacterAction } from './character-actions'
 import { getCharacterActions } from './character-actions'
@@ -507,9 +508,14 @@ async function expendSpellSlotAuthoritatively(
   level: number,
   max: number
 ): Promise<StoredCharacterSpellcasting> {
-  const stored = (await loadCharacterSpellcasting(characterId)) ?? emptyCharacterSpellcasting()
-  const nextExpendedSlots = expendSlot(stored.expendedSlots, level, max)
-  return saveCharacterSpellcasting(characterId, { ...stored, expendedSlots: nextExpendedSlots })
+  // Read-modify-write of the slot ledger: serialized per character
+  // (character-write-lock.ts) so two simultaneous Casts cannot both spend
+  // from the same starting count.
+  return withCharacterLock(spellcastingLockKey(characterId), async () => {
+    const stored = (await loadCharacterSpellcasting(characterId)) ?? emptyCharacterSpellcasting()
+    const nextExpendedSlots = expendSlot(stored.expendedSlots, level, max)
+    return saveCharacterSpellcasting(characterId, { ...stored, expendedSlots: nextExpendedSlots })
+  })
 }
 
 // ---------------------------------------------------------------------------

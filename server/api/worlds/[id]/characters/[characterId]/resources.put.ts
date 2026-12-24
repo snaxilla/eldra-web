@@ -17,7 +17,8 @@
 // logic lives there (and in character-derived.ts, for `max`) and is tested
 // against those modules.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import { getDerivedCharacter } from '../../../../../utils/character-derived'
 import {
@@ -25,7 +26,7 @@ import {
   restoreResourceAuthoritatively
 } from '../../../../../utils/character-resources'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 

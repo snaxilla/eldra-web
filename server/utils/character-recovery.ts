@@ -97,6 +97,7 @@
 // reports this exact failure.
 
 import { createError } from 'h3'
+import { healthLockKey, spellcastingLockKey, withCharacterLock } from './character-write-lock'
 import { assembleCharacter } from './character-assembly'
 import { loadCharacterHealth, saveCharacterHealth } from './character-health'
 import { loadCharacterSpellcasting, saveCharacterSpellcasting } from './character-spellcasting'
@@ -257,7 +258,7 @@ async function loadRecoveryNumbers(
 // can now create a RollEvent), but required for every call for the same
 // reason those two functions require it unconditionally: "who rolled this"
 // is never optional once a roll might happen.
-export async function applyRecoveryAction(
+async function applyRecoveryActionUnlocked(
   worldId: string | number,
   characterId: string | number,
   action: RecoveryAction,
@@ -384,8 +385,10 @@ export async function applyRecoveryAction(
   }
 
   if (resetSpellSlots) {
-    const currentSpellcasting = (await loadCharacterSpellcasting(characterId)) ?? emptyCharacterSpellcasting()
-    await saveCharacterSpellcasting(characterId, { ...currentSpellcasting, expendedSlots: resetAllSlots() })
+    await withCharacterLock(spellcastingLockKey(characterId), async () => {
+      const currentSpellcasting = (await loadCharacterSpellcasting(characterId)) ?? emptyCharacterSpellcasting()
+      await saveCharacterSpellcasting(characterId, { ...currentSpellcasting, expendedSlots: resetAllSlots() })
+    })
   }
 
   // D&D 2024 Character Rules Phase 2A.2 -- GENERIC RESOURCE RECOVERY. Runs
@@ -427,4 +430,21 @@ export async function applyRecoveryAction(
 
   const saved = await saveCharacterHealth(characterId, next)
   return { ok: true, health: saved }
+}
+
+// Every Recovery action is a read-modify-write of the health block (and a
+// rest also rewrites the spell-slot ledger and the resource block). Two of
+// them for the same character must not interleave -- see
+// character-write-lock.ts. The whole action runs under the character's
+// health lock; the spell-slot reset inside it takes the (separate)
+// spellcasting lock so a Cast cannot interleave with it either.
+export async function applyRecoveryAction(
+  worldId: string | number,
+  characterId: string | number,
+  action: RecoveryAction,
+  rollerUserId: string
+): Promise<RecoveryResult> {
+  return withCharacterLock(healthLockKey(characterId), () =>
+    applyRecoveryActionUnlocked(worldId, characterId, action, rollerUserId)
+  )
 }

@@ -25,12 +25,16 @@
 // world.character.edit_own may edit a PC they own. NPCs and unassigned PCs
 // remain Owner/GM-only.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { spellcastingLockKey, withCharacterLock } from '../../../../../utils/character-write-lock'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
-import { saveCharacterSpellcasting } from '../../../../../utils/character-spellcasting'
+import { loadCharacterSpellcasting, saveCharacterSpellcasting } from '../../../../../utils/character-spellcasting'
+import { readBaseField, staleWriteConflict } from '../../../../../utils/character-stale-write'
+import { mergeKeyedList, mergeNumberMap } from '../../../../../../app/lib/characters/stale-merge'
 import { normalizeStoredSpellcasting } from '../../../../../../app/lib/characters/spellcasting'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 
@@ -51,7 +55,20 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  const saved = await saveCharacterSpellcasting(characterId, stored)
+  const base = readBaseField(body, normalizeStoredSpellcasting)
+
+  const saved = await withCharacterLock(spellcastingLockKey(characterId), async () => {
+    if (!base) return saveCharacterSpellcasting(characterId, stored)
+
+    // Spell edits versus slot spending: a stale spell-list edit must not put
+    // back slot counts that a cast has since changed (and vice versa).
+    const server = (await loadCharacterSpellcasting(characterId)) ?? base
+    const spells = mergeKeyedList(base.spells, stored.spells, server.spells, 'spells')
+    const slots = mergeNumberMap(base.expendedSlots, stored.expendedSlots, server.expendedSlots)
+    const conflicts = [...(spells.ok ? [] : spells.conflicts), ...(slots.ok ? [] : slots.conflicts)]
+    if (!spells.ok || !slots.ok) throw staleWriteConflict(conflicts, server)
+    return saveCharacterSpellcasting(characterId, { ...stored, spells: spells.merged, expendedSlots: slots.merged })
+  })
 
   return { success: true, spellcasting: saved }
 })

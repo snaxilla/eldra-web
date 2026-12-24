@@ -5,7 +5,8 @@
 // that module's own header for the full scope/authority/race-limitation
 // reasoning. Thin by design, matching every sibling route in this family.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../../utils/character-authorization'
 import { consumeActionResourceCosts, type ConsumeActionCostFailureReason } from '../../../../../../utils/character-resource-actions'
 
@@ -28,7 +29,7 @@ const STATUS_BY_REASON: Record<ConsumeActionCostFailureReason, number> = {
   'resource-persistence-unavailable': 502
 }
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 

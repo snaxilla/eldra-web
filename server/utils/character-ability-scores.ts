@@ -38,6 +38,7 @@
 
 import { normalizeStoredAbilityScores, type StoredAbilityScores } from '../../app/lib/characters/ability-scores'
 import { dxFetch } from './entity-factory'
+import { markCharacterChanged } from './character-change-scope'
 
 export const ABILITY_SCORES_BLOCK_KEY = 'ability_scores'
 
@@ -99,5 +100,6 @@ export async function saveCharacterAbilityScores(
     })
   }
 
+  markCharacterChanged(characterId, 'abilities')
   return stored
 }

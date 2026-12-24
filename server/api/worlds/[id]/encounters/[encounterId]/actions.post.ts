@@ -18,8 +18,9 @@
 // AUTHORIZATION: `world.character.edit_any`, matching .../encounters.post.ts's
 // own note on why -- no dedicated Encounter/DM capability exists yet.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCapability } from '../../../../../utils/authorization'
+import { defineCharacterWriteHandler, markCharacterChanged } from '../../../../../utils/character-change-scope'
 import { applyEncounterAction, type EncounterAction } from '../../../../../utils/encounter-actions'
 
 const ACTION_TYPES: readonly EncounterAction['type'][] = [
@@ -86,7 +87,7 @@ function parseAction(body: unknown): EncounterAction | null {
   return { type } as EncounterAction
 }
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const encounterId = String(getRouterParam(event, 'encounterId') || '')
 
@@ -119,6 +120,14 @@ export default defineEventHandler(async (event) => {
       : 409
     throw createError({ statusCode, statusMessage: result.message })
   }
+
+  // Conditions/initiative live on the encounter, not the character block, but
+  // they appear on every combatant's sheet: tell each watching sheet. (Ids and
+  // the 'conditions' domain only -- the sheet re-reads the encounter itself.)
+  const turnOrder = (result as { encounter?: { turnOrder?: Array<{ characterId: string | number }> } }).encounter?.turnOrder ?? []
+  const combatantIds = new Set<string>(turnOrder.map((c) => String(c.characterId)))
+  if ('characterId' in action && action.characterId) combatantIds.add(String(action.characterId))
+  for (const id of combatantIds) markCharacterChanged(id, 'conditions')
 
   return result
 })

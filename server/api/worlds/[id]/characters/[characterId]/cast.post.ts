@@ -45,7 +45,8 @@
 // save DC is ever accepted -- FORBIDDEN_CAST_FIELDS below rejects the whole
 // request if a caller tries, matching rolls/index.post.ts's own "reject the
 // whole request, never silently drop a field" precedent.
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import {
   castSpell,
@@ -64,7 +65,7 @@ const FORBIDDEN_CAST_FIELDS = [
   'total', 'results', 'seed', 'sourceKey'
 ] as const
 
-export default defineEventHandler(async (event): Promise<CastSpellResult> => {
+export default defineCharacterWriteHandler(async (event): Promise<CastSpellResult> => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 

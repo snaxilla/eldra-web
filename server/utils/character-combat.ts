@@ -85,6 +85,7 @@
 // melee attack-roll action. A critical Unarmed Strike has nothing to double
 // (there is no dice to double) and simply applies the same flat total.
 
+import { healthLockKey, withCharacterLock } from './character-write-lock'
 import { randomBytes } from 'node:crypto'
 import { getCharacterActionsWithDerived } from './character-actions'
 import { getDerivedCharacter } from './character-derived'
@@ -280,12 +281,16 @@ export async function resolveCombatAction(
     damage = rollDamage(rng, action, attackerByCategory, resolution.kind === 'attack-roll' ? resolution.attackKind : undefined, critical, savingThrow?.success ?? false)
   }
 
-  const current = (await loadCharacterHealth(targetCharacterId)) ?? emptyCharacterHealth()
-  const targetHealth = damage && damage.total > 0 ? applyDamage(current, damage.total) : current
-
-  if (damage && damage.total > 0) {
-    await saveCharacterHealth(targetCharacterId, targetHealth)
-  }
+  // Read-modify-write of the TARGET's health: serialized with every other
+  // health writer for that character (character-write-lock.ts).
+  const targetHealth = await withCharacterLock(healthLockKey(targetCharacterId), async () => {
+    const current = (await loadCharacterHealth(targetCharacterId)) ?? emptyCharacterHealth()
+    const next = damage && damage.total > 0 ? applyDamage(current, damage.total) : current
+    if (damage && damage.total > 0) {
+      await saveCharacterHealth(targetCharacterId, next)
+    }
+    return next
+  })
 
   return {
     ok: true,

@@ -1016,6 +1016,40 @@ function clonePrincipalForCaller(principal: Principal | null): Principal | null 
   })
 }
 
+// Rebuilds a Principal for an Account that was ALREADY authenticated once
+// (a long-lived realtime stream), straight from the identity/membership
+// stores -- no cookie, no session refresh, no response headers touched
+// (a stream has already written its headers, so re-running
+// resolveAuthenticatedAccount against its original event could attempt a
+// Set-Cookie on a sent response and could consume a refresh token the
+// browser would never receive). Returns null when the Account no longer
+// exists or is not active, so a caller revalidating live delivery treats
+// that as access lost. Capability data is read fresh every call; callers
+// that fan out a burst should memoize for a second or two, not longer.
+export async function resolvePrincipalForAccountId(accountId: string): Promise<Principal | null> {
+  const account = await getAccountById(accountId)
+  if (!account || account.status !== 'active') {
+    return null
+  }
+
+  const accountLookupKeys = [
+    account.id,
+    ...(await listLegacyDirectusUuidSubjectsForAccount(account.id))
+  ].filter((key, index, keys) => Boolean(key) && keys.indexOf(key) === index)
+
+  const [worldCapabilities, platformGrants] = await Promise.all([
+    resolveWorldCapabilities(accountLookupKeys),
+    listPlatformGrants(account.id)
+  ])
+
+  return buildPrincipal({
+    accountId: account.id,
+    accountLookupKeys,
+    platformCapabilities: resolvePlatformCapabilities(platformGrants),
+    worldCapabilities
+  })
+}
+
 async function resolvePrincipalUncached(event: H3Event, signal?: AbortSignal): Promise<Principal | null> {
   const account = await resolveAuthenticatedAccount(event, signal)
   if (!account) {

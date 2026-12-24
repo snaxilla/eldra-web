@@ -1,3 +1,4 @@
+import { defineCharacterWriteHandler, markCharacterChanged } from '../../../../../utils/character-change-scope'
 import { dxFetch, uploadImageToDirectus } from '../../../../../utils/entity-factory'
 import { requireCapability } from '../../../../../utils/authorization'
 import { requireCharacterControl } from '../../../../../utils/character-authorization'
@@ -13,7 +14,7 @@ function capabilityForCharacterMutation(existingType: string, requestedType: str
   return isNpcType(existingType) && isNpcType(requestedType) ? 'world.npc.manage' as const : 'world.character.edit_any' as const
 }
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 
@@ -152,6 +153,8 @@ export default defineEventHandler(async (event) => {
         })
       }).catch(() => null)
     }
+
+  markCharacterChanged(characterId, 'identity')
 
   return {
     success: true,

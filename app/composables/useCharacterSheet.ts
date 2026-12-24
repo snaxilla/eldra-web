@@ -19,7 +19,9 @@
 // Mutations are deliberately NOT here -- see useCharacterMutations.ts. This
 // file only loads and holds state; nothing in it POSTs or PUTs.
 
-import type { Ref } from 'vue'
+import { getCurrentInstance, type Ref } from 'vue'
+import { createRefreshCoordinator, valuesEqual } from '~/lib/characters/live-sync'
+import { newSyncOriginId, useCharacterLiveSync } from './useCharacterLiveSync'
 import {
   applyResourceOverride,
   clearResourceOverride as clearResourceOverride_,
@@ -162,6 +164,10 @@ const SECTION_LABELS: Record<'species' | 'class' | 'background', string> = {
 }
 
 export async function useCharacterSheet(worldId: Ref<string>, characterId: Ref<string>) {
+  // Captured before the first `await` below: after it, Vue no longer knows
+  // which component this composable belongs to (see useCharacterLiveSync).
+  const ownerInstance = getCurrentInstance()
+
   // -------------------------------------------------------------------
   // Assembly + Derived + Actions -- the three blocking fetches. Issued
   // without an intermediate `await` so all three requests fire together;
@@ -489,24 +495,27 @@ export async function useCharacterSheet(worldId: Ref<string>, characterId: Ref<s
   // way every other mutation here already does.
   const characterImageUrlDraft = ref<string | null>(null)
 
+  // Each slice is only REPLACED when its saved value actually changed. A live
+  // refresh that brings back identical data leaves every ref (and therefore
+  // every panel watcher and in-progress input) untouched; a real change to
+  // one slice does not disturb the others.
+  function assignIfChanged<T>(target: Ref<T>, next: T) {
+    if (!valuesEqual(target.value, next)) target.value = next
+  }
+
   watch(
     blueprint,
     (value) => {
-      inventoryItems.value = [...(value?.inventory ?? [])]
-      noteDraft.value = value?.notes ? { ...value.notes } : emptyCharacterNotes()
-      healthDraft.value = value?.health ? { ...value.health } : emptyCharacterHealth()
-      spellItems.value = [...(value?.spells ?? [])]
-      spellcastingExpendedSlots.value = { ...(value?.expendedSlots ?? {}) }
-      characterImageUrlDraft.value = value?.characterImageUrl ?? null
+      assignIfChanged(inventoryItems, [...(value?.inventory ?? [])])
+      assignIfChanged(noteDraft, value?.notes ? { ...value.notes } : emptyCharacterNotes())
+      assignIfChanged(healthDraft, value?.health ? { ...value.health } : emptyCharacterHealth())
+      assignIfChanged(spellItems, [...(value?.spells ?? [])])
+      assignIfChanged(spellcastingExpendedSlots, { ...(value?.expendedSlots ?? {}) })
+      assignIfChanged(characterImageUrlDraft, value?.characterImageUrl ?? null)
     },
     { immediate: true }
   )
 
-  // Item/spell options for the add forms. `lazy` (declared above,
-  // alongside the other fetches, for the reason noted there) so a World
-  // with a large bound catalogue never delays the sheet itself -- the
-  // add form simply has nothing to offer until it arrives, and custom
-  // items work regardless.
   const inventoryOptions = computed(() => catalogue.value?.items ?? [])
   const spellOptions = computed(() => catalogue.value?.spells ?? [])
 
@@ -623,6 +632,104 @@ export async function useCharacterSheet(worldId: Ref<string>, characterId: Ref<s
 
   // -------------------------------------------------------------------
 
+  // -----------------------------------------------------------------------
+  // Live sync -- see app/composables/useCharacterLiveSync.ts and
+  // app/lib/characters/live-sync.ts. A saved change made elsewhere (another
+  // view, another tab, another account) arrives as a hint; this view re-reads
+  // the three authoritative sources and applies them TOGETHER in one tick so
+  // a half-updated sheet (e.g. HP restored but resources not) is never
+  // painted. Reads that overlapped one of this view's own writes are
+  // discarded and re-run (the coordinator), so an old response can never put
+  // an old value back.
+  // -----------------------------------------------------------------------
+  const accessLost = ref(false)
+  const syncOriginId = import.meta.client ? newSyncOriginId() : ''
+  let dataReadAt = Date.now() - (import.meta.client ? 30_000 : 0)
+
+  async function fetchSnapshot() {
+    const base = `/api/worlds/${worldId.value}/characters/${characterId.value}`
+    const [nextAssembly, nextDerived, nextActions] = await Promise.all([
+      $fetch<AssemblyResponse>(`${base}/assembly`, { cache: 'no-store' }),
+      $fetch<DerivedCharacterResponse>(`${base}/derived`, { cache: 'no-store' }),
+      $fetch<ActionsResponse>(`${base}/actions`, { cache: 'no-store' })
+    ])
+    return { nextAssembly, nextDerived, nextActions }
+  }
+
+  function applySnapshot(snapshot: Awaited<ReturnType<typeof fetchSnapshot>>) {
+    accessLost.value = false
+    assembly.value = snapshot.nextAssembly
+    derivedResponse.value = snapshot.nextDerived
+    actionsResponse.value = snapshot.nextActions
+    dataReadAt = Date.now()
+  }
+
+  // Access was removed (ownership/membership/visibility changed, character
+  // deleted): drop everything this view was showing for the character.
+  function clearInaccessibleData() {
+    accessLost.value = true
+    const message = 'You no longer have access to this character.'
+    assembly.value = {
+      available: false,
+      reason: 'access-lost',
+      message,
+      permissions: { isOwner: false, canManage: false, canEdit: false }
+    }
+    derivedResponse.value = { available: false, reason: 'access-lost', message }
+    actionsResponse.value = { available: false, reason: 'access-lost', message }
+    derivedRefresh.value = applyDerivedRefreshFailure(initialDerivedRefreshState<DerivedCharacterView>(null), message)
+    resourceExpendedOverrides.value = {}
+    encounterView.value = null
+  }
+
+  function isAccessError(error: unknown): boolean {
+    const code = (error as { statusCode?: number, status?: number })?.statusCode ?? (error as { status?: number })?.status
+    return code === 401 || code === 403 || code === 404
+  }
+
+  const syncCoordinator = createRefreshCoordinator({
+    fetchState: fetchSnapshot,
+    apply: applySnapshot,
+    onError: (error) => { if (isAccessError(error)) clearInaccessibleData() }
+  })
+
+  // After a Recovery action that also changes derived values (rests, hit
+  // dice): read derived first, then replace health and derived together.
+  async function applyRecoveryResult(health: StoredCharacterHealth) {
+    let nextDerived: DerivedCharacterResponse | null = null
+    try {
+      nextDerived = await $fetch<DerivedCharacterResponse>(
+        `/api/worlds/${worldId.value}/characters/${characterId.value}/derived`,
+        { cache: 'no-store' }
+      )
+    } catch {
+      // Keep the last known derived state; the health result is still valid.
+    }
+    healthDraft.value = health
+    if (nextDerived) derivedResponse.value = nextDerived
+  }
+
+  const sync = {
+    originId: syncOriginId,
+    // Headers every character write from this view must carry so its own echo
+    // can be recognised (and skipped) when the event comes back.
+    headers: (): Record<string, string> => (syncOriginId ? { 'x-eldra-sync-origin': syncOriginId } : {}),
+    beginLocalWrite: () => syncCoordinator.beginLocalWrite(),
+    // Authoritative re-read now (used after a write answered 409 or merged
+    // someone else's change into ours).
+    refresh: () => syncCoordinator.requestRefreshNow()
+  }
+
+  useCharacterLiveSync(worldId, characterId, {
+    originId: syncOriginId,
+    coordinator: syncCoordinator,
+    dataReadAt: () => dataReadAt,
+    instance: ownerInstance,
+    onAccessLost: clearInaccessibleData,
+    onConditionsChanged: () => { if (selectedEncounterId.value) void loadEncounterView() }
+  })
+
+
   async function refresh() {
     await Promise.all([refreshAssembly(), refreshDerived(), refreshActions()])
   }
@@ -684,7 +791,10 @@ export async function useCharacterSheet(worldId: Ref<string>, characterId: Ref<s
     combatTargetOptions,
     encounter,
     conditions,
-    refresh
+    refresh,
+    applyRecoveryResult,
+    sync,
+    accessLost
   }
 }
 

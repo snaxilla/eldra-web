@@ -26,6 +26,7 @@ import {
   type StoredCharacterSpellcasting
 } from '../../app/lib/characters/spellcasting'
 import { dxFetch } from './entity-factory'
+import { markCharacterChanged } from './character-change-scope'
 
 export const CHARACTER_SPELLCASTING_BLOCK_KEY = 'spellcasting'
 
@@ -85,5 +86,6 @@ export async function saveCharacterSpellcasting(
     })
   }
 
+  markCharacterChanged(characterId, 'spellcasting')
   return stored
 }

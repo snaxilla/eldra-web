@@ -29,6 +29,7 @@ import {
   type StoredCharacterHealth
 } from '../../app/lib/characters/health'
 import { dxFetch } from './entity-factory'
+import { markCharacterChanged } from './character-change-scope'
 
 export const CHARACTER_HEALTH_BLOCK_KEY = 'health'
 
@@ -90,5 +91,6 @@ export async function saveCharacterHealth(
     })
   }
 
+  markCharacterChanged(characterId, 'health')
   return stored
 }

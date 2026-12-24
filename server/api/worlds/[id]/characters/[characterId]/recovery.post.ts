@@ -21,7 +21,8 @@
 // Player holding world.character.edit_own may apply recovery actions to a
 // PC they own.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
 import { applyRecoveryAction, type RecoveryAction } from '../../../../../utils/character-recovery'
 
@@ -55,7 +56,7 @@ function parseAction(body: unknown): RecoveryAction | null {
   return { type } as RecoveryAction
 }
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 

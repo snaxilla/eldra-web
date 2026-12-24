@@ -21,12 +21,16 @@
 // world.character.edit_own may edit a PC they own. NPCs and unassigned PCs
 // remain Owner/GM-only.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
-import { saveCharacterNotes } from '../../../../../utils/character-notes'
+import { loadCharacterNotes, saveCharacterNotes } from '../../../../../utils/character-notes'
+import { notesLockKey, withCharacterLock } from '../../../../../utils/character-write-lock'
+import { readBaseField, staleWriteConflict } from '../../../../../utils/character-stale-write'
+import { NOTES_MERGE_PATHS, mergeFields } from '../../../../../../app/lib/characters/stale-merge'
 import { normalizeStoredCharacterNotes } from '../../../../../../app/lib/characters/character-notes'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 
@@ -47,7 +51,20 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  await saveCharacterNotes(characterId, stored)
+  const base = readBaseField(body, normalizeStoredCharacterNotes)
 
-  return { stored }
+  const saved = await withCharacterLock(notesLockKey(characterId), async () => {
+    if (!base) {
+      await saveCharacterNotes(characterId, stored)
+      return stored
+    }
+
+    const server = (await loadCharacterNotes(characterId)) ?? base
+    const merged = mergeFields(base, stored, server, NOTES_MERGE_PATHS)
+    if (!merged.ok) throw staleWriteConflict(merged.conflicts, server)
+    await saveCharacterNotes(characterId, merged.merged)
+    return merged.merged
+  })
+
+  return { stored: saved }
 })

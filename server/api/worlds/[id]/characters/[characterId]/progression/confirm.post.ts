@@ -36,11 +36,12 @@
 // and `answers` (intent: how to resolve this transition's own required
 // choices). Everything else is re-derived.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { defineCharacterWriteHandler } from '../../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../../utils/character-authorization'
 import { confirmProgression, statusForProgressionFailure } from '../../../../../../utils/character-progression-plan'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 

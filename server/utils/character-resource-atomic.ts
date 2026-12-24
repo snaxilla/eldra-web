@@ -91,6 +91,7 @@
 // driver, exactly like any other string value.
 
 import { Pool, type PoolConfig } from 'pg'
+import { markCharacterChanged } from './character-change-scope'
 
 export type ResourceCost = {
   resourceId: string
@@ -330,6 +331,9 @@ export async function expendCharacterResourcesAtomic(input: {
     }
   })
 
+  // Committed (the statement above has returned): tell watching views.
+  if (result.ok) markCharacterChanged(input.characterId, 'resources')
+
   return result
 }
 
@@ -408,6 +412,9 @@ export async function reduceCharacterResourcesAtomic(input: {
       client.release()
     }
   })
+
+  // Committed (the statement above has returned): tell watching views.
+  if (result.ok) markCharacterChanged(input.characterId, 'resources')
 
   return result
 }

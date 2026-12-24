@@ -68,6 +68,14 @@ import {
 import { computeOptimisticExpended, createResourceWriteQueue, createResourceWriteSequencer } from './characterResourceInteraction'
 import type { StoredCharacterHealth } from '~/lib/characters/health'
 import type { CharacterSheet, EncounterView } from './useCharacterSheet'
+import { valuesEqual } from '~/lib/characters/live-sync'
+
+// A whole-record write answered 409: another writer changed the same field.
+// The caller reverts its optimistic copy and re-reads the authoritative state.
+function isWriteConflict(error: unknown): boolean {
+  const e = error as { statusCode?: number; status?: number; response?: { status?: number } } | null
+  return (e?.statusCode ?? e?.status ?? e?.response?.status) === 409
+}
 
 export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<string>, sheet: CharacterSheet) {
   // -------------------------------------------------------------------
@@ -85,19 +93,30 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
     sheet.healthDraft.value = next
     recoverySaving.value = true
     recoveryError.value = ''
+    const endWrite = sheet.sync.beginLocalWrite()
+    let conflicted = false
 
     try {
-      await $fetch(`/api/worlds/${worldId.value}/characters/${characterId.value}/health`, {
+      // `base` is the record this view was looking at: the server applies only
+      // the fields that differ from it, so a stale view cannot write back an
+      // HP value that changed elsewhere in the meantime.
+      const result = await $fetch<{ health?: StoredCharacterHealth }>(`/api/worlds/${worldId.value}/characters/${characterId.value}/health`, {
         method: 'PUT',
-        body: next
+        body: { ...next, base: previous },
+        headers: sheet.sync.headers()
       })
+      // The merged record is the truth (it may include another writer's fields).
+      if (result?.health) sheet.healthDraft.value = result.health
     } catch (saveError: any) {
       sheet.healthDraft.value = previous
+      conflicted = isWriteConflict(saveError)
       recoveryError.value =
         saveError?.data?.statusMessage || saveError?.statusMessage || 'Failed to save health'
     } finally {
       recoverySaving.value = false
+      endWrite()
     }
+    if (conflicted) sheet.sync.refresh()
   }
 
   // A POST, not a PUT: this sends INTENT ({ type, amount? });
@@ -150,21 +169,27 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
 
     recoverySaving.value = true
     recoveryError.value = ''
+    const endWrite = sheet.sync.beginLocalWrite()
 
     try {
       const result = await $fetch<{ success: true; health: StoredCharacterHealth }>(
         `/api/worlds/${worldId.value}/characters/${characterId.value}/recovery`,
-        { method: 'POST', body: action }
+        { method: 'POST', body: action, headers: sheet.sync.headers() }
       )
-      sheet.healthDraft.value = result.health
       if (DERIVED_AFFECTING_RECOVERY_ACTIONS.has(action.type)) {
-        await sheet.refreshDerived()
+        // A rest changes HP, hit dice, spell slots AND resources. Read the
+        // derived half first and swap both in together, so the sheet never
+        // shows restored HP beside still-spent resources as if settled.
+        await sheet.applyRecoveryResult(result.health)
+      } else {
+        sheet.healthDraft.value = result.health
       }
     } catch (recoveryErr: any) {
       recoveryError.value =
         recoveryErr?.data?.statusMessage || recoveryErr?.statusMessage || 'Failed to apply recovery action'
     } finally {
       recoverySaving.value = false
+      endWrite()
     }
   }
 
@@ -199,11 +224,12 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
     const previous = sheet.characterImageUrlDraft.value
     portraitSaving.value = true
     portraitError.value = ''
+    const endWrite = sheet.sync.beginLocalWrite()
 
     try {
       const result = await $fetch<{ imageUrl: string | null }>(
         `/api/worlds/${worldId.value}/characters/${characterId.value}/update`,
-        { method: 'POST', body }
+        { method: 'POST', body, headers: sheet.sync.headers() }
       )
       sheet.characterImageUrlDraft.value = result.imageUrl ?? null
     } catch (portraitErr: any) {
@@ -212,6 +238,7 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
         portraitErr?.data?.statusMessage || portraitErr?.statusMessage || 'Failed to update portrait'
     } finally {
       portraitSaving.value = false
+      endWrite()
     }
   }
 
@@ -298,9 +325,11 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
     sheet.inventoryItems.value = next
     inventorySaving.value = true
     inventoryError.value = ''
+    const endWrite = sheet.sync.beginLocalWrite()
+    let reload = false
 
     try {
-      const items: StoredInventoryItem[] = next.map((item) => ({
+      const toStored = (item: AssembledInventoryItem): StoredInventoryItem => ({
         instanceId: item.instanceId,
         ...(item.ref ? { ref: item.ref } : { name: item.name }),
         quantity: item.quantity,
@@ -308,19 +337,28 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
         attuned: item.attuned,
         ...(item.container ? { container: item.container } : {}),
         ...(item.notes ? { notes: item.notes } : {})
-      }))
-
-      await $fetch(`/api/worlds/${worldId.value}/characters/${characterId.value}/inventory`, {
-        method: 'PUT',
-        body: { items }
       })
+      const items: StoredInventoryItem[] = next.map(toStored)
+      const base = { items: previous.map(toStored) }
+
+      const result = await $fetch<{ stored?: { items: StoredInventoryItem[] } }>(`/api/worlds/${worldId.value}/characters/${characterId.value}/inventory`, {
+        method: 'PUT',
+        body: { items, base },
+        headers: sheet.sync.headers()
+      })
+      // The server merged our change into the CURRENT list. If that differs
+      // from what we sent, someone else's change was folded in: re-read.
+      if (result?.stored && !valuesEqual(result.stored.items, items)) reload = true
     } catch (saveError: any) {
       sheet.inventoryItems.value = previous
+      reload = isWriteConflict(saveError)
       inventoryError.value =
         saveError?.data?.statusMessage || saveError?.statusMessage || 'Failed to save inventory'
     } finally {
       inventorySaving.value = false
+      endWrite()
     }
+    if (reload) sheet.sync.refresh()
   }
 
   function addItem(payload: {
@@ -395,6 +433,8 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
     sheet.spellcastingExpendedSlots.value = nextExpendedSlots
     spellcastingSaving.value = true
     spellcastingError.value = ''
+    const endWrite = sheet.sync.beginLocalWrite()
+    let reload = false
 
     try {
       // D&D 2024 Character Rules P3.2.1 -- `toStoredSpellEntry`, never a hand-listed field set: this
@@ -402,18 +442,28 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
       // included) would be silently erased on the very next ordinary Sheet-side spell edit.
       const spells: StoredSpellEntry[] = nextSpells.map(toStoredSpellEntry)
 
-      await $fetch(`/api/worlds/${worldId.value}/characters/${characterId.value}/spellcasting`, {
+      // `base` = what this view was looking at, so a spell edit made from a
+      // stale view cannot restore slot counts a cast changed meanwhile.
+      const base = { spells: previousSpells.map(toStoredSpellEntry), expendedSlots: previousSlots }
+
+      const result = await $fetch<{ spellcasting?: { spells: StoredSpellEntry[]; expendedSlots: Record<string, number> } }>(`/api/worlds/${worldId.value}/characters/${characterId.value}/spellcasting`, {
         method: 'PUT',
-        body: { spells, expendedSlots: nextExpendedSlots }
+        body: { spells, expendedSlots: nextExpendedSlots, base },
+        headers: sheet.sync.headers()
       })
+      const saved = result?.spellcasting
+      if (saved && (!valuesEqual(saved.spells, spells) || !valuesEqual(saved.expendedSlots, nextExpendedSlots))) reload = true
     } catch (saveError: any) {
       sheet.spellItems.value = previousSpells
       sheet.spellcastingExpendedSlots.value = previousSlots
+      reload = isWriteConflict(saveError)
       spellcastingError.value =
         saveError?.data?.statusMessage || saveError?.statusMessage || 'Failed to save spellcasting'
     } finally {
       spellcastingSaving.value = false
+      endWrite()
     }
+    if (reload) sheet.sync.refresh()
   }
 
   function addSpellEntry(payload: { ref?: { packageId: string; slug: string }; name?: string }) {
@@ -560,7 +610,7 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
     try {
       const result = await $fetch<{ success: true, resource: { id: string, max: number, expended: number, remaining: number } }>(
         `/api/worlds/${worldId.value}/characters/${characterId.value}/resources`,
-        { method: 'PUT', body: { resourceId, action, amount } }
+        { method: 'PUT', body: { resourceId, action, amount }, headers: sheet.sync.headers() }
       )
       // RESOURCE ORB RACE FIX -- recorded regardless of ticket recency
       // (a superseded success is still a real, persisted server fact a
@@ -609,8 +659,15 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
     const ticket = resourceWriteSequencer.next(resourceId)
 
     markResourcePending(resourceId, true)
+    // The whole queued sequence counts as a local write: a refresh that
+    // overlaps ANY of it is discarded rather than applied over the
+    // optimistic count.
+    const endWrite = sheet.sync.beginLocalWrite()
     resourceWriteQueue.enqueue(resourceId, () => performResourceWrite(resourceId, action, amount, ticket))
-      .finally(() => markResourcePending(resourceId, resourceWriteQueue.isPending(resourceId)))
+      .finally(() => {
+        markResourcePending(resourceId, resourceWriteQueue.isPending(resourceId))
+        endWrite()
+      })
   }
 
   function expendResourceUnit({ resourceId, amount }: { resourceId: string; amount: number }) {
@@ -643,7 +700,7 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
     try {
       const result = await $fetch<{ ok: true; encounter: EncounterView }>(
         `/api/worlds/${worldId.value}/encounters/${sheet.encounter.selectedId}/actions`,
-        { method: 'POST', body }
+        { method: 'POST', body, headers: sheet.sync.headers() }
       )
       sheet.encounter.view = result.encounter
     } catch (fetchError: any) {

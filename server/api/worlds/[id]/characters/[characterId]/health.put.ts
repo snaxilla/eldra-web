@@ -20,12 +20,16 @@
 // world.character.edit_own may edit a PC they own. NPCs and unassigned PCs
 // remain Owner/GM-only.
 
-import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
+import { healthLockKey, withCharacterLock } from '../../../../../utils/character-write-lock'
+import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
+import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
-import { saveCharacterHealth } from '../../../../../utils/character-health'
+import { loadCharacterHealth, saveCharacterHealth } from '../../../../../utils/character-health'
+import { readBaseField, staleWriteConflict } from '../../../../../utils/character-stale-write'
+import { HEALTH_MERGE_PATHS, mergeFields } from '../../../../../../app/lib/characters/stale-merge'
 import { normalizeStoredCharacterHealth } from '../../../../../../app/lib/characters/health'
 
-export default defineEventHandler(async (event) => {
+export default defineCharacterWriteHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
   const characterId = String(getRouterParam(event, 'characterId') || '')
 
@@ -46,7 +50,18 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  const saved = await saveCharacterHealth(characterId, stored)
+  const base = readBaseField(body, normalizeStoredCharacterHealth)
+
+  const saved = await withCharacterLock(healthLockKey(characterId), async () => {
+    if (!base) return saveCharacterHealth(characterId, stored)
+
+    // Stale-view protection: only the fields this client actually changed
+    // relative to the record it was looking at are applied.
+    const server = (await loadCharacterHealth(characterId)) ?? base
+    const merged = mergeFields(base, stored, server, HEALTH_MERGE_PATHS)
+    if (!merged.ok) throw staleWriteConflict(merged.conflicts, server)
+    return saveCharacterHealth(characterId, merged.merged)
+  })
 
   return { success: true, health: saved }
 })

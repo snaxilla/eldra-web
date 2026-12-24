@@ -44,11 +44,10 @@ describe('empty map menu', () => {
     for (const mode of ['play', 'build'] as const) expect(ids(mapMenuActions(map, facts({ mode })))).toContain('measure')
   })
 
-  it('Set Map Scale… is offered only to map editors, and only while authoring', () => {
-    expect(ids(mapMenuActions(map, facts({ mode: 'build', canEditScale: true })))).toContain('set-scale')
-    expect(ids(mapMenuActions(map, facts({ mode: 'build', canEditScale: false })))).not.toContain('set-scale')
-    expect(ids(mapMenuActions(map, facts({ mode: 'build' })))).not.toContain('set-scale')
-    expect(ids(mapMenuActions(map, facts({ mode: 'play', canEditScale: true })))).not.toContain('set-scale')
+  it('setting the scale lives inside the Measure tool: there is no separate menu entry', () => {
+    for (const mode of ['play', 'build'] as const) {
+      expect(mapMenuActions(map, facts({ mode })).map(a => a.label).join('|')).not.toMatch(/scale/i)
+    }
   })
 
   it('names Measure truthfully while a ruler is already being drawn', () => {
@@ -57,10 +56,10 @@ describe('empty map menu', () => {
     expect(label(true)).toBe('Measure from here')
   })
 
-  it('object menus never offer Measure or Set Map Scale', () => {
+  it('object menus never offer Measure', () => {
     const pin = { kind: 'pin', id: 'p', name: 'Well' } as const
     for (const mode of ['play', 'build'] as const) {
-      expect(ids(mapMenuActions(pin, facts({ mode, canEditScale: true })))).not.toContain('measure')
+      expect(ids(mapMenuActions(pin, facts({ mode })))).not.toContain('measure')
     }
   })
 

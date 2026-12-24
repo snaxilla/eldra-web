@@ -1,102 +1,120 @@
 <script setup lang="ts">
-// The personal ruler's HUD: what to do next, the running distances, and visible
-// Done / Undo / Cancel / Clear controls (touch needs no double-click or
-// right-click). Presentational -- the state machine lives in
-// app/lib/eldra/map-measure.ts and app/composables/useMapMeasure.ts.
-import type { MeasurePhase, MeasureReadout } from '~/lib/eldra/map-measure'
-import { describeScale, SCALE_NOT_SET_LABEL, type ScaleStatus } from '~/lib/eldra/map-scale'
+// The one Measure panel: the current scale, how to measure, a way to set or
+// change the scale (editors only), and a visible Close. Presentational -- state
+// lives in app/composables/useMapMeasure.ts.
+import type { CalibrationPhase, MeasurePhase } from '~/lib/eldra/map-measure'
+import { describeMapWidth, MAP_SCALE_UNITS, MAP_SCALE_UNIT_LABELS, type MapScaleUnit, type ScaleStatus } from '~/lib/eldra/map-scale'
 
 const props = defineProps<{
-  phase: MeasurePhase
-  readout: MeasureReadout
-  pointCount: number
-  canFinish: boolean
   status: ScaleStatus
+  canEdit: boolean
+  rulerPhase: MeasurePhase
+  calibrationPhase: CalibrationPhase
+  distance: string
+  pickNotice: string
+  saving: boolean
+  error: string
+  info: string
 }>()
 
-const emit = defineEmits<{ done: [], undo: [], cancel: [], clear: [] }>()
+const distanceText = defineModel<string>('distanceText', { required: true })
+const unit = defineModel<MapScaleUnit>('unit', { required: true })
 
-const instruction = computed(() => {
-  if (props.phase === 'picking') return 'Click the map to set the start.'
-  if (props.phase === 'drafting') return 'Click to add waypoints; move to preview the next segment.'
-  return 'Measurement finished.'
-})
+const emit = defineEmits<{ close: [], 'start-scale': [], 'cancel-scale': [], repick: [], save: [] }>()
 
-const scaleLine = computed(() => {
-  if (props.status.state === 'ok') return describeScale(props.status.scale)
-  if (props.status.state === 'stale') return `${props.status.reason} Showing map units.`
-  return `${SCALE_NOT_SET_LABEL} — distances are in map units.`
+const usable = computed(() => props.status.state === 'ok')
+const picking = computed(() => props.calibrationPhase === 'picking-a' || props.calibrationPhase === 'picking-b')
+const entering = computed(() => props.calibrationPhase === 'entering')
+
+const rulerInstruction = computed(() => {
+  if (props.rulerPhase === 'drafting') return 'Click the end point.'
+  if (props.rulerPhase === 'finished') return 'Click anywhere to measure again.'
+  return 'Click a starting point on the map.'
 })
 </script>
 
 <template>
-  <div
-    v-if="phase !== 'idle'"
-    class="eldra-ornate-panel eldra-glass-surface absolute left-1/2 top-4 z-30 w-[min(22rem,calc(100vw-2rem))] -translate-x-1/2 border px-4 py-3 text-sm text-eldra-text max-md:bottom-24 max-md:top-auto"
-    data-map-measure-hud
+  <section
+    class="eldra-ornate-panel eldra-glass-surface absolute top-32 z-30 w-80 max-w-[calc(100vw-2rem)] border px-4 py-3 text-sm text-eldra-text left-[calc(var(--eldra-map-inset-left,0px)+1rem)] max-md:bottom-24 max-md:top-auto"
+    data-map-measure-panel
     role="group"
     aria-label="Measure"
   >
-    <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.25em] text-eldra-accent-text">
-      <UIcon name="i-lucide-ruler" class="h-4 w-4" />
-      Measure
-    </div>
-    <p class="mt-1.5">{{ instruction }}</p>
-    <p v-if="phase !== 'finished'" class="mt-1 text-xs text-eldra-text-faint">
-      Drag to pan, scroll or pinch to zoom. Enter finishes, Backspace removes the last point, Esc cancels.
-    </p>
-
-    <ol v-if="readout.segments.length" class="mt-2 max-h-24 space-y-0.5 overflow-y-auto text-xs text-eldra-text-soft" aria-label="Segment distances">
-      <li v-for="(label, index) in readout.segments" :key="index" class="flex justify-between gap-3">
-        <span>Segment {{ index + 1 }}</span>
-        <span>{{ label }}</span>
-      </li>
-    </ol>
-    <div v-if="readout.segments.length" class="mt-1.5 flex justify-between gap-3 text-sm font-semibold" aria-live="polite" data-measure-total>
-      <span>Total</span>
-      <span>{{ readout.total }}</span>
-    </div>
-
-    <p class="mt-2 text-xs text-eldra-text-faint">{{ scaleLine }}</p>
-
-    <div class="mt-3 flex flex-wrap gap-2">
-      <template v-if="phase !== 'finished'">
-        <button
-          type="button"
-          class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em] disabled:opacity-40"
-          :disabled="!canFinish"
-          data-measure-done
-          @click="emit('done')"
-        >
-          Done
-        </button>
-        <button
-          type="button"
-          class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em] disabled:opacity-40"
-          :disabled="pointCount === 0"
-          data-measure-undo
-          @click="emit('undo')"
-        >
-          Undo point
-        </button>
-        <button
-          type="button"
-          class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em]"
-          data-measure-cancel
-          @click="emit('cancel')"
-        >
-          Cancel
-        </button>
-      </template>
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.25em] text-eldra-accent-text">
+        <UIcon name="i-lucide-ruler" class="h-4 w-4" />
+        Measure
+        <span class="border border-eldra-accent/38 px-1.5 py-0.5 text-[0.6rem] tracking-[0.2em]" data-measure-active>On</span>
+      </div>
       <button
-        v-else
         type="button"
-        class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em]"
-        data-measure-clear
-        @click="emit('clear')"
+        class="eldra-map-control eldra-map-control-touch rounded-none px-2 py-1 text-xs font-semibold uppercase tracking-[0.2em]"
+        aria-label="Close Measure"
+        data-measure-close
+        @click="emit('close')"
       >
-        Clear
+        Close
       </button>
     </div>
-  </div>
+
+    <!-- Setting the scale -->
+    <div v-if="picking" class="mt-2 space-y-2">
+      <p data-scale-instruction>
+        {{ calibrationPhase === 'picking-a' ? 'Step 1 of 2: click a point on the map.' : 'Step 2 of 2: click a second point.' }}
+      </p>
+      <p class="text-xs text-eldra-text-faint">Choose two points whose real distance apart you know, such as both ends of a road.</p>
+      <p v-if="pickNotice" class="text-xs text-red-200" role="alert">{{ pickNotice }}</p>
+      <button type="button" class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em]" data-scale-cancel @click="emit('cancel-scale')">Cancel</button>
+    </div>
+
+    <form v-else-if="entering" class="mt-2 space-y-2" @submit.prevent="emit('save')">
+      <label class="block text-xs font-semibold" for="measure-scale-distance">Distance between these points</label>
+      <div class="flex gap-2">
+        <input
+          id="measure-scale-distance"
+          v-model="distanceText"
+          type="text"
+          inputmode="decimal"
+          autocomplete="off"
+          class="w-full flex-1 border border-eldra-accent/38 bg-eldra-panel px-2 py-1.5 text-sm text-eldra-text"
+          data-scale-distance
+          :disabled="saving"
+        >
+        <select v-model="unit" aria-label="Unit" class="border border-eldra-accent/38 bg-eldra-panel px-2 py-1.5 text-sm text-eldra-text" data-scale-unit :disabled="saving">
+          <option v-for="option in MAP_SCALE_UNITS" :key="option" :value="option">{{ MAP_SCALE_UNIT_LABELS[option] }}</option>
+        </select>
+      </div>
+      <p v-if="error" class="text-xs text-red-200" role="alert" data-scale-error>{{ error }}</p>
+      <div class="flex flex-wrap gap-2">
+        <button type="submit" class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em] disabled:opacity-40" :disabled="saving" data-scale-save>
+          {{ saving ? 'Saving…' : 'Save' }}
+        </button>
+        <button type="button" class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em]" :disabled="saving" data-scale-repick @click="emit('repick')">Pick again</button>
+        <button type="button" class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em]" :disabled="saving" data-scale-cancel @click="emit('cancel-scale')">Cancel</button>
+      </div>
+    </form>
+
+    <!-- Measuring -->
+    <div v-else-if="usable" class="mt-2 space-y-2">
+      <p data-measure-instruction>{{ rulerInstruction }}</p>
+      <p v-if="distance" class="text-lg font-semibold" aria-live="polite" data-measure-distance>{{ distance }}</p>
+      <p v-if="info" class="text-xs text-eldra-accent-text" role="status">{{ info }}</p>
+      <p v-if="status.state === 'ok'" class="text-xs text-eldra-text-faint" data-scale-status>
+        Scale set: this map is about {{ describeMapWidth(status.scale) }} wide.
+      </p>
+      <button v-if="canEdit" type="button" class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em]" data-scale-start @click="emit('start-scale')">Change scale</button>
+    </div>
+
+    <!-- No usable scale -->
+    <div v-else class="mt-2 space-y-2">
+      <template v-if="canEdit">
+        <p data-scale-status>Set a scale to measure distances.</p>
+        <p v-if="status.state === 'stale'" class="text-xs text-red-200" role="alert">{{ status.reason }}</p>
+        <p class="text-xs text-eldra-text-faint">Mark two points whose real distance apart you know, then tell us how far apart they are.</p>
+        <p v-if="info" class="text-xs text-eldra-accent-text" role="status">{{ info }}</p>
+        <button type="button" class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.2em]" data-scale-start @click="emit('start-scale')">Set scale</button>
+      </template>
+      <p v-else data-scale-status>The GM hasn't set this map's scale.</p>
+    </div>
+  </section>
 </template>

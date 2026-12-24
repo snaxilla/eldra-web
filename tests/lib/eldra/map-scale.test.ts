@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  calibrateScale, convertLength, describeScale, distanceBetween, formatLength, formatNumber, mapUnitsToReal,
+  calibrateScale, convertLength, describeMapWidth, distanceBetween, formatLength, formatNumber, mapUnitsToReal,
   parseDistanceInput, parseStoredScale, pathLength, resolveScaleStatus, segmentLengths, storedScaleFields,
   type MapScale
 } from '../../../app/lib/eldra/map-scale'
@@ -110,10 +110,12 @@ describe('stored shape and staleness', () => {
 
 describe('display', () => {
   const scale: MapScale = { metersPerUnit: 0.3048, displayUnit: 'ft', extentWidth: 1000, extentHeight: 1000 }
-  it('labels uncalibrated lengths as map units and never invents a real unit', () => {
-    expect(formatLength(840.4, null)).toBe('840 map units')
-    expect(formatLength(840, resolveScaleStatus(null, extent))).toBe('840 map units')
-    expect(formatLength(840, resolveScaleStatus(scale, { width: 2000, height: 2000 }))).toBe('840 map units')
+  it('shows nothing meaningless without a usable scale: no map units, pixels or invented real unit', () => {
+    for (const status of [null, resolveScaleStatus(null, extent), resolveScaleStatus(scale, { width: 2000, height: 2000 })]) {
+      const text = formatLength(840, status)
+      expect(text).toBe('—')
+      expect(text).not.toMatch(/unit|px|pixel|ft|km|mi|\bm\b/i)
+    }
   })
   it('uses the saved unit and rounds only for display', () => {
     expect(formatLength(1000, scale)).toBe('1,000 ft')
@@ -122,7 +124,8 @@ describe('display', () => {
     expect(formatNumber(0.012345)).toBe('0.012')
     expect(formatNumber(1234.5)).toBe('1,235')
     expect(formatNumber(Number.NaN)).toBe('—')
-    expect(describeScale({ ...scale, metersPerUnit: 0.3048 })).toBe('1 map unit = 1 ft')
+    expect(describeMapWidth({ ...scale, metersPerUnit: 0.3048 })).toBe('1,000 ft')
+    expect(describeMapWidth({ ...scale, metersPerUnit: 0.3048 })).not.toMatch(/map unit/i)
   })
   it('a changed scale changes displayed distance without changing the geometry', () => {
     const pts = [{ x: 0, y: 0 }, { x: 600, y: 800 }]

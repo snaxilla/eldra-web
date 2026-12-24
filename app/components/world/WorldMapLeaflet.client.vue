@@ -979,7 +979,7 @@ function renderMeasure() {
       keyboard: false,
       icon: L.divIcon({
         className: 'eldra-measure-icon',
-        html: `<span class="eldra-measure-dot ${calibrating ? 'eldra-measure-dot-calibration' : ''}">${calibrating ? (index === 0 ? 'A' : 'B') : index + 1}</span>`,
+        html: `<span class="eldra-measure-dot ${calibrating ? 'eldra-measure-dot-calibration' : ''}">${index === 0 ? 'A' : 'B'}</span>`,
         iconSize: [0, 0]
       })
     }).addTo(measureLayer)

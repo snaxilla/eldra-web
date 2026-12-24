@@ -1,105 +1,74 @@
 import { describe, expect, it } from 'vitest'
 import {
-  addMeasurePoint, buildMeasureRender, calibrationClick, cancelCalibration, cancelMeasure, canFinishMeasure, clearMeasure, finishMeasure,
-  idleCalibration, idleMeasure, isCalibrationPicking, isMeasureActive, measureKeyAction, measureReadout, repickCalibration,
-  startCalibration, startMeasure, undoMeasurePoint, type MeasureKeyContext, type MeasureState
+  addMeasurePoint, buildMeasureRender, calibrationClick, cancelCalibration, cancelMeasure,
+  idleCalibration, idleMeasure, isCalibrationPicking, isMeasureActive, measureReadout, repickCalibration,
+  startCalibration, startMeasure, type MeasureState
 } from '../../../app/lib/eldra/map-measure'
 import type { MapScale } from '../../../app/lib/eldra/map-scale'
 
 const P = (x: number, y: number) => ({ x, y })
 
-describe('ruler lifecycle', () => {
-  it('toolbar start waits for the first click; right-click start has the clicked point', () => {
+describe('two-point ruler', () => {
+  it('toolbar start waits for point A; right-click start has the clicked point as A', () => {
     expect(startMeasure(null)).toEqual({ phase: 'picking', points: [] })
     expect(startMeasure(P(5, 6))).toEqual({ phase: 'drafting', points: [P(5, 6)] })
   })
-  it('first click sets the start, further clicks add waypoints, Done finishes only with 2+ points', () => {
+  it('click A, click B finishes with exactly two points (no Done step, no waypoint accumulation)', () => {
     let s: MeasureState = startMeasure(null)
-    s = addMeasurePoint(s, P(0, 0)); expect(s.phase).toBe('drafting'); expect(canFinishMeasure(s)).toBe(false)
-    expect(finishMeasure(s)).toBe(s)
-    s = addMeasurePoint(s, P(3, 4)); s = addMeasurePoint(s, P(3, 10))
-    expect(s.points).toHaveLength(3)
-    s = finishMeasure(s); expect(s.phase).toBe('finished')
-    expect(isMeasureActive(s)).toBe(false)
+    s = addMeasurePoint(s, P(0, 0)); expect(s).toEqual({ phase: 'drafting', points: [P(0, 0)] })
+    s = addMeasurePoint(s, P(3, 4)); expect(s).toEqual({ phase: 'finished', points: [P(0, 0), P(3, 4)] })
   })
-  it('ignores duplicate clicks, non-finite points, and clicks once finished or idle', () => {
-    let s = startMeasure(P(10, 10))
-    expect(addMeasurePoint(s, P(10, 10.1)).points).toHaveLength(1)
-    expect(addMeasurePoint(s, P(Number.NaN, 1)).points).toHaveLength(1)
-    s = finishMeasure(addMeasurePoint(s, P(20, 20)))
-    expect(addMeasurePoint(s, P(99, 99))).toBe(s)
+  it('the next click after a finished measurement starts a fresh one', () => {
+    let s = addMeasurePoint(startMeasure(P(0, 0)), P(3, 4))
+    s = addMeasurePoint(s, P(10, 10)); expect(s).toEqual({ phase: 'drafting', points: [P(10, 10)] })
+    s = addMeasurePoint(s, P(10, 20)); expect(s).toEqual({ phase: 'finished', points: [P(10, 10), P(10, 20)] })
+  })
+  it('a finished or drafting ruler still counts as the tool being on (it owns the map clicks)', () => {
+    expect(isMeasureActive(startMeasure(null))).toBe(true)
+    expect(isMeasureActive(addMeasurePoint(startMeasure(P(0, 0)), P(3, 4)))).toBe(true)
+    expect(isMeasureActive(idleMeasure())).toBe(false)
+  })
+  it('ignores a duplicate click on A, non-finite points, and clicks while idle', () => {
+    const s = startMeasure(P(10, 10))
+    expect(addMeasurePoint(s, P(10, 10.1))).toBe(s)
+    expect(addMeasurePoint(s, P(Number.NaN, 1))).toBe(s)
     expect(addMeasurePoint(idleMeasure(), P(1, 1)).phase).toBe('idle')
   })
-  it('Backspace removes the last waypoint; removing the start returns to choosing a start', () => {
-    let s = addMeasurePoint(addMeasurePoint(startMeasure(P(0, 0)), P(5, 0)), P(5, 5))
-    s = undoMeasurePoint(s); expect(s.points).toEqual([P(0, 0), P(5, 0)])
-    s = undoMeasurePoint(undoMeasurePoint(s)); expect(s).toEqual({ phase: 'picking', points: [] })
-    expect(undoMeasurePoint(s)).toBe(s)
-    const done = finishMeasure(addMeasurePoint(startMeasure(P(0, 0)), P(5, 0)))
-    expect(undoMeasurePoint(done)).toBe(done)
-  })
-  it('Escape abandons a draft; a finished ruler needs an explicit Clear', () => {
-    const draft = addMeasurePoint(startMeasure(P(0, 0)), P(5, 0))
-    expect(cancelMeasure(draft)).toEqual(idleMeasure())
-    const done = finishMeasure(draft)
-    expect(cancelMeasure(done)).toBe(done)
-    expect(clearMeasure()).toEqual(idleMeasure())
-  })
-  it('starting again replaces an earlier ruler', () => {
-    expect(startMeasure(P(1, 1)).points).toEqual([P(1, 1)])
-  })
-})
-
-describe('keyboard', () => {
-  const ctx = (key: string, over: Partial<MeasureKeyContext> = {}): MeasureKeyContext => ({ key, typing: false, onControl: false, handled: false, ...over })
-  const drafting = addMeasurePoint(startMeasure(P(0, 0)), P(5, 0))
-  it('maps Enter/Backspace/Delete/Escape while the tool is active', () => {
-    expect(measureKeyAction(drafting, ctx('Enter'))).toBe('finish')
-    expect(measureKeyAction(drafting, ctx('Backspace'))).toBe('undo')
-    expect(measureKeyAction(drafting, ctx('Delete'))).toBe('undo')
-    expect(measureKeyAction(drafting, ctx('Escape'))).toBe('cancel')
-    expect(measureKeyAction(drafting, ctx('a'))).toBeNull()
-  })
-  it('never acts while typing, on a control that owns the key, or after a menu/dialog handled it', () => {
-    for (const key of ['Enter', 'Backspace', 'Delete', 'Escape']) {
-      expect(measureKeyAction(drafting, ctx(key, { typing: true }))).toBeNull()
-      expect(measureKeyAction(drafting, ctx(key, { handled: true }))).toBeNull()
-    }
-    expect(measureKeyAction(drafting, ctx('Enter', { onControl: true }))).toBeNull()
-  })
-  it('is inert when no ruler is being drawn, and Enter needs two points', () => {
-    expect(measureKeyAction(idleMeasure(), ctx('Escape'))).toBeNull()
-    expect(measureKeyAction(finishMeasure(drafting), ctx('Backspace'))).toBeNull()
-    expect(measureKeyAction(startMeasure(P(0, 0)), ctx('Enter'))).toBeNull()
-    expect(measureKeyAction(startMeasure(null), ctx('Backspace'))).toBeNull()
+  it('exiting clears the ruler completely', () => {
+    expect(cancelMeasure()).toEqual(idleMeasure())
   })
 })
 
 describe('readout', () => {
   const scale: MapScale = { metersPerUnit: 0.3048, displayUnit: 'ft', extentWidth: 100, extentHeight: 100 }
-  const pts = [P(0, 0), P(3, 4), P(3, 10)]
-  it('lists segment distances and their sum, in map units when uncalibrated', () => {
-    const r = measureReadout(pts, null)
-    expect(r.segments).toEqual(['5 map units', '6 map units']); expect(r.total).toBe('11 map units'); expect(r.totalLength).toBe(11)
-  })
   it('uses the saved scale and updates without moving points', () => {
-    expect(measureReadout(pts, scale).total).toBe('11 ft')
-    expect(measureReadout(pts, { ...scale, metersPerUnit: 0.6096 }).total).toBe('22 ft')
-    expect(pts[2]).toEqual(P(3, 10))
+    const pts = [P(0, 0), P(3, 4)]
+    expect(measureReadout(pts, scale).total).toBe('5 ft')
+    expect(measureReadout(pts, { ...scale, metersPerUnit: 0.6096 }).total).toBe('10 ft')
+    expect(pts[1]).toEqual(P(3, 4))
+  })
+  it('never shows map units or pixels: without a scale there is nothing to display', () => {
+    expect(measureReadout([P(0, 0), P(3, 4)], null).total).toBe('—')
+    expect(measureReadout([P(0, 0), P(3, 4)], { state: 'none' }).total).not.toMatch(/unit|px|pixel/i)
   })
 })
 
 describe('render model', () => {
-  it('drops a preview that sits on the last waypoint (no zero-length segment or label)', () => {
-    const m = buildMeasureRender('ruler', [P(0, 0)], P(0, 0.1), null)!
+  const scale: MapScale = { metersPerUnit: 0.3048, displayUnit: 'ft', extentWidth: 100, extentHeight: 100 }
+  it('drops a preview that sits on A (no zero-length line or label)', () => {
+    const m = buildMeasureRender('ruler', [P(0, 0)], P(0, 0.1), scale)!
     expect(m.preview).toBeNull(); expect(m.totalLabel).toBeNull(); expect(m.segmentLabels).toEqual([])
   })
-  it('labels the preview segment and the total, and copies points', () => {
+  it('labels the previewed or finished distance once, in real units, and copies points', () => {
     const pts = [P(0, 0)]
-    const m = buildMeasureRender('ruler', pts, P(3, 4), null)!
-    expect(m.segmentLabels).toEqual(['5 map units']); expect(m.totalLabel).toBe('5 map units')
+    const m = buildMeasureRender('ruler', pts, P(3, 4), scale)!
+    expect(m.totalLabel).toBe('5 ft'); expect(m.segmentLabels).toEqual([])
     pts[0]!.x = 99; expect(m.points[0]).toEqual(P(0, 0))
-    expect(buildMeasureRender('ruler', [], P(1, 1), null)).toBeNull()
+    expect(buildMeasureRender('ruler', [], P(1, 1), scale)).toBeNull()
+  })
+  it('a calibration pick shows no distance label (there is no real distance yet)', () => {
+    const m = buildMeasureRender('calibration', [P(0, 0)], P(300, 400), null)!
+    expect(m.totalLabel).toBeNull(); expect(m.segmentLabels).toEqual([])
   })
 })
 

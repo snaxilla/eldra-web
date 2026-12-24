@@ -19,6 +19,43 @@ adjudicator: no grid, snapping, movement budget, collision or pathfinding.
 - Code: `app/lib/eldra/map-scale.ts` (pure), `map-measure.ts` (state machines),
   `app/composables/useMapMeasure.ts`, `server/utils/map-scale.ts`.
 
+## The Measure tool (one tool, scale setup inside it)
+
+Toolbar **Measure** (Play and Build) or right-click empty map → **Measure** opens one
+compact panel. It shows the current scale, short instructions and a visible
+**Close**. There is no separate Scale entry.
+
+- **Scale set**: click A, move to preview the distance, click B to finish (the
+  distance stays), the next click starts a fresh measurement. Two taps on touch.
+  No waypoints, totals or Done step. Right-click → Measure starts A at the
+  clicked point.
+- **No scale**: "Set a scale to measure distances." with **Set scale** for map
+  editors; players see "The GM hasn't set this map's scale." and can simply
+  close the tool. Distances are only ever shown in real units; map units and
+  pixels are never displayed.
+- **Set / Change scale**: mark two points whose real distance is known, enter
+  "Distance between these points" (feet, metres, kilometres, miles), Save. The
+  guide clears and the same panel is ready to measure. Cancel keeps the saved scale.
+- **Exit**: Escape, Close, the toolbar toggle, any tool choice (Select, Move, a
+  placement tool), switching map or leaving the page. Each releases the tool
+  completely: nothing keeps intercepting map clicks.
+
+Click ownership: `useMapMeasure().measureMode` is true only while a point is
+really being picked (a calibration pick, or the ruler with a usable scale). Merely
+having the panel open with a message, or the distance form, never intercepts
+clicks.
+
+Regression note: the first version bound the renderer's select events as
+`@select-pin="unlessMeasuring(selectPin)"`. Vue compiles that to
+`$event => unlessMeasuring(selectPin)`: the guard was created on every click and
+never called, so pins, tokens, labels and roads could not be left-click selected
+(right-click menus still worked). Handlers are now bound by name
+(`guardedSelectPin`, …) and `tests/pages/world-map-select-handlers.test.ts`
+compiles the real template to prevent a repeat.
+
+Overlays are intentionally not left-clickable on the map (only the selected
+overlay under Move takes pointer events); they are selected from the Layers panel.
+
 ## Personal, not shared
 
 Rulers and unfinished calibrations live only in the viewer's browser. They are

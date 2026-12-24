@@ -239,20 +239,17 @@ export function formatNumber(value: number): string {
 
 const UNIT_SUFFIX: Record<MapScaleUnit, string> = { ft: 'ft', m: 'm', km: 'km', mi: 'mi' }
 
-// "1,250 ft" with a usable scale, otherwise "840 map units" -- never an
-// invented real unit.
+// "1,250 ft" with a usable scale. Without one there is nothing meaningful to
+// show ("—"): map units / raw pixels are never surfaced to the user, and a real
+// unit is never invented.
 export function formatLength(lengthMapUnits: number, status: ScaleStatus | MapScale | null | undefined): string {
   const scale = status && 'metersPerUnit' in status ? status : status?.state === 'ok' ? status.scale : null
-  if (!scale) return `${formatNumber(lengthMapUnits)} map units`
+  if (!scale) return '—'
   return `${formatNumber(mapUnitsToReal(lengthMapUnits, scale))} ${UNIT_SUFFIX[scale.displayUnit]}`
 }
 
-// "1 map unit = 0.2222 ft" (an exact, unrounded value is what is stored).
-export function describeScale(scale: MapScale): string {
-  const perUnit = mapUnitsToReal(1, scale)
-  const decimals = perUnit >= 10 ? 2 : perUnit >= 1 ? 3 : perUnit >= 0.01 ? 4 : 6
-  return `1 map unit = ${Number(perUnit.toFixed(decimals))} ${UNIT_SUFFIX[scale.displayUnit]}`
+// How wide the whole map is in real terms, e.g. "2,400 ft": a scale a person can sanity-check
+// without knowing what a "map unit" is.
+export function describeMapWidth(scale: MapScale): string {
+  return `${formatNumber(mapUnitsToReal(scale.extentWidth, scale))} ${UNIT_SUFFIX[scale.displayUnit]}`
 }
-
-export const SCALE_NOT_SET_LABEL = 'Map scale not set'
-export const SCALE_MODEL_NOTE = 'A flat map image is measured with one uniform planar scale: straight-line distance across the picture. It is not terrain, elevation or globe (geographic) distance.'

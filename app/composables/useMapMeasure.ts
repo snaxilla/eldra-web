@@ -1,14 +1,18 @@
-// The World Map's personal ruler and per-map scale calibration, as one
-// page-level composable. All geometry is canonical map coordinates (see
-// app/lib/eldra/map-scale.ts); nothing here is persisted except a saved SCALE,
-// which goes through PUT/DELETE /api/worlds/:id/maps/:mapId/scale. Ruler paths and
-// unfinished calibration picks are local component state: not stored, not
-// broadcast, not part of the scene, and gone when the page or the map goes.
-import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
+// The World Map's one Measure tool: a personal two-point ruler, with the map's
+// scale configured from inside the same tool. All geometry is canonical map
+// coordinates (see app/lib/eldra/map-scale.ts); nothing here is persisted except
+// a saved SCALE, which goes through PUT /api/worlds/:id/maps/:mapId/scale. The
+// ruler and any unfinished calibration are local component state: not stored,
+// not broadcast, not part of the scene, and gone when the tool closes, the map
+// changes or the page is left.
+//
+// `measureMode` is the ONLY thing that makes the map swallow plain clicks, and it
+// is true only while a point really is being picked. Closing the tool (Close,
+// Escape, another tool, another map, leaving the page) releases it completely.
+import { computed, onMounted, onScopeDispose, ref, watch, type Ref } from 'vue'
 import {
-  addMeasurePoint, buildMeasureRender, calibrationClick, cancelCalibration, cancelMeasure, canFinishMeasure,
-  clearMeasure, finishMeasure, idleCalibration, idleMeasure, isCalibrationPicking, isMeasureActive, measureKeyAction,
-  measureReadout, repickCalibration, startCalibration, startMeasure, undoMeasurePoint,
+  addMeasurePoint, buildMeasureRender, calibrationClick, cancelCalibration, idleCalibration, idleMeasure,
+  isCalibrationPicking, measureReadout, repickCalibration, startCalibration, startMeasure,
   type CalibrationState, type MeasureRenderModel, type MeasureState
 } from '~/lib/eldra/map-measure'
 import {
@@ -20,13 +24,13 @@ export type MapMeasureOptions = {
   worldId: Ref<string>
   scale: Ref<MapScale | null>
   extent: Ref<MapExtent | null>
-  // Build mode + a map-edit capability: may calibrate. The endpoint still decides.
+  // A map-edit capability: may set the scale. The endpoint still decides.
   canEditScale: Ref<boolean>
   reloadMaps: () => Promise<void>
-  // Called before a measuring tool starts, so the page can drop whatever else
-  // owns the map's clicks (a placement, a build tool, an open menu).
+  // Called before the tool opens, so the page can drop whatever else owns the
+  // map's clicks (a placement, a build tool, an open menu).
   prepare: () => void
-  // A menu/dialog is open and owns Escape/Enter.
+  // A menu/dialog is open and owns Escape.
   overlayOpen: () => boolean
 }
 
@@ -35,17 +39,9 @@ function errorMessage(error: unknown, fallback: string): string {
   return e?.data?.statusMessage || e?.data?.message || e?.statusMessage || e?.message || fallback
 }
 
-function isTypingElement(target: EventTarget | null): boolean {
-  const element = target as HTMLElement | null
-  return Boolean(element && typeof element.closest === 'function' && element.closest('input, textarea, select, [contenteditable="true"]'))
-}
-
-function isControlElement(target: EventTarget | null): boolean {
-  const element = target as HTMLElement | null
-  return Boolean(element && typeof element.closest === 'function' && element.closest('button, a[href], [role="button"], [role="menuitem"], summary'))
-}
-
 export function useMapMeasure(options: MapMeasureOptions) {
+  // The tool is open (its panel is showing).
+  const open = ref(false)
   const ruler = ref<MeasureState>(idleMeasure())
   const hover = ref<MapPoint | null>(null)
   const calibration = ref<CalibrationState>(idleCalibration())
@@ -53,6 +49,9 @@ export function useMapMeasure(options: MapMeasureOptions) {
   let calibrationMapId = ''
 
   const status = computed(() => resolveScaleStatus(options.scale.value, options.extent.value))
+  // Only a current scale measures. No scale, or a stale one (the image changed
+  // size), needs setting first: distances are never shown in anything but real units.
+  const hasUsableScale = computed(() => status.value.state === 'ok')
 
   // Calibration form.
   const distanceText = ref('')
@@ -61,20 +60,25 @@ export function useMapMeasure(options: MapMeasureOptions) {
   const error = ref('')
   const notice = ref('')
 
-  const rulerActive = computed(() => isMeasureActive(ruler.value))
   const calibrationPicking = computed(() => isCalibrationPicking(calibration.value))
   const calibrationOpen = computed(() => calibration.value.phase !== 'idle')
-  // A measuring tool owns plain map clicks while either is picking points.
-  const measureMode = computed(() => rulerActive.value || calibrationPicking.value)
+  // The map swallows plain clicks only while a point is really being picked:
+  // calibration picks, or the ruler with a usable scale. Not while the panel
+  // merely shows a message or the distance form.
+  const measureMode = computed(() => open.value && (calibrationPicking.value || (hasUsableScale.value && !calibrationOpen.value)))
 
-  const readout = computed(() => measureReadout(ruler.value.points, status.value))
-  const canFinish = computed(() => canFinishMeasure(ruler.value))
+  // "1,250 ft": the ruler's distance so far (the pointer preview included while drafting).
+  const distanceReadout = computed(() => {
+    if (!hasUsableScale.value || ruler.value.phase === 'idle' || ruler.value.phase === 'picking') return ''
+    const path = ruler.value.phase === 'drafting' && hover.value ? [...ruler.value.points, hover.value] : ruler.value.points
+    return path.length >= 2 ? measureReadout(path, status.value).total : ''
+  })
 
   const renderModel = computed<MeasureRenderModel | null>(() => {
+    if (!open.value) return null
     if (calibration.value.phase !== 'idle') {
       const { a, b, phase } = calibration.value
       const points = [a, b].filter((p): p is MapPoint => Boolean(p))
-      // Pick lengths are shown in map units: the scale being set does not exist yet.
       return buildMeasureRender('calibration', points, phase === 'picking-b' ? hover.value : null, null)
     }
     if (ruler.value.phase === 'idle') return null
@@ -82,32 +86,45 @@ export function useMapMeasure(options: MapMeasureOptions) {
     return buildMeasureRender('ruler', ruler.value.points, preview, status.value)
   })
 
-  // ---- ruler ----
-  function startRuler(point: MapPoint | null = null) {
+  // ---- open / close ----
+  // `point`: right-click -> Measure starts at the clicked coordinate (only when a
+  // scale exists; otherwise the panel opens at "Set a scale").
+  function openTool(point: MapPoint | null = null) {
     options.prepare()
     cancelScaleFlow()
     hover.value = null
-    ruler.value = startMeasure(point)
+    notice.value = ''
+    open.value = true
+    ruler.value = hasUsableScale.value ? startMeasure(point) : idleMeasure()
   }
+  // Releases everything: the map's clicks, the ruler, any half-made calibration.
+  function closeTool() {
+    open.value = false
+    ruler.value = idleMeasure()
+    hover.value = null
+    notice.value = ''
+    cancelScaleFlow()
+  }
+  function toggleTool() { if (open.value) closeTool(); else openTool(null) }
+
+  // ---- map input ----
   function addPoint(point: MapPoint) {
+    if (!open.value) return
     if (calibrationPicking.value) {
       calibration.value = calibrationClick(calibration.value, point)
       hover.value = null
       return
     }
     ruler.value = addMeasurePoint(ruler.value, point)
+    hover.value = null
   }
   function setHover(point: MapPoint | null) { hover.value = point }
-  function finishRuler() { ruler.value = finishMeasure(ruler.value); hover.value = null }
-  function undoPoint() { ruler.value = undoMeasurePoint(ruler.value) }
-  function cancelRuler() { ruler.value = cancelMeasure(ruler.value); hover.value = null }
-  function clearRuler() { ruler.value = clearMeasure(); hover.value = null }
 
-  // ---- scale calibration ----
+  // ---- scale setup (inside the tool) ----
   function startScaleFlow() {
-    if (!options.canEditScale.value) return
-    options.prepare()
-    clearRuler()
+    if (!open.value || !options.canEditScale.value) return
+    ruler.value = idleMeasure()
+    hover.value = null
     error.value = ''
     notice.value = ''
     calibrationMapId = options.mapId.value
@@ -116,11 +133,16 @@ export function useMapMeasure(options: MapMeasureOptions) {
     calibration.value = startCalibration()
   }
   function repick() { error.value = ''; calibration.value = repickCalibration(); hover.value = null }
+  // Drops the pick state and returns the panel to "ready to measure" (or to the
+  // "set a scale" offer when there is none). The saved scale is never touched.
   function cancelScaleFlow() {
+    const wasOpen = calibration.value.phase !== 'idle'
     calibration.value = cancelCalibration()
     calibrationMapId = ''
     error.value = ''
     saving.value = false
+    hover.value = null
+    if (wasOpen && open.value) ruler.value = hasUsableScale.value ? startMeasure(null) : idleMeasure()
   }
 
   const separation = computed(() => {
@@ -135,11 +157,11 @@ export function useMapMeasure(options: MapMeasureOptions) {
     if (picks.phase !== 'entering' || !picks.a || !picks.b) return
     if (!options.canEditScale.value || calibrationMapId !== options.mapId.value) {
       cancelScaleFlow()
-      notice.value = 'The map changed. Start the calibration again.'
+      notice.value = 'The map changed. Start again.'
       return
     }
     const distance = parseDistanceInput(distanceText.value)
-    if (distance === null) { error.value = 'Enter the real distance as a number greater than zero.'; return }
+    if (distance === null) { error.value = 'Enter the distance as a number greater than zero.'; return }
     const check = calibrateScale({ pointA: picks.a, pointB: picks.b, distance, unit: unit.value, extent: options.extent.value })
     if (!check.ok) { error.value = check.reason; return }
 
@@ -155,9 +177,10 @@ export function useMapMeasure(options: MapMeasureOptions) {
         }
       })
       await options.reloadMaps()
-      if (mapId === options.mapId.value) {
+      if (mapId === options.mapId.value && open.value) {
+        // Guide cleared; the same panel is ready to measure with the new scale.
         cancelScaleFlow()
-        notice.value = 'Map scale saved.'
+        notice.value = 'Scale saved.'
       }
     } catch (e) {
       // The previous scale is untouched on the server and in `options.scale`.
@@ -168,70 +191,36 @@ export function useMapMeasure(options: MapMeasureOptions) {
     }
   }
 
-  async function clearScale() {
-    if (saving.value || !options.canEditScale.value || !options.scale.value) return
-    const mapId = options.mapId.value
-    saving.value = true
-    error.value = ''
-    try {
-      await $fetch(`/api/worlds/${options.worldId.value}/maps/${mapId}/scale`, {
-        method: 'DELETE',
-        body: { expected: options.scale.value.metersPerUnit }
-      })
-      await options.reloadMaps()
-      notice.value = 'Map scale cleared.'
-    } catch (e) {
-      error.value = errorMessage(e, 'Could not clear the scale.')
-      if ((e as { statusCode?: number })?.statusCode === 409 || (e as { status?: number })?.status === 409) await options.reloadMaps()
-    } finally {
-      saving.value = false
-    }
-  }
-
-  // Everything personal goes away together: used when another tool takes over,
-  // the map changes, or the page is left.
-  function cancelAll() {
-    ruler.value = idleMeasure()
-    hover.value = null
-    cancelScaleFlow()
-  }
-
-  // ---- keyboard ----
+  // ---- keyboard: Escape exits the tool completely ----
   function onKeydown(event: KeyboardEvent) {
-    const typing = isTypingElement(event.target)
-    if (calibrationOpen.value && event.key === 'Escape' && !typing && !event.defaultPrevented && !options.overlayOpen()) {
-      event.preventDefault()
-      cancelScaleFlow()
-      return
-    }
-    const action = measureKeyAction(ruler.value, {
-      key: event.key,
-      typing,
-      onControl: isControlElement(event.target),
-      handled: event.defaultPrevented || options.overlayOpen()
-    })
-    if (!action) return
+    if (!open.value || event.key !== 'Escape' || event.defaultPrevented || options.overlayOpen()) return
     event.preventDefault()
-    if (action === 'finish') finishRuler()
-    else if (action === 'undo') undoPoint()
-    else cancelRuler()
+    closeTool()
   }
 
   onMounted(() => document.addEventListener('keydown', onKeydown))
-  onBeforeUnmount(() => {
-    document.removeEventListener('keydown', onKeydown)
-    cancelAll()
+  // onScopeDispose: runs when the page unmounts (a component's scope ends with it).
+  onScopeDispose(() => {
+    if (typeof document !== 'undefined') document.removeEventListener('keydown', onKeydown)
+    closeTool()
   })
 
-  // Another map: the personal ruler and any half-made calibration do not follow.
-  watch(options.mapId, () => { cancelAll(); notice.value = '' })
+  // Another map: the tool, its ruler and any half-made calibration do not follow.
+  watch(options.mapId, () => closeTool())
   watch(options.canEditScale, (can) => { if (!can) cancelScaleFlow() })
+  // A scale appearing (saved here, or by an editor elsewhere) makes the open panel
+  // ready to measure; one disappearing or going stale takes the ruler away.
+  watch(hasUsableScale, (usable) => {
+    if (!open.value || calibrationOpen.value) return
+    ruler.value = usable ? startMeasure(null) : idleMeasure()
+  })
 
   return {
-    ruler, hover, calibration, status, readout, renderModel,
-    measureMode, rulerActive, calibrationPicking, calibrationOpen, canFinish,
+    open, ruler, hover, calibration, status, renderModel,
+    measureMode, hasUsableScale, calibrationPicking, calibrationOpen,
+    distanceReadout,
     distanceText, unit, saving, error, notice, separation,
-    startRuler, addPoint, setHover, finishRuler, undoPoint, cancelRuler, clearRuler,
-    startScaleFlow, repick, cancelScaleFlow, saveScale, clearScale, cancelAll
+    openTool, closeTool, toggleTool, addPoint, setHover,
+    startScaleFlow, repick, cancelScaleFlow, saveScale
   }
 }

@@ -36,7 +36,6 @@ export type MapMenuActionId =
   | 'locate'
   | 'place-portrait'
   | 'measure'
-  | 'set-scale'
 
 export type MapMenuAction = {
   id: MapMenuActionId
@@ -62,10 +61,8 @@ export type MapMenuFacts = {
   locatableCharacters: number
   // A Road draft is in progress.
   roadDrafting: boolean
-  // May change the saved map scale (the same capability as other Map edits).
-  // Offering is a convenience; the scale endpoint authorizes the write.
-  canEditScale?: boolean
-  // A personal ruler is already being drawn.
+  // The Measure tool is already open with a usable scale, so a right-click
+  // restarts the ruler from the clicked point.
   measuring?: boolean
   // For a token target.
   token?: { canMove: boolean, canManage: boolean, visibility?: 'world' | 'private', hasSheet: boolean, hasArticle: boolean, hasStatBlock?: boolean, hasCharacterSheet?: boolean }
@@ -132,12 +129,10 @@ export function isPlacementTool(tool: string | null | undefined): tool is MapBui
 }
 
 // Measure is a personal, informational ruler: available to everyone who can see
-// the map, in Play and Build. Set Map Scale… changes shared configuration, so it
-// is offered to map editors while authoring only.
+// the map, in Play and Build. Setting the scale lives INSIDE the Measure tool, so
+// there is no separate menu entry for it.
 function measureActions(facts: MapMenuFacts): MapMenuAction[] {
-  const actions: MapMenuAction[] = [{ id: 'measure', label: facts.measuring ? 'Measure from here' : 'Measure' }]
-  if (facts.mode === 'build' && facts.canEditScale) actions.push({ id: 'set-scale', label: 'Set Map Scale…' })
-  return actions
+  return [{ id: 'measure', label: facts.measuring ? 'Measure from here' : 'Measure' }]
 }
 
 function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {

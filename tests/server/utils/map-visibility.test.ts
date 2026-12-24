@@ -26,6 +26,7 @@ import {
   classifyMapOwnedAsset,
   isLayerReadable,
   isPinReadable,
+  requireMapEditWriteAccess,
   requireMapReadAccess,
   requireMapVisibilityWriteAccess,
   type MapVisibilityInfo
@@ -313,6 +314,37 @@ describe('requireMapVisibilityWriteAccess', () => {
   it('Owner/GM can write visibility on a map that is already hidden', async () => {
     mockMapRow({ id: 'map-1', world: WORLD_ID, visibility: 'private' })
     await expect(requireMapVisibilityWriteAccess(gm, WORLD_ID, 'map-1')).resolves.toMatchObject({ visibility: 'private' })
+  })
+})
+
+describe('requireMapEditWriteAccess (map configuration, e.g. scale)', () => {
+  const mapEditor = principal('acct-gm2', { [WORLD_ID]: ['world.read', 'world.map.edit'] })
+  const mockRow = (row: Record<string, unknown> | null) => directusServiceRequestMock.mockResolvedValue({ data: row ? [row] : [] })
+
+  it('rejects an unauthenticated caller and a Player before any lookup', async () => {
+    directusServiceRequestMock.mockReset()
+    await expect(requireMapEditWriteAccess(null, WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 401 })
+    await expect(requireMapEditWriteAccess(player, WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 403 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  it('follows the existing map-edit policy: a Worldbuilder (world.map.edit) is allowed, even on a hidden map', async () => {
+    mockRow({ id: 'map-1', world: WORLD_ID, visibility: 'private' })
+    await expect(requireMapEditWriteAccess(worldbuilder, WORLD_ID, 'map-1')).resolves.toMatchObject({ id: 'map-1', worldId: WORLD_ID })
+    await expect(requireMapEditWriteAccess(mapEditor, WORLD_ID, 'map-1')).resolves.toMatchObject({ id: 'map-1' })
+  })
+
+  it('a nonmember of the World is refused before any lookup', async () => {
+    directusServiceRequestMock.mockReset()
+    await expect(requireMapEditWriteAccess(mapEditor, OTHER_WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 403 })
+    expect(directusServiceRequestMock).not.toHaveBeenCalled()
+  })
+
+  it('a missing map, or a map of another World, is 404', async () => {
+    mockRow(null)
+    await expect(requireMapEditWriteAccess(mapEditor, WORLD_ID, 'missing')).rejects.toMatchObject({ statusCode: 404 })
+    mockRow({ id: 'map-1', world: OTHER_WORLD_ID })
+    await expect(requireMapEditWriteAccess(mapEditor, WORLD_ID, 'map-1')).rejects.toMatchObject({ statusCode: 404 })
   })
 })
 

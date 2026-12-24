@@ -1,5 +1,6 @@
 import { requireCapability } from '../../../utils/authorization'
 import { mayReadRecord } from '../../../utils/record-visibility'
+import { parseStoredScale } from '../../../../app/lib/eldra/map-scale'
 
 function baseUrl() {
   return (process.env.DIRECTUS_URL || process.env.NUXT_PUBLIC_DIRECTUS_URL || '').replace(/\/$/, '')
@@ -87,6 +88,10 @@ export default defineEventHandler(async (event) => {
   params.append('fields[]', 'tile_error')
   params.append('fields[]', 'visibility')
   params.append('fields[]', 'pin_default_visibility')
+  params.append('fields[]', 'scale_meters_per_unit')
+  params.append('fields[]', 'scale_display_unit')
+  params.append('fields[]', 'scale_extent_width')
+  params.append('fields[]', 'scale_extent_height')
   params.set('sort', 'title')
 
   const res = await dxFetch(`/items/maps?${params.toString()}`)
@@ -140,7 +145,12 @@ export default defineEventHandler(async (event) => {
       // field), so the client's "default pins to GM Only" control can
       // reflect the current setting the same way `visibility` above
       // does for the whole map.
-      pinDefaultVisibility: row?.pin_default_visibility ?? null
+      pinDefaultVisibility: row?.pin_default_visibility ?? null,
+      // Per-map scale (app/lib/eldra/map-scale.ts): shared map configuration,
+      // delivered only inside this already visibility-filtered list -- there
+      // is deliberately no separate scale read endpoint to bypass that filter.
+      // null = "Map scale not set" (every map that predates the feature).
+      scale: parseStoredScale(row)
     }
   })
 })

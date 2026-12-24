@@ -35,6 +35,8 @@ export type MapMenuActionId =
   | 'remove-token'
   | 'locate'
   | 'place-portrait'
+  | 'measure'
+  | 'set-scale'
 
 export type MapMenuAction = {
   id: MapMenuActionId
@@ -60,6 +62,11 @@ export type MapMenuFacts = {
   locatableCharacters: number
   // A Road draft is in progress.
   roadDrafting: boolean
+  // May change the saved map scale (the same capability as other Map edits).
+  // Offering is a convenience; the scale endpoint authorizes the write.
+  canEditScale?: boolean
+  // A personal ruler is already being drawn.
+  measuring?: boolean
   // For a token target.
   token?: { canMove: boolean, canManage: boolean, visibility?: 'world' | 'private', hasSheet: boolean, hasArticle: boolean, hasStatBlock?: boolean, hasCharacterSheet?: boolean }
   // For a portrait target.
@@ -124,8 +131,17 @@ export function isPlacementTool(tool: string | null | undefined): tool is MapBui
   return tool === 'pin' || tool === 'text' || tool === 'image-overlay' || tool === 'road'
 }
 
+// Measure is a personal, informational ruler: available to everyone who can see
+// the map, in Play and Build. Set Map Scale… changes shared configuration, so it
+// is offered to map editors while authoring only.
+function measureActions(facts: MapMenuFacts): MapMenuAction[] {
+  const actions: MapMenuAction[] = [{ id: 'measure', label: facts.measuring ? 'Measure from here' : 'Measure' }]
+  if (facts.mode === 'build' && facts.canEditScale) actions.push({ id: 'set-scale', label: 'Set Map Scale…' })
+  return actions
+}
+
 function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
-  if (facts.mode === 'build') return mapCreationActions(facts, 'point')
+  if (facts.mode === 'build') return [...mapCreationActions(facts, 'point'), ...measureActions(facts)]
 
   const actions: MapMenuAction[] = []
   if (facts.isManager) actions.push({ id: 'add-combatant', label: 'Add Combatant…' })
@@ -143,6 +159,7 @@ function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
     picker: true,
     ...(facts.locatableCharacters > 0 ? {} : { disabledReason: facts.needsPartyChoice ? 'Choose a Party first' : 'No one is placed on this map' })
   })
+  actions.push(...measureActions(facts))
   return actions
 }
 

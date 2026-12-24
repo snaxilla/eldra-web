@@ -209,6 +209,32 @@ export async function requireMapSceneWriteAccess(
   return info
 }
 
+// Map CONFIGURATION writes (per-map scale calibration). Same capability every
+// other Map write already requires (`world.map.edit` -- upload, set-parent,
+// set-default; Owner/GM and Worldbuilder hold it, Players do not) plus the
+// missing world-ownership check: a map id from another World is a 404, never a
+// write. No visibility/read check is layered on top, the same posture as
+// requireMapSceneWriteAccess (editing a map is not gated by who can currently
+// read it).
+export async function requireMapEditWriteAccess(
+  principal: Principal | null,
+  worldId: string | number,
+  mapId: string
+): Promise<MapVisibilityInfo> {
+  if (!principal) {
+    throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
+  }
+
+  requireCapability(principal, 'world.map.edit', { kind: 'world', worldId: String(worldId) })
+
+  const info = await loadMapVisibilityInfo(mapId)
+  if (!info || info.worldId !== String(worldId)) {
+    throw createError({ statusCode: 404, statusMessage: MAP_NOT_FOUND })
+  }
+
+  return info
+}
+
 // A specific layer's effective visibility is its own override if one is
 // set for `layerId`, otherwise it inherits the map's own visibility --
 // so a map with no overrides at all (every existing map, today) has

@@ -28,16 +28,40 @@ const map = { kind: 'map', x: 10, y: 20 } as const
 
 describe('empty map menu', () => {
   it('Owner/GM in Play: add a combatant, place, locate; no Build actions', () => {
-    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player'])
+    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player', 'measure'])
   })
 
   it('a Player never gets enemy placement or Build actions', () => {
     const actions = ids(mapMenuActions(map, facts()))
-    expect(actions).toEqual(['place-character', 'locate-player'])
+    expect(actions).toEqual(['place-character', 'locate-player', 'measure'])
   })
 
-  it('Build mode offers the four authoring actions and nothing else', () => {
-    expect(ids(mapMenuActions(map, facts({ mode: 'build', isManager: true })))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road'])
+  it('Build mode offers the four authoring actions plus the personal ruler', () => {
+    expect(ids(mapMenuActions(map, facts({ mode: 'build', isManager: true })))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'measure'])
+  })
+
+  it('Measure is offered in Play and Build to every viewer (a personal ruler, not an edit)', () => {
+    for (const mode of ['play', 'build'] as const) expect(ids(mapMenuActions(map, facts({ mode })))).toContain('measure')
+  })
+
+  it('Set Map Scale… is offered only to map editors, and only while authoring', () => {
+    expect(ids(mapMenuActions(map, facts({ mode: 'build', canEditScale: true })))).toContain('set-scale')
+    expect(ids(mapMenuActions(map, facts({ mode: 'build', canEditScale: false })))).not.toContain('set-scale')
+    expect(ids(mapMenuActions(map, facts({ mode: 'build' })))).not.toContain('set-scale')
+    expect(ids(mapMenuActions(map, facts({ mode: 'play', canEditScale: true })))).not.toContain('set-scale')
+  })
+
+  it('names Measure truthfully while a ruler is already being drawn', () => {
+    const label = (measuring: boolean) => mapMenuActions(map, facts({ measuring })).find(a => a.id === 'measure')!.label
+    expect(label(false)).toBe('Measure')
+    expect(label(true)).toBe('Measure from here')
+  })
+
+  it('object menus never offer Measure or Set Map Scale', () => {
+    const pin = { kind: 'pin', id: 'p', name: 'Well' } as const
+    for (const mode of ['play', 'build'] as const) {
+      expect(ids(mapMenuActions(pin, facts({ mode, canEditScale: true })))).not.toContain('measure')
+    }
   })
 
   it('names the road action truthfully while a draft is in progress', () => {
@@ -48,7 +72,7 @@ describe('empty map menu', () => {
 
   it('explains an unavailable picker rather than hiding it', () => {
     const actions = mapMenuActions(map, facts({ placeableCharacters: 0, locatableCharacters: 0, needsPartyChoice: true }))
-    expect(actions.map(a => a.disabledReason)).toEqual(['Choose a Party first', 'Choose a Party first'])
+    expect(actions.map(a => a.disabledReason)).toEqual(['Choose a Party first', 'Choose a Party first', undefined])
     const none = mapMenuActions(map, facts({ locatableCharacters: 0 })).find(a => a.id === 'locate-player')!
     expect(none.disabledReason).toBe('No one is placed on this map')
   })
@@ -184,7 +208,7 @@ describe('creation actions shared by right-click and toolbar Add…', () => {
   it('lists exactly the same actions, in the same order, for both entry points', () => {
     const menu = mapMenuActions(map, build(), 'point')
     const toolbar = mapMenuActions(map, build(), 'toolbar')
-    expect(ids(toolbar)).toEqual(ids(menu))
+    expect(ids(toolbar)).toEqual(ids(menu).filter(id => id !== 'measure'))
     expect(ids(toolbar)).toEqual(['add-pin', 'add-label', 'add-overlay', 'road'])
   })
 

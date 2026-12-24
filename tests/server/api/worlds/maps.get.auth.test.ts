@@ -68,3 +68,21 @@ describe('GET /api/worlds/:id/maps -- authorization boundary', () => {
     expect(fetchMock).toHaveBeenCalled()
   })
 })
+
+describe('GET /api/worlds/:id/maps -- scale exposure', () => {
+  it('delivers a saved scale inside the (already visibility-filtered) list, and null where none was ever set', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      text: async () => JSON.stringify({ data: [
+        { id: 'a', title: 'A', visibility: null, scale_meters_per_unit: 0.3048, scale_display_unit: 'ft', scale_extent_width: 100, scale_extent_height: 80 },
+        { id: 'b', title: 'B', visibility: null },
+        { id: 'hidden', title: 'H', visibility: 'private', scale_meters_per_unit: 5, scale_display_unit: 'm', scale_extent_width: 1, scale_extent_height: 1 }
+      ] })
+    })
+    const result = await handler(event(principal({ [WORLD_ID]: ['world.read'] }))) as any[]
+    expect(result.map((m) => m.id)).toEqual(['a', 'b'])
+    expect(result[0].scale).toEqual({ metersPerUnit: 0.3048, displayUnit: 'ft', extentWidth: 100, extentHeight: 80 })
+    expect(result[1].scale).toBeNull()
+    expect(JSON.stringify(result)).not.toContain('"hidden"')
+  })
+})

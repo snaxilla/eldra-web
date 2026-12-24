@@ -32,6 +32,10 @@ import {
 // after definePageMeta" debt count (the import/first lint findings this
 // would otherwise introduce).
 import MapLabelEditor from '~/components/world/map/MapLabelEditor.vue'
+// Map scale + measure tool -- same reasoning as the header comments above.
+import MapMeasureHud from '~/components/world/map/MapMeasureHud.vue'
+import MapScalePanel from '~/components/world/map/MapScalePanel.vue'
+import type { MapScale } from '~/lib/eldra/map-scale'
 import {
   MAP_LABEL_STYLE_DEFAULTS,
   normalizeMapLabelStyle,
@@ -166,6 +170,8 @@ function normalizeMap(row: any) {
     // (overlay/road) visibility toggle can show each object's EFFECTIVE
     // visibility (its own override, else this) without a second fetch.
     visibility: row?.visibility ?? null,
+    // Per-map scale (null = "Map scale not set"); see app/lib/eldra/map-scale.ts.
+    scale: row?.scale ?? null,
   }
 }
 
@@ -2056,6 +2062,45 @@ function onRailMenu(payload: { entityId: string; clientX: number; clientY: numbe
 
 const menuLocatableMembers = computed(() => mapTokens.rail.value.members.filter((member) => placedCharacterIds.value.includes(member.entityId)))
 
+// Personal ruler + per-map scale calibration (app/composables/useMapMeasure.ts).
+// Local to this viewer: nothing it draws is saved, broadcast or part of the scene.
+const canEditScale = computed(() => mode.value === 'build' && canEditWorldMaps(world.value?.capabilities))
+const showScalePanel = ref(false)
+
+// Whatever else owns the map's clicks lets go before a measuring tool starts.
+function prepareMeasureTool() {
+  placing.value = null
+  closeContextMenu()
+  closeOverlapChooser()
+  if (mode.value === 'build' && activeBuildTool.value !== 'select') setActiveBuildTool('select')
+}
+
+const measure = reactive(useMapMeasure({
+  mapId: currentMapId,
+  worldId,
+  scale: computed(() => (activeMap.value?.scale as MapScale | null) ?? null),
+  extent: mapExtent,
+  canEditScale,
+  reloadMaps: loadMaps,
+  prepare: prepareMeasureTool,
+  overlayOpen: () => Boolean(contextMenu.value) || Boolean(document.querySelector('[role="dialog"][data-state="open"], [aria-modal="true"]:not([aria-label="World navigation"])'))
+}))
+
+// Another tool taking over the map ends the measuring tool.
+watch(activeBuildTool, (tool) => { if (tool !== 'select' && measure.measureMode) measure.cancelAll() })
+watch(placing, (source) => { if (source && measure.measureMode) measure.cancelAll() })
+watch(canEditScale, (can) => { if (!can) showScalePanel.value = false })
+
+// Measuring owns the map's clicks, so object selection from the keyboard is ignored meanwhile.
+function unlessMeasuring<A extends unknown[]>(fn: (...args: A) => void) {
+  return (...args: A) => { if (!measure.measureMode) fn(...args) }
+}
+
+function startScaleCalibration() {
+  showScalePanel.value = true
+  measure.startScaleFlow()
+}
+
 const menuFacts = computed<MapMenuFacts>(() => {
   const rail = mapTokens.rail.value
   const menu = contextMenu.value
@@ -2066,6 +2111,8 @@ const menuFacts = computed<MapMenuFacts>(() => {
     needsPartyChoice: rail.contexts.length > 1 && !rail.selectedKey,
     locatableCharacters: menuLocatableMembers.value.length,
     roadDrafting: roadDraftVertices.value.length > 0,
+    canEditScale: canEditScale.value,
+    measuring: measure.rulerActive,
   }
   if (menu?.target.kind === 'token') {
     const id = menu.target.id
@@ -2197,6 +2244,12 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
     case 'locate-player':
     case 'locate':
       void locateCharacter(id === 'locate' && 'id' in target ? target.id : itemId)
+      return
+    case 'measure':
+      measure.startRuler(point)
+      return
+    case 'set-scale':
+      startScaleCalibration()
       return
     case 'add-pin':
     case 'add-label':
@@ -3475,6 +3528,38 @@ watch(pendingSearchSelection, async (selection) => {
       @cancel="cancelActiveTool"
     />
 
+    <MapMeasureHud
+      v-if="mapImageUrl && !measure.calibrationOpen"
+      :phase="measure.ruler.phase"
+      :readout="measure.readout"
+      :point-count="measure.ruler.points.length"
+      :can-finish="measure.canFinish"
+      :status="measure.status"
+      @done="measure.finishRuler"
+      @undo="measure.undoPoint"
+      @cancel="measure.cancelRuler"
+      @clear="measure.clearRuler"
+    />
+
+    <MapScalePanel
+      v-if="mapImageUrl && canEditScale && (showScalePanel || measure.calibrationOpen)"
+      v-model:distance-text="measure.distanceText"
+      v-model:unit="measure.unit"
+      :status="measure.status"
+      :phase="measure.calibration.phase"
+      :pick-notice="measure.calibration.notice"
+      :separation="measure.separation"
+      :saving="measure.saving"
+      :error="measure.error"
+      :info="measure.notice"
+      @start="measure.startScaleFlow"
+      @cancel="measure.cancelScaleFlow"
+      @repick="measure.repick"
+      @save="measure.saveScale"
+      @clear="measure.clearScale"
+      @close="() => { measure.cancelScaleFlow(); showScalePanel = false }"
+    />
+
     <div
       v-if="roadSaveError"
       class="pointer-events-none absolute right-4 top-24 z-20 max-w-xs rounded-none border border-red-500/30 bg-[rgba(20,17,12,0.9)] px-4 py-2.5 text-xs text-red-200 backdrop-blur"
@@ -3502,17 +3587,21 @@ watch(pendingSearchSelection, async (selection) => {
         :selected-overlay-id="selectedOverlayId"
         :selected-token-id="selectedTokenId || null"
         :editing-road-style="editingRoadStylePreview"
-        :build-mode="Boolean(placing) || (mode === 'build' && (activeBuildTool === 'pin' || activeBuildTool === 'road' || activeBuildTool === 'text'))"
-        :road-mode="mode === 'build' && activeBuildTool === 'road'"
-        :move-mode="mode === 'build' && activeBuildTool === 'move'"
+        :build-mode="!measure.measureMode && (Boolean(placing) || (mode === 'build' && (activeBuildTool === 'pin' || activeBuildTool === 'road' || activeBuildTool === 'text')))"
+        :road-mode="!measure.measureMode && mode === 'build' && activeBuildTool === 'road'"
+        :move-mode="!measure.measureMode && mode === 'build' && activeBuildTool === 'move'"
+        :measure-mode="measure.measureMode"
+        :measure="measure.renderModel"
         :label-interactive="mode === 'build'"
         :viewport-insets="mapViewportInsets"
         :focus-request="focusRequest"
-        @select-pin="selectPin"
-        @select-road="selectRoad"
-        @select-label="selectLabel"
-        @select-overlay="selectOverlay"
-        @select-token="selectToken"
+        @select-pin="unlessMeasuring(selectPin)"
+        @select-road="unlessMeasuring(selectRoad)"
+        @select-label="unlessMeasuring(selectLabel)"
+        @select-overlay="unlessMeasuring(selectOverlay)"
+        @select-token="unlessMeasuring(selectToken)"
+        @measure-point="measure.addPoint"
+        @measure-hover="measure.setHover"
         @map-extent="(extent) => (mapExtent = extent)"
         @map-click="onMapClick"
         @map-double-click="onMapDoubleClick"
@@ -3612,6 +3701,21 @@ watch(pendingSearchSelection, async (selection) => {
       </button>
 
       <button
+        v-if="mapImageUrl"
+        type="button"
+        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        :aria-pressed="measure.rulerActive"
+        data-map-measure-button
+        @click="measure.rulerActive ? measure.cancelRuler() : measure.startRuler(null)"
+      >
+        <UIcon
+          name="i-lucide-ruler"
+          class="eldra-map-control-icon h-4 w-4"
+        />
+        <span>Measure</span>
+      </button>
+
+      <button
         v-if="mode !== 'build'"
         type="button"
         class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
@@ -3675,6 +3779,21 @@ watch(pendingSearchSelection, async (selection) => {
           class="eldra-map-control-icon h-4 w-4"
         />
         <span>Add…</span>
+      </button>
+
+      <button
+        v-if="canEditScale"
+        type="button"
+        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
+        :aria-pressed="showScalePanel"
+        data-map-scale-button
+        @click="showScalePanel = !showScalePanel"
+      >
+        <UIcon
+          name="i-lucide-scaling"
+          class="eldra-map-control-icon h-4 w-4"
+        />
+        <span>Scale</span>
       </button>
     </div>
 

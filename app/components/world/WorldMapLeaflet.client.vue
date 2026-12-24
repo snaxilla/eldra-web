@@ -14,6 +14,7 @@ import {
 import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
 import type { MapPinArtworkAdjustment } from '~/lib/eldra/map-pin-styles'
+import type { MeasureRenderModel } from '~/lib/eldra/map-measure'
 import { overlayRectFromGeometry, translateOverlayRect, type MapExtent, type OverlayRect } from '~/lib/eldra/image-overlay'
 import { makeLabelHtml, nativeResolutionZoomFor, resolveLabelScaleFactor } from './mapLabelRender'
 import {
@@ -305,6 +306,14 @@ const props = defineProps<{
   // clicking the already-selected row refocuses it. View-only: never
   // alters selection, scene data or coordinates.
   focusRequest?: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number; highlight?: boolean } | null
+  // Personal ruler / scale calibration. `measureMode` means a measuring tool
+  // owns the map's clicks: a plain click or tap reports a point (a drag still
+  // pans, the wheel/pinch still zooms) and nothing underneath -- pin, token,
+  // road, overlay -- receives it. `measure` is what to draw: canonical points
+  // and ready-made labels, converted to the screen here with this renderer's
+  // own coordinate functions. Never persisted, never part of the scene.
+  measureMode?: boolean
+  measure?: MeasureRenderModel | null
 }>()
 
 // Named-tuple defineEmits syntax (this repo's own established convention --
@@ -333,6 +342,10 @@ const emit = defineEmits<{
   // The map's own extent in pin/object coordinate space (tiled: original
   // pixel size; untiled: image size). Overlays are authored in this space.
   'map-extent': [extent: { width: number; height: number }]
+  // measureMode only: a click/tap at this canonical map coordinate, and the
+  // pointer's current coordinate (null when it leaves the map).
+  'measure-point': [point: { x: number; y: number }]
+  'measure-hover': [point: { x: number; y: number } | null]
   'map-click': [coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }]
   'map-double-click': [coords: { x: number; y: number; nodeRef?: string | null; junctionRef?: RoadJunctionRef | null }]
   // Universal Move tool -- fired once, on pointerup, only when the pointer
@@ -836,7 +849,22 @@ async function ensureMap() {
 
   L.control.zoom({ position: 'bottomleft' }).addTo(map)
 
+  // The ruler draws above every marker but never takes a pointer event.
+  map.createPane('eldraMeasure')
+  const measurePane = map.getPane('eldraMeasure')
+  if (measurePane) {
+    measurePane.style.zIndex = '640'
+    measurePane.style.pointerEvents = 'none'
+  }
+  map.on('mouseout', () => {
+    if (props.measureMode) emit('measure-hover', null)
+  })
+
   map.on('click', (e: any) => {
+    if (props.measureMode) {
+      emit('measure-point', coordsFromLatLng(e.latlng))
+      return
+    }
     if (!props.buildMode) return
     const snapTarget = props.roadMode ? findNearbySnapTarget(e.latlng) : null
 
@@ -853,6 +881,7 @@ async function ensureMap() {
   })
 
   map.on('mousemove', (e: any) => {
+    if (props.measureMode) emit('measure-hover', coordsFromLatLng(e.latlng))
     updateRoadRubberBand(e.latlng)
     updateRoadSnapHighlight(e.latlng)
   })
@@ -860,6 +889,7 @@ async function ensureMap() {
   // Re-derive on-screen size for zoom-scaled objects (roads, pins) when
   // zoom settles -- authoring size never changes, only display size.
   map.on('zoomend', () => {
+    renderMeasure()
     renderRoads()
     renderPins()
     renderLabels()
@@ -896,6 +926,82 @@ async function ensureMap() {
   })
 
   markerLayer = L.layerGroup().addTo(map)
+}
+
+// ---- personal ruler / calibration drawing ---------------------------------------
+// Everything here is derived from `props.measure` (canonical points); the
+// Leaflet objects are rebuilt from it and discarded, never stored. Line weights
+// and label sizes are screen pixels, so they stay readable at every zoom; a
+// segment label is dropped when its segment is too short on screen to hold it
+// (the total always stays). No animation, so reduced-motion needs no special case.
+let measureLayer: any = null
+
+const MEASURE_LABEL_MIN_SEGMENT_PX = 64
+
+function measureLabelIcon(text: string, className: string) {
+  const safe = text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c] as string))
+  return L.divIcon({
+    className: 'eldra-measure-icon',
+    html: `<span class="eldra-measure-label ${className}">${safe}</span>`,
+    iconSize: [0, 0]
+  })
+}
+
+function renderMeasure() {
+  if (!L || !map) return
+  if (measureLayer) {
+    map.removeLayer(measureLayer)
+    measureLayer = null
+  }
+  const model = props.measure
+  if (!model || !model.points.length) return
+
+  const path = model.preview ? [...model.points, model.preview] : [...model.points]
+  const latlngs = path.map((point) => mapPointFor(point))
+  const calibrating = model.kind === 'calibration'
+  const color = calibrating ? '#5fd3ff' : '#ffd166'
+  measureLayer = L.layerGroup().addTo(map)
+  const options = { pane: 'eldraMeasure', interactive: false, ...LINE_RENDER_QUALITY }
+
+  if (latlngs.length >= 2) {
+    // Dark casing under a bright core keeps the line legible on any artwork.
+    L.polyline(latlngs, { ...options, color: '#05080c', weight: 7, opacity: 0.85 }).addTo(measureLayer)
+    L.polyline(latlngs.slice(0, model.points.length), { ...options, color, weight: 3, opacity: 1 }).addTo(measureLayer)
+    if (model.preview) {
+      L.polyline(latlngs.slice(model.points.length - 1), { ...options, color, weight: 3, opacity: 0.85, dashArray: '2 7' }).addTo(measureLayer)
+    }
+  }
+
+  model.points.forEach((_, index) => {
+    L.marker(latlngs[index], {
+      pane: 'eldraMeasure',
+      interactive: false,
+      keyboard: false,
+      icon: L.divIcon({
+        className: 'eldra-measure-icon',
+        html: `<span class="eldra-measure-dot ${calibrating ? 'eldra-measure-dot-calibration' : ''}">${calibrating ? (index === 0 ? 'A' : 'B') : index + 1}</span>`,
+        iconSize: [0, 0]
+      })
+    }).addTo(measureLayer)
+  })
+
+  // Segment labels at midpoints, only where the segment is long enough on screen.
+  const segmentCount = path.length - 1
+  if (segmentCount > 1) {
+    for (let index = 0; index < segmentCount; index += 1) {
+      const text = model.segmentLabels[index]
+      if (!text) continue
+      const a = map.latLngToContainerPoint(latlngs[index])
+      const b = map.latLngToContainerPoint(latlngs[index + 1])
+      if (Math.hypot(b.x - a.x, b.y - a.y) < MEASURE_LABEL_MIN_SEGMENT_PX) continue
+      const mid = L.latLng((latlngs[index].lat + latlngs[index + 1].lat) / 2, (latlngs[index].lng + latlngs[index + 1].lng) / 2)
+      L.marker(mid, { pane: 'eldraMeasure', interactive: false, keyboard: false, icon: measureLabelIcon(text, 'eldra-measure-label-segment') }).addTo(measureLayer)
+    }
+  }
+  // The total (or the single segment's length) rides at the end of the path.
+  if (model.totalLabel) {
+    L.marker(latlngs[latlngs.length - 1], { pane: 'eldraMeasure', interactive: false, keyboard: false, icon: measureLabelIcon(model.totalLabel, 'eldra-measure-label-total') }).addTo(measureLayer)
+  }
 }
 
 function clearMap() {
@@ -2632,6 +2738,18 @@ watch(
   { deep: true }
 )
 
+watch(() => props.measure, () => renderMeasure(), { deep: true })
+
+// A measuring tool takes plain clicks, so the browser's double-click zoom (which
+// would also add two waypoints) is suspended for as long as it is active, and
+// restored the moment it ends. Dragging to pan and wheel/pinch zoom stay on.
+watch(() => props.measureMode, (active) => {
+  if (!map) return
+  if (active) map.doubleClickZoom.disable()
+  else map.doubleClickZoom.enable()
+  if (!active) emit('measure-hover', null)
+})
+
 watch(
   () => props.selectedTokenId,
   () => renderTokens()
@@ -2817,15 +2935,77 @@ onBeforeUnmount(() => {
     map = null
   }
 })
+// NOTE (template): `eldra-measuring` is bound on the OUTER wrapper, never on the
+// Leaflet-managed `rootEl`: Vue re-applying `class` to that element would wipe
+// the classes Leaflet adds to it (it stops being a `.leaflet-container`).
 </script>
 
 <template>
-  <div class="absolute inset-0 overflow-hidden bg-[#09111a]">
+  <div class="absolute inset-0 overflow-hidden bg-[#09111a]" :class="{ 'eldra-measuring': measureMode }">
     <div ref="rootEl" class="h-full w-full" />
   </div>
 </template>
 
 <style scoped>
+/* A measuring tool owns plain clicks: nothing underneath (pin, token, road,
+   overlay, label) may receive one, hover, or start a drag. Dragging the map
+   itself still pans. */
+.eldra-measuring {
+  cursor: crosshair;
+}
+.eldra-measuring :deep(.leaflet-marker-icon),
+.eldra-measuring :deep(.leaflet-interactive),
+.eldra-measuring :deep(.leaflet-tooltip) {
+  pointer-events: none !important;
+}
+.eldra-measuring :deep(.leaflet-container),
+.eldra-measuring :deep(.leaflet-grab) {
+  cursor: crosshair;
+}
+
+:deep(.eldra-measure-icon) {
+  background: none;
+  border: none;
+  overflow: visible;
+  pointer-events: none;
+}
+:deep(.eldra-measure-dot) {
+  position: absolute;
+  left: -11px;
+  top: -11px;
+  display: flex;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 2px solid #05080c;
+  background: #ffd166;
+  color: #05080c;
+  font: 700 11px/1 ui-sans-serif, system-ui, sans-serif;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85);
+}
+:deep(.eldra-measure-dot-calibration) {
+  background: #5fd3ff;
+}
+:deep(.eldra-measure-label) {
+  position: absolute;
+  transform: translate(-50%, calc(-100% - 10px));
+  white-space: nowrap;
+  padding: 2px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  background: rgba(5, 8, 12, 0.92);
+  color: #fff;
+  font: 600 12px/1.25 ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: 0.02em;
+}
+:deep(.eldra-measure-label-total) {
+  border-color: #ffd166;
+  color: #ffd166;
+  font-size: 13px;
+  transform: translate(10px, -50%);
+}
+
 /* Click-to-place: the next click is a position, even on top of a marker. */
 .eldra-placing :deep(.leaflet-marker-icon),
 .eldra-placing :deep(.leaflet-interactive) {

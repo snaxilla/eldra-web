@@ -11,7 +11,8 @@ import { deleteTokenRow, listTokenRows } from './map-token-store'
 const OBJECT_TYPE_BY_CONTENT_TYPE: Record<Exclude<LayerContentType, 'pins' | 'tokens'>, string> = {
   'image-overlays': 'image-overlay',
   'roads': 'road',
-  'labels': 'label'
+  'labels': 'label',
+  'effects': 'area-template'
 }
 
 export function contentTypeForObjectType(objectType: unknown): LayerContentType | null {
@@ -19,6 +20,7 @@ export function contentTypeForObjectType(objectType: unknown): LayerContentType 
     case 'image-overlay': return 'image-overlays'
     case 'road': return 'roads'
     case 'label': return 'labels'
+    case 'area-template': return 'effects'
     default: return null
   }
 }

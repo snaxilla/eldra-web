@@ -34,7 +34,11 @@ import {
 import MapLabelEditor from '~/components/world/map/MapLabelEditor.vue'
 // Map scale + measure tool -- same reasoning as the header comments above.
 import MapMeasureHud from '~/components/world/map/MapMeasureHud.vue'
-import type { MapScale } from '~/lib/eldra/map-scale'
+import { resolveScaleStatus, type MapScale } from '~/lib/eldra/map-scale'
+// Quick Overlays / Area Templates -- same reasoning as the header comments above.
+import MapAreaTemplateEditor, { type AreaEditorValue } from '~/components/world/map/MapAreaTemplateEditor.vue'
+import type { AreaTemplateShape } from '~/lib/eldra/area-template'
+import type { AreaChange, AreaRenderItem } from '~/lib/eldra/area-template-layer'
 import {
   MAP_LABEL_STYLE_DEFAULTS,
   normalizeMapLabelStyle,
@@ -1295,6 +1299,9 @@ const stackLayersForScene = computed(() => {
 // Tokens arrive already filtered and assigned to layers by the server; this is
 // only their Scene Graph shape.
 const mapTokens = useMapTokens(worldId, currentMapId)
+// Quick Overlays (Area Templates): shared, scale-sized circles/rectangles. The
+// server returns only what this viewer may see, already placed in a layer.
+const areaTemplates = useMapAreaTemplates(worldId, currentMapId)
 // Rolls made from an enemy's stat block (inspector or floating window) go
 // through the same Roll Event API as the character sheet.
 const mapRolls = useWorldRolls(worldId)
@@ -1312,12 +1319,26 @@ const tokenLayerObjects = computed<LayerObject[]>(() => mapTokens.tokens.value.m
   updatedAt: '',
 })))
 
+const areaTemplateLayerObjects = computed<LayerObject[]>(() => areaTemplates.templates.value.map((template) => ({
+  objectId: template.id,
+  objectType: 'area-template',
+  objectSchemaVersion: '1',
+  visible: true,
+  name: template.label,
+  geometry: { type: 'point', coordinates: { x: template.x, y: template.y } },
+  properties: { ...template },
+  style: { color: template.color, fillOpacity: template.fillOpacity },
+  createdAt: '',
+  updatedAt: '',
+})))
+
 const stackObjectSources = computed<Record<LayerContentType, LayerObject[]>>(() => ({
   'pins': pinLayerObjects.value,
   'image-overlays': runtimeImageOverlayObjects.value,
   'roads': runtimeRoadObjects.value,
   'labels': runtimeLabelObjects.value,
   'tokens': tokenLayerObjects.value,
+  'effects': areaTemplateLayerObjects.value,
 }))
 
 const scene = computed<SceneModel>(() => {
@@ -1334,7 +1355,7 @@ const scene = computed<SceneModel>(() => {
   }
   const placementFor = (object: LayerObject, type: LayerContentType) => {
     const id = String(object.objectId)
-    if (type === 'tokens') return { layerId: String(object.properties.layerId), order: Number(object.properties.order) }
+    if (type === 'tokens' || type === 'effects') return { layerId: String(object.properties.layerId), order: Number(object.properties.order) }
     return (type === 'pins' ? pinPlacements[id] : placements[id]) || null
   }
 
@@ -1732,7 +1753,13 @@ async function handleMapVisibilityStreamEvent(streamEvent: MapVisibilityStreamEv
     await mapTokens.load()
     return
   }
+  if (streamEvent.reason === 'broadcast' && streamEvent.scope === 'area-templates') {
+    await areaTemplates.load()
+    return
+  }
   void mapTokens.load()
+  // Layer visibility, lock and stack changes change what overlays this viewer may see.
+  void areaTemplates.load()
   if (streamEvent.reason === 'catch-up') void mapTokens.loadRail()
 
   // Map Pin Configuration pass -- 'pin-settings' is a World-scoped catalog
@@ -1987,6 +2014,9 @@ type ContextMenuState = {
   // 'point': opened on the map at a coordinate. 'toolbar': the Add… list, which
   // carries no coordinate -- the viewer chooses where after picking.
   invocation: MapCreationInvocation
+  // The visible Actions button: the point is only the view's centre, so a placement
+  // from it asks the viewer to pick the spot instead.
+  chooseSpot: boolean
 }
 const contextMenu = ref<ContextMenuState | null>(null)
 
@@ -1994,7 +2024,7 @@ function closeContextMenu() {
   contextMenu.value = null
 }
 
-function openContextMenu(target: MapMenuTarget, clientX: number, clientY: number, extra: { title?: string; snap?: ContextMenuState['snap']; invocation?: MapCreationInvocation } = {}) {
+function openContextMenu(target: MapMenuTarget, clientX: number, clientY: number, extra: { title?: string; snap?: ContextMenuState['snap']; invocation?: MapCreationInvocation; chooseSpot?: boolean } = {}) {
   closeOverlapChooser()
   contextMenu.value = {
     target,
@@ -2005,10 +2035,11 @@ function openContextMenu(target: MapMenuTarget, clientX: number, clientY: number
     mode: mode.value,
     snap: extra.snap ?? null,
     invocation: extra.invocation ?? 'point',
+    chooseSpot: extra.chooseSpot === true,
   }
 }
 
-function openObjectMenu(candidate: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; label: string }, clientX: number, clientY: number) {
+function openObjectMenu(candidate: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token' | 'area-template'; objectId: string; label: string }, clientX: number, clientY: number) {
   openContextMenu({ kind: candidate.kind, id: candidate.objectId, name: candidate.label }, clientX, clientY)
 }
 
@@ -2042,7 +2073,7 @@ function openActionsButton(event: MouseEvent) {
   const centre = mapRenderer.value?.workspaceCenter()
   if (!centre) return
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  openContextMenu({ kind: 'map', x: centre.x, y: centre.y }, rect.left, rect.bottom + 4, { title: 'Map · centre of view' })
+  openContextMenu({ kind: 'map', x: centre.x, y: centre.y }, rect.left, rect.bottom + 4, { title: 'Map · centre of view', chooseSpot: true })
 }
 
 // Build's Add…: the same creation actions as a right-click on the map, but with
@@ -2070,6 +2101,7 @@ const canEditScale = computed(() => canEditWorldMaps(world.value?.capabilities))
 // Whatever else owns the map's clicks lets go before a measuring tool starts.
 function prepareMeasureTool() {
   placing.value = null
+  cancelAreaFlow()
   closeAddToken()   // shares the left tool-panel slot
   closeContextMenu()
   closeOverlapChooser()
@@ -2108,6 +2140,186 @@ const guardedSelectLabel = unlessMeasuring(selectLabel)
 const guardedSelectOverlay = unlessMeasuring(selectOverlay)
 const guardedSelectToken = unlessMeasuring(selectToken)
 
+// ---- Quick Overlays (Area Templates) -------------------------------------------
+// Shared circles/rectangles that mark a spell or other effect. Sized in real-world
+// units from the map's saved scale (so they always agree with Measure); never
+// tokens, never uploaded image overlays, and they enforce nothing. See
+// .github/docs/architecture/area-templates.md. Every action here is a convenience:
+// the area-templates endpoints decide who may see and change what.
+const areaScaleStatus = computed(() => resolveScaleStatus((activeMap.value?.scale as MapScale | null) ?? null, mapExtent.value))
+const areaScale = computed<MapScale | null>(() => (areaScaleStatus.value.state === 'ok' ? areaScaleStatus.value.scale : null))
+const areaScaleReason = computed(() => {
+  if (areaScaleStatus.value.state === 'stale') return 'The map image changed size. The scale must be set again first.'
+  return canEditScale.value ? 'Set the map\'s scale first (Measure → Set scale).' : 'The GM hasn\'t set this map\'s scale.'
+})
+
+const selectedAreaTemplateId = ref('')
+const selectedAreaTemplate = computed(() => areaTemplates.templates.value.find((item) => item.id === selectedAreaTemplateId.value) || null)
+type AreaEditorState = { mode: 'create' | 'edit'; shape: AreaTemplateShape; point: { x: number; y: number }; id?: string; initial?: Partial<AreaEditorValue> }
+const areaEditor = ref<AreaEditorState | null>(null)
+const areaDraftValue = ref<AreaEditorValue | null>(null)
+// A shape chosen from the toolbar / Actions: the next map click picks its centre.
+const areaPicking = ref<AreaTemplateShape | null>(null)
+const areaSaving = ref(false)
+const areaError = ref('')
+
+function cancelAreaFlow() {
+  areaEditor.value = null
+  areaDraftValue.value = null
+  areaPicking.value = null
+  areaError.value = ''
+  areaSaving.value = false
+}
+
+function selectAreaTemplate(id: string) {
+  if (measure.measureMode) return
+  selectedPinId.value = null
+  selectedRoadId.value = null
+  selectedLabelId.value = null
+  selectedOverlayId.value = null
+  clearTokenSelection()
+  selectedAreaTemplateId.value = id
+}
+
+// The editor's unsaved preview, shaped like a rendered template. It replaces the
+// saved template it is editing (same id) so the map shows what Save would store.
+const areaDraft = computed<AreaRenderItem | null>(() => {
+  const editor = areaEditor.value
+  const value = areaDraftValue.value
+  if (!editor || !value) return null
+  const existing = editor.id ? areaTemplates.templates.value.find((item) => item.id === editor.id) : null
+  const layers = scene.value.layers
+  let layerId = existing?.layerId ?? ''
+  if (!layerId) for (let i = layers.length - 1; i >= 0; i--) if (layers[i]!.contentType === 'effects') { layerId = layers[i]!.id; break }
+  return {
+    id: editor.id ?? '__draft__',
+    layerId,
+    stackRank: Math.max(0, layers.findIndex((layer) => layer.id === layerId)),
+    order: Number.MAX_SAFE_INTEGER,
+    locked: false,
+    shape: value.shape,
+    label: value.labelText,
+    x: value.x,
+    y: value.y,
+    radiusMeters: value.radiusMeters,
+    widthMeters: value.widthMeters,
+    heightMeters: value.heightMeters,
+    displayUnit: value.displayUnit,
+    color: value.color,
+    fillOpacity: value.fillOpacity,
+    visibility: value.visibility,
+    canManage: false,
+    draft: true,
+  }
+})
+
+// `point` = start exactly there (right-click: the clicked coordinate, kept even if
+// the map moves while the editor is open). null = the viewer chooses the spot.
+function startQuickOverlay(shape: AreaTemplateShape, point: { x: number; y: number } | null) {
+  if (!areaScale.value) return menuNotice(areaScaleReason.value)
+  // Whatever else owns the map's clicks lets go first.
+  if (measure.open) measure.closeTool()
+  placing.value = null
+  cancelAreaFlow()
+  if (mode.value === 'build' && activeBuildTool.value !== 'select') setActiveBuildTool('select')
+  if (point) areaEditor.value = { mode: 'create', shape, point: { x: point.x, y: point.y } }
+  else areaPicking.value = shape
+}
+
+function onAreaPickPoint(point: { x: number; y: number }) {
+  const shape = areaPicking.value
+  areaPicking.value = null
+  if (shape) areaEditor.value = { mode: 'create', shape, point: { x: point.x, y: point.y } }
+}
+
+function editAreaTemplate(id: string) {
+  const template = areaTemplates.templates.value.find((item) => item.id === id)
+  if (!template || !template.canManage) return
+  if (!areaScale.value) return menuNotice(areaScaleReason.value)
+  if (measure.open) measure.closeTool()
+  cancelAreaFlow()
+  selectAreaTemplate(id)
+  areaEditor.value = {
+    mode: 'edit',
+    shape: template.shape,
+    point: { x: template.x, y: template.y },
+    id,
+    initial: {
+      labelText: template.label,
+      displayUnit: template.displayUnit,
+      color: template.color,
+      fillOpacity: template.fillOpacity,
+      visibility: template.visibility,
+      radiusMeters: template.radiusMeters,
+      widthMeters: template.widthMeters,
+      heightMeters: template.heightMeters,
+    },
+  }
+}
+
+async function saveAreaEditor(value: AreaEditorValue) {
+  const editor = areaEditor.value
+  if (!editor || areaSaving.value) return
+  areaSaving.value = true
+  areaError.value = ''
+  const result = editor.mode === 'edit' && editor.id
+    ? await areaTemplates.update(editor.id, {
+        x: value.x, y: value.y, radiusMeters: value.radiusMeters, widthMeters: value.widthMeters, heightMeters: value.heightMeters,
+        labelText: value.labelText, displayUnit: value.displayUnit, color: value.color, fillOpacity: value.fillOpacity, visibility: value.visibility,
+      })
+    : await areaTemplates.create(value)
+  areaSaving.value = false
+  if (!result) {
+    // Stay open with the reason; the saved state was re-read, nothing half-applied.
+    areaError.value = areaTemplates.notice.value || 'The overlay could not be saved.'
+    areaTemplates.notice.value = ''
+    return
+  }
+  const savedId = 'template' in result ? (result.template as { id: string }).id : editor.id
+  cancelAreaFlow()
+  if (savedId) selectedAreaTemplateId.value = savedId
+}
+
+function onAreaTemplateChange(id: string, change: AreaChange) {
+  void areaTemplates.update(id, change)
+}
+
+function removeAreaTemplate(id: string) {
+  if (selectedAreaTemplateId.value === id) selectedAreaTemplateId.value = ''
+  if (areaEditor.value?.id === id) cancelAreaFlow()
+  void areaTemplates.remove(id)
+}
+
+// An overlay another person removed (or hid from this viewer) while it was selected.
+watch(selectedAreaTemplate, (template) => {
+  if (!template && selectedAreaTemplateId.value) {
+    selectedAreaTemplateId.value = ''
+    if (areaEditor.value?.mode === 'edit') {
+      cancelAreaFlow()
+      mapTokens.notice.value = 'The overlay you had open was removed or hidden.'
+    }
+  }
+})
+// A refused or failed change is explained in the same banner tokens use.
+watch(areaTemplates.notice, (message) => {
+  if (message && !areaEditor.value) mapTokens.notice.value = message
+})
+
+// Escape cancels choosing a spot, then the editor; a drag in progress cancels itself first.
+function onAreaKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented) return
+  if (areaPicking.value) {
+    areaPicking.value = null
+    event.preventDefault()
+  } else if (areaEditor.value) {
+    cancelAreaFlow()
+    event.preventDefault()
+  } else if (selectedAreaTemplateId.value && !(event.target as HTMLElement | null)?.closest?.('input, textarea, select, [role="dialog"]')) {
+    selectedAreaTemplateId.value = ''
+  }
+}
+watch(activeBuildTool, (tool) => { if (tool !== 'select' && (areaEditor.value || areaPicking.value)) cancelAreaFlow() })
+
 const menuFacts = computed<MapMenuFacts>(() => {
   const rail = mapTokens.rail.value
   const menu = contextMenu.value
@@ -2119,6 +2331,12 @@ const menuFacts = computed<MapMenuFacts>(() => {
     locatableCharacters: menuLocatableMembers.value.length,
     roadDrafting: roadDraftVertices.value.length > 0,
     measuring: measure.open && measure.hasUsableScale,
+    quickOverlay: areaScale.value ? { available: true } : { available: false, reason: areaScaleReason.value },
+  }
+  if (menu?.target.kind === 'area-template') {
+    const id = menu.target.id
+    const template = areaTemplates.templates.value.find((item) => item.id === id)
+    if (template) facts.areaTemplate = { canManage: template.canManage, visibility: template.visibility }
   }
   if (menu?.target.kind === 'token') {
     const id = menu.target.id
@@ -2158,6 +2376,7 @@ function menuTargetExists(target: MapMenuTarget): boolean {
     case 'road': return currentRoadObjects.value.some((object) => String(object.objectId) === id)
     case 'overlay': return currentImageOverlayObjects.value.some((object) => String(object.objectId) === id)
     case 'portrait': return mapTokens.rail.value.members.some((member) => member.entityId === id)
+    case 'area-template': return areaTemplates.templates.value.some((item) => item.id === id)
   }
 }
 
@@ -2171,6 +2390,11 @@ const menuState = computed(() => {
 })
 
 const menuPickers = computed<Record<string, MapMenuPicker>>(() => ({
+  'add-quick-overlay': {
+    title: 'Quick Overlay',
+    emptyText: '',
+    items: [{ id: 'circle', label: 'Circle', hint: 'radius' }, { id: 'rectangle', label: 'Rectangle', hint: 'width × height' }],
+  },
   'locate-player': {
     title: 'Locate Player',
     emptyText: 'No one is placed on this map.',
@@ -2254,6 +2478,24 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
     case 'measure':
       measure.openTool(point)
       return
+    case 'add-quick-overlay': {
+      const shape = itemId === 'circle' || itemId === 'rectangle' ? itemId : null
+      if (!shape) return
+      startQuickOverlay(shape, menu.chooseSpot ? null : point)
+      return
+    }
+    case 'edit-area':
+      if (target.kind === 'area-template') editAreaTemplate(target.id)
+      return
+    case 'toggle-area-visibility': {
+      if (target.kind !== 'area-template') return
+      const template = areaTemplates.templates.value.find((item) => item.id === target.id)
+      if (template) void areaTemplates.update(template.id, { visibility: template.visibility === 'world' ? 'private' : 'world' })
+      return
+    }
+    case 'remove-area':
+      if (target.kind === 'area-template') removeAreaTemplate(target.id)
+      return
     case 'add-pin':
     case 'add-label':
     case 'add-overlay':
@@ -2264,10 +2506,11 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
       if (target.kind === 'token') selectToken(target.id)
       else if (target.kind === 'portrait') openRosterCharacter(target.id)
       else if (target.kind === 'pin') selectPin(target.id, { force: true })
+      else if (target.kind === 'area-template') selectAreaTemplate(target.id)
       return
     case 'edit':
     case 'move': {
-      if (target.kind === 'map' || target.kind === 'portrait' || target.kind === 'token') return
+      if (target.kind === 'map' || target.kind === 'portrait' || target.kind === 'token' || target.kind === 'area-template') return
       setActiveBuildTool(id === 'move' ? 'move' : 'select')
       const contentType = (Object.keys(FOCUS_KIND_BY_CONTENT_TYPE) as LayerContentType[]).find((type) => FOCUS_KIND_BY_CONTENT_TYPE[type] === target.kind)
       if (contentType) selectBuildObject(contentType, target.id)
@@ -2374,26 +2617,38 @@ let tokenRefreshTimer: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
   mapTokens.loadRail()
   mapTokens.load()
+  areaTemplates.load()
   window.addEventListener('keydown', onPlacingKeydown)
+  window.addEventListener('keydown', onAreaKeydown)
   tokenRefreshTimer = setInterval(() => {
     if (document.visibilityState !== 'visible') return
     void mapTokens.load()
     void mapTokens.loadRail()
+    void areaTemplates.load()
   }, 30000)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onPlacingKeydown)
+  window.removeEventListener('keydown', onAreaKeydown)
   if (tokenRefreshTimer) clearInterval(tokenRefreshTimer)
 })
 
 watch(currentMapId, () => {
   clearTokenSelection()
   placing.value = null
-  if (import.meta.client) void mapTokens.load()
+  cancelAreaFlow()
+  selectedAreaTemplateId.value = ''
+  if (import.meta.client) {
+    void mapTokens.load()
+    void areaTemplates.load()
+  }
 })
 
 watch([selectedPinId, selectedRoadId, selectedLabelId, selectedOverlayId], (ids) => {
   if (ids.some(Boolean)) clearTokenSelection()
+})
+watch([selectedPinId, selectedRoadId, selectedLabelId, selectedOverlayId, selectedTokenId], (ids) => {
+  if (ids.some(Boolean)) selectedAreaTemplateId.value = ''
 })
 
 watch(selectedToken, (token) => {
@@ -2506,14 +2761,15 @@ function onReorderObject(payload: { objectId: string; contentType: LayerContentT
 // Every object-row click also asks the renderer to bring the object into view
 // (a fresh request each time, so clicking the already-selected row refocuses
 // it). Layer-container rows never come through here.
-const focusRequest = ref<{ kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number; highlight?: boolean } | null>(null)
+const focusRequest = ref<{ kind: 'pin' | 'label' | 'road' | 'overlay' | 'token' | 'area-template'; objectId: string; nonce: number; highlight?: boolean } | null>(null)
 let focusNonce = 0
-const FOCUS_KIND_BY_CONTENT_TYPE: Record<LayerContentType, 'pin' | 'label' | 'road' | 'overlay' | 'token'> = {
+const FOCUS_KIND_BY_CONTENT_TYPE: Record<LayerContentType, 'pin' | 'label' | 'road' | 'overlay' | 'token' | 'area-template'> = {
   pins: 'pin',
   labels: 'label',
   roads: 'road',
   'image-overlays': 'overlay',
-  'tokens': 'token'
+  'tokens': 'token',
+  'effects': 'area-template'
 }
 
 function onSelectStackObject(payload: { layerId: string; contentType: LayerContentType; objectId: string }) {
@@ -2538,6 +2794,8 @@ function selectBuildObject(contentType: LayerContentType, objectId: string) {
     selectRoad(payload.objectId, { force: true })
   } else if (payload.contentType === 'tokens') {
     selectToken(payload.objectId)
+  } else if (payload.contentType === 'effects') {
+    selectAreaTemplate(payload.objectId)
   } else if (payload.contentType === 'labels') {
     selectedOverlayId.value = null
     selectLabel(payload.objectId, { force: true })
@@ -2867,6 +3125,7 @@ function chooseOverlapCandidate(candidate: OverlapCandidate) {
   if (candidate.kind === 'road') selectRoad(candidate.objectId, { force: true })
   if (candidate.kind === 'overlay') selectOverlay(candidate.objectId, { force: true })
   if (candidate.kind === 'token') selectToken(candidate.objectId)
+  if (candidate.kind === 'area-template') selectAreaTemplate(candidate.objectId)
   closeOverlapChooser()
 }
 
@@ -3534,6 +3793,32 @@ watch(pendingSearchSelection, async (selection) => {
       @cancel="cancelActiveTool"
     />
 
+    <MapAreaTemplateEditor
+      v-if="mapImageUrl && areaEditor && areaScale"
+      :key="`${areaEditor.mode}-${areaEditor.id ?? 'new'}-${areaEditor.shape}`"
+      :mode="areaEditor.mode"
+      :shape="areaEditor.shape"
+      :point="areaEditor.point"
+      :scale="areaScale"
+      :extent="mapExtent"
+      :initial="areaEditor.initial"
+      :saving="areaSaving"
+      :error="areaError"
+      @save="saveAreaEditor"
+      @cancel="cancelAreaFlow"
+      @draft="(value) => (areaDraftValue = value)"
+    />
+
+    <div
+      v-if="mapImageUrl && areaPicking"
+      data-area-pick-hint
+      class="absolute top-32 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] z-[1150] flex items-center gap-3 rounded-lg border border-eldra-accent/30 bg-eldra-panel/95 px-3 py-2 text-sm text-white shadow-xl backdrop-blur max-md:bottom-24 max-md:top-auto"
+      role="status"
+    >
+      <span>Click the map to place the {{ areaPicking }}.</span>
+      <button type="button" data-area-pick-cancel class="rounded border border-white/20 px-2 py-0.5 hover:bg-white/10" @click="cancelAreaFlow">Cancel</button>
+    </div>
+
     <MapMeasureHud
       v-if="mapImageUrl && measure.open"
       v-model:distance-text="measure.distanceText"
@@ -3586,6 +3871,10 @@ watch(pendingSearchSelection, async (selection) => {
         :move-mode="!measure.measureMode && mode === 'build' && activeBuildTool === 'move'"
         :measure-mode="measure.measureMode"
         :measure="measure.renderModel"
+        :area-scale="areaScale"
+        :selected-area-template-id="selectedAreaTemplateId || null"
+        :area-draft="areaDraft"
+        :pick-mode="Boolean(areaPicking)"
         :label-interactive="mode === 'build'"
         :viewport-insets="mapViewportInsets"
         :focus-request="focusRequest"
@@ -3594,6 +3883,9 @@ watch(pendingSearchSelection, async (selection) => {
         @select-label="guardedSelectLabel"
         @select-overlay="guardedSelectOverlay"
         @select-token="guardedSelectToken"
+        @select-area-template="selectAreaTemplate"
+        @change-area-template="onAreaTemplateChange"
+        @pick-point="onAreaPickPoint"
         @measure-point="measure.addPoint"
         @measure-hover="measure.setHover"
         @map-extent="(extent) => (mapExtent = extent)"

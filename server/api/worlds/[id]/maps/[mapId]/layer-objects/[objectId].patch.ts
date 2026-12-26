@@ -33,6 +33,10 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, statusMessage: 'Layer object not found' })
   }
 
+  if (String(existing.object.objectType || '').toLowerCase() === 'area-template' || String((patch as any).objectType || '').toLowerCase() === 'area-template') {
+    throw createError({ statusCode: 400, statusMessage: 'Use the area-templates route for overlays.' })
+  }
+
   const candidate = { ...existing.object, ...patch, objectId: existing.object.objectId }
 
   if (candidate.objectType === 'label') {

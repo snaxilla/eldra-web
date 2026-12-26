@@ -28,16 +28,16 @@ const map = { kind: 'map', x: 10, y: 20 } as const
 
 describe('empty map menu', () => {
   it('Owner/GM in Play: add a combatant, place, locate; no Build actions', () => {
-    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player', 'measure'])
+    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player', 'add-quick-overlay', 'measure'])
   })
 
   it('a Player never gets enemy placement or Build actions', () => {
     const actions = ids(mapMenuActions(map, facts()))
-    expect(actions).toEqual(['place-character', 'locate-player', 'measure'])
+    expect(actions).toEqual(['place-character', 'locate-player', 'add-quick-overlay', 'measure'])
   })
 
   it('Build mode offers the four authoring actions plus the personal ruler', () => {
-    expect(ids(mapMenuActions(map, facts({ mode: 'build', isManager: true })))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'measure'])
+    expect(ids(mapMenuActions(map, facts({ mode: 'build', isManager: true })))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'add-quick-overlay', 'measure'])
   })
 
   it('Measure is offered in Play and Build to every viewer (a personal ruler, not an edit)', () => {
@@ -71,7 +71,7 @@ describe('empty map menu', () => {
 
   it('explains an unavailable picker rather than hiding it', () => {
     const actions = mapMenuActions(map, facts({ placeableCharacters: 0, locatableCharacters: 0, needsPartyChoice: true }))
-    expect(actions.map(a => a.disabledReason)).toEqual(['Choose a Party first', 'Choose a Party first', undefined])
+    expect(actions.map(a => a.disabledReason)).toEqual(['Choose a Party first', 'Choose a Party first', undefined, undefined])
     const none = mapMenuActions(map, facts({ locatableCharacters: 0 })).find(a => a.id === 'locate-player')!
     expect(none.disabledReason).toBe('No one is placed on this map')
   })
@@ -201,6 +201,19 @@ describe('Locate', () => {
   })
 })
 
+describe('Quick Overlay availability', () => {
+  it('is offered in Play from the right-click menu and the Play Actions menu (empty map), for Players and GMs', () => {
+    for (const isManager of [false, true]) {
+      expect(ids(mapMenuActions(map, facts({ isManager }), 'point'))).toContain('add-quick-overlay')
+      expect(ids(mapMenuActions({ ...map }, facts({ isManager }), 'point'))).toContain('add-quick-overlay')
+    }
+  })
+  it('only the Build toolbar Add… list is Build-restricted', () => {
+    expect(ids(mapMenuActions(map, facts(), 'toolbar'))).not.toContain('add-quick-overlay')
+    expect(ids(mapMenuActions(map, facts({ mode: 'build' }), 'toolbar'))).toContain('add-quick-overlay')
+  })
+})
+
 describe('creation actions shared by right-click and toolbar Add…', () => {
   const build = (over: Partial<MapMenuFacts> = {}) => facts({ mode: 'build', ...over })
 
@@ -208,7 +221,7 @@ describe('creation actions shared by right-click and toolbar Add…', () => {
     const menu = mapMenuActions(map, build(), 'point')
     const toolbar = mapMenuActions(map, build(), 'toolbar')
     expect(ids(toolbar)).toEqual(ids(menu).filter(id => id !== 'measure'))
-    expect(ids(toolbar)).toEqual(['add-pin', 'add-label', 'add-overlay', 'road'])
+    expect(ids(toolbar)).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'add-quick-overlay'])
   })
 
   it('offers nothing to create outside Build, from either entry point', () => {

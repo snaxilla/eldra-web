@@ -1,4 +1,5 @@
 import type { LayerObject } from '../../app/lib/eldra/scene'
+import { randomUUID } from 'node:crypto'
 import { directusServiceRequest } from './directus'
 
 // Canonical persistence contract for Scene Layer Objects.
@@ -118,14 +119,25 @@ function fromPersistenceRow(row: any): StoredLayerObject {
   }
 }
 
-async function findRow(mapId: string, objectId: string): Promise<any | null> {
+// `fresh` adds a clause that matches every row but is unique per call, so the
+// read always misses Directus's response cache. Needed by objects that several
+// people change live (area templates): a list running while one was deleted can
+// otherwise be cached after the purge and keep showing it. Default reads are
+// unchanged.
+function freshClause() {
+  return { object_id: { _neq: `uncached:${randomUUID()}` } }
+}
+
+async function findRow(mapId: string, objectId: string, options: { fresh?: boolean } = {}): Promise<any | null> {
   const res: any = await directusServiceRequest(`/items/${COLLECTION}`, {
     method: 'GET',
     query: {
-      filter: {
-        map_id: { _eq: mapId },
-        object_id: { _eq: objectId }
-      },
+      filter: options.fresh
+        ? { _and: [{ map_id: { _eq: mapId } }, { object_id: { _eq: objectId } }, freshClause()] }
+        : {
+            map_id: { _eq: mapId },
+            object_id: { _eq: objectId }
+          },
       limit: 1
     }
   })
@@ -138,19 +150,21 @@ async function findRow(mapId: string, objectId: string): Promise<any | null> {
 // Used by write routes that need to see the EXISTING object before
 // deciding how to validate a patch (see map-label-validation.ts) without
 // duplicating findRow's own query.
-export async function getLayerObject(mapId: string, objectId: string): Promise<StoredLayerObject | null> {
-  const row = await findRow(mapId, objectId)
+export async function getLayerObject(mapId: string, objectId: string, options: { fresh?: boolean } = {}): Promise<StoredLayerObject | null> {
+  const row = await findRow(mapId, objectId, options)
   return row ? fromPersistenceRow(row) : null
 }
 
-export async function listLayerObjects(mapId: string, layerId?: string): Promise<StoredLayerObject[]> {
-  const filter: Record<string, any> = {
+export async function listLayerObjects(mapId: string, layerId?: string, options: { fresh?: boolean } = {}): Promise<StoredLayerObject[]> {
+  let filter: Record<string, any> = {
     map_id: { _eq: mapId }
   }
 
   if (layerId) {
     filter.layer_id = { _eq: layerId }
   }
+
+  if (options.fresh) filter = { _and: [filter, freshClause()] }
 
   const res: any = await directusServiceRequest(`/items/${COLLECTION}`, {
     method: 'GET',
@@ -173,8 +187,8 @@ export async function createLayerObject(mapId: string, layerId: string, object: 
   return fromPersistenceRow(res?.data).object
 }
 
-export async function updateLayerObject(mapId: string, objectId: string, patch: Partial<LayerObject>): Promise<LayerObject> {
-  const existingRow = await findRow(mapId, objectId)
+export async function updateLayerObject(mapId: string, objectId: string, patch: Partial<LayerObject>, options: { fresh?: boolean } = {}): Promise<LayerObject> {
+  const existingRow = await findRow(mapId, objectId, options)
 
   if (!existingRow) {
     throw createError({ statusCode: 404, statusMessage: 'Layer object not found' })

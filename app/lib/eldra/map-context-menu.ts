@@ -9,7 +9,7 @@
 
 export type MapMenuMode = 'play' | 'build'
 
-export type MapObjectKind = 'pin' | 'label' | 'road' | 'overlay' | 'token'
+export type MapObjectKind = 'pin' | 'label' | 'road' | 'overlay' | 'token' | 'area-template'
 
 export type MapMenuTarget =
   | { kind: 'map', x: number, y: number }
@@ -36,6 +36,10 @@ export type MapMenuActionId =
   | 'locate'
   | 'place-portrait'
   | 'measure'
+  | 'add-quick-overlay'
+  | 'edit-area'
+  | 'toggle-area-visibility'
+  | 'remove-area'
 
 export type MapMenuAction = {
   id: MapMenuActionId
@@ -66,11 +70,16 @@ export type MapMenuFacts = {
   measuring?: boolean
   // For a token target.
   token?: { canMove: boolean, canManage: boolean, visibility?: 'world' | 'private', hasSheet: boolean, hasArticle: boolean, hasStatBlock?: boolean, hasCharacterSheet?: boolean }
+  // Quick Overlays (Area Templates). `available` false = the map has no usable
+  // scale yet; `reason` says what to do about it (differs for who can set it).
+  quickOverlay?: { available: boolean, reason?: string }
+  // For an area-template target.
+  areaTemplate?: { canManage: boolean, visibility?: 'world' | 'private' }
   // For a portrait target.
   portrait?: { canPlace: boolean, placed: boolean, hasCharacterSheet?: boolean }
 }
 
-const MAP_OBJECT_KINDS: readonly string[] = ['pin', 'label', 'road', 'overlay', 'token']
+const MAP_OBJECT_KINDS: readonly string[] = ['pin', 'label', 'road', 'overlay', 'token', 'area-template']
 
 export function isMapObjectKind(value: unknown): value is MapObjectKind {
   return typeof value === 'string' && MAP_OBJECT_KINDS.includes(value)
@@ -135,8 +144,20 @@ function measureActions(facts: MapMenuFacts): MapMenuAction[] {
   return [{ id: 'measure', label: facts.measuring ? 'Measure from here' : 'Measure' }]
 }
 
+// "Add Quick Overlay…" opens a Circle / Rectangle picker; shown (disabled, with the
+// reason) when the map has no usable scale, so the menu is honest about why.
+function quickOverlayAction(facts: MapMenuFacts): MapMenuAction {
+  const available = facts.quickOverlay?.available !== false
+  return {
+    id: 'add-quick-overlay',
+    label: 'Add Quick Overlay…',
+    picker: true,
+    ...(available ? {} : { disabledReason: facts.quickOverlay?.reason || 'Set this map\'s scale first' })
+  }
+}
+
 function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
-  if (facts.mode === 'build') return [...mapCreationActions(facts, 'point'), ...measureActions(facts)]
+  if (facts.mode === 'build') return [...mapCreationActions(facts, 'point'), quickOverlayAction(facts), ...measureActions(facts)]
 
   const actions: MapMenuAction[] = []
   if (facts.isManager) actions.push({ id: 'add-combatant', label: 'Add Combatant…' })
@@ -154,11 +175,25 @@ function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
     picker: true,
     ...(facts.locatableCharacters > 0 ? {} : { disabledReason: facts.needsPartyChoice ? 'Choose a Party first' : 'No one is placed on this map' })
   })
+  actions.push(quickOverlayAction(facts))
   actions.push(...measureActions(facts))
   return actions
 }
 
+function areaTemplateActions(facts: MapMenuFacts): MapMenuAction[] {
+  const area = facts.areaTemplate
+  const actions: MapMenuAction[] = [{ id: 'inspect', label: 'Inspect' }]
+  if (area?.canManage) {
+    actions.push({ id: 'edit-area', label: 'Edit Dimensions / Appearance…' })
+    actions.push({ id: 'toggle-area-visibility', label: area.visibility === 'world' ? 'Hide from Players' : 'Reveal to Players' })
+    // Removes this one effect instance; nothing it was drawn for is changed.
+    actions.push({ id: 'remove-area', label: 'Remove Overlay…', destructive: true, confirmMessage: 'Only this overlay is removed. No character, token or spell is changed.' })
+  }
+  return actions
+}
+
 function objectActions(target: Extract<MapMenuTarget, { id: string }> & { kind: MapObjectKind }, facts: MapMenuFacts): MapMenuAction[] {
+  if (target.kind === 'area-template') return areaTemplateActions(facts)
   if (target.kind === 'token') {
     const actions: MapMenuAction[] = [{ id: 'inspect', label: 'Inspect' }]
     const token = facts.token
@@ -196,7 +231,7 @@ function portraitActions(facts: MapMenuFacts): MapMenuAction[] {
 
 export function mapMenuActions(target: MapMenuTarget, facts: MapMenuFacts, invocation: MapCreationInvocation = 'point'): MapMenuAction[] {
   // The toolbar's Add… list: creation actions only, none at a coordinate.
-  if (invocation === 'toolbar') return target.kind === 'map' ? mapCreationActions(facts, 'toolbar') : []
+  if (invocation === 'toolbar') return target.kind === 'map' && facts.mode === 'build' ? [...mapCreationActions(facts, 'toolbar'), quickOverlayAction(facts)] : []
   if (target.kind === 'map') return emptyMapActions(facts)
   if (target.kind === 'portrait') return portraitActions(facts)
   return objectActions(target, facts)
@@ -222,7 +257,7 @@ export type ContextCandidate = {
 export function candidatesForMode(candidates: ContextCandidate[], mode: MapMenuMode): ContextCandidate[] {
   return mode === 'build'
     ? candidates
-    : candidates.filter(candidate => candidate.kind === 'pin' || candidate.kind === 'token')
+    : candidates.filter(candidate => candidate.kind === 'pin' || candidate.kind === 'token' || candidate.kind === 'area-template')
 }
 
 export type ContextTargetDecision =

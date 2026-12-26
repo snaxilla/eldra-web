@@ -49,7 +49,7 @@ async function loadUploadedImageExtent(imageFile: unknown): Promise<MapExtent | 
   }
 }
 
-async function loadRecord(mapId: string): Promise<MapScaleRecord> {
+export async function loadRecord(mapId: string): Promise<MapScaleRecord> {
   const res = (await directusServiceRequest('/items/maps', {
     method: 'GET',
     query: { filter: { id: { _eq: mapId } }, fields: FIELDS, limit: 1 }

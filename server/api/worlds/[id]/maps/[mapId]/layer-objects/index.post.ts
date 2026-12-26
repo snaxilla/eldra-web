@@ -36,6 +36,12 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, statusMessage: 'object.objectId is required' })
   }
 
+  // Area templates have their own route (ownership, per-template visibility and
+  // Player access live there); the generic route would skip all of it.
+  if (String(object.objectType || '').toLowerCase() === 'area-template') {
+    throw createError({ statusCode: 400, statusMessage: 'Use the area-templates route for overlays.' })
+  }
+
   // Text/Labels layer pass -- server-side validation for the 'label'
   // object type only. Every other objectType (image-overlay, road, ...)
   // is persisted exactly as before, unvalidated -- deliberately not

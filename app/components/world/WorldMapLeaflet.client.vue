@@ -15,6 +15,8 @@ import { versionedTileUrlTemplate } from './mapTileUrlVersion'
 import { buildMapPinSvgMarkup } from '~/lib/eldra/map-pin-render'
 import type { MapPinArtworkAdjustment } from '~/lib/eldra/map-pin-styles'
 import type { MeasureRenderModel } from '~/lib/eldra/map-measure'
+import type { MapScale } from '~/lib/eldra/map-scale'
+import { createAreaTemplateLayer, type AreaChange, type AreaRenderItem } from '~/lib/eldra/area-template-layer'
 import { overlayRectFromGeometry, translateOverlayRect, type MapExtent, type OverlayRect } from '~/lib/eldra/image-overlay'
 import { makeLabelHtml, nativeResolutionZoomFor, resolveLabelScaleFactor } from './mapLabelRender'
 import {
@@ -305,7 +307,7 @@ const props = defineProps<{
   // object row is clicked. A NEW object (fresh `nonce`) per click, so
   // clicking the already-selected row refocuses it. View-only: never
   // alters selection, scene data or coordinates.
-  focusRequest?: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'; objectId: string; nonce: number; highlight?: boolean } | null
+  focusRequest?: { kind: 'pin' | 'label' | 'road' | 'overlay' | 'token' | 'area-template'; objectId: string; nonce: number; highlight?: boolean } | null
   // Personal ruler / scale calibration. `measureMode` means a measuring tool
   // owns the map's clicks: a plain click or tap reports a point (a drag still
   // pans, the wheel/pinch still zooms) and nothing underneath -- pin, token,
@@ -314,6 +316,14 @@ const props = defineProps<{
   // own coordinate functions. Never persisted, never part of the scene.
   measureMode?: boolean
   measure?: MeasureRenderModel | null
+  // Quick Overlays (Area Templates). The saved scale sizes them (their real-world
+  // dimensions are the stored truth); the selected id shows handles; `areaDraft`
+  // is the editor's unsaved preview. `pickMode` = the viewer is choosing where a
+  // new one goes: a plain click reports a point and nothing underneath receives it.
+  areaScale?: MapScale | null
+  selectedAreaTemplateId?: string | null
+  areaDraft?: AreaRenderItem | null
+  pickMode?: boolean
 }>()
 
 // Named-tuple defineEmits syntax (this repo's own established convention --
@@ -339,6 +349,10 @@ const emit = defineEmits<{
   'select-label': [id: string, options?: { force?: boolean }]
   'select-overlay': [id: string, options?: { force?: boolean }]
   'select-token': [id: string]
+  'select-area-template': [id: string]
+  // One change per completed gesture (never mid-drag); real-world metres.
+  'change-area-template': [id: string, change: AreaChange]
+  'pick-point': [point: { x: number; y: number }]
   // The map's own extent in pin/object coordinate space (tiled: original
   // pixel size; untiled: image size). Overlays are authored in this space.
   'map-extent': [extent: { width: number; height: number }]
@@ -441,6 +455,8 @@ function flashToken(objectId: string) {
   }, LOCATE_HIGHLIGHT_MS)
 }
 let tokenLayer: LeafletLayerGroupLike | null = null
+// Quick Overlays: drawing and gestures live in app/lib/eldra/area-template-layer.ts.
+let areaLayer: ReturnType<typeof createAreaTemplateLayer> | null = null
 let labelLayer: LeafletLayerGroupLike | null = null
 let roadRubberBandLine: any = null
 let roadDraftLastVertex: any = null
@@ -581,6 +597,7 @@ const resolvedRoads = computed<StackedObject[]>(() => collectStackedObjects('roa
 
 const resolvedLabels = computed<StackedObject[]>(() => collectStackedObjects('labels', 'label'))
 const resolvedTokens = computed<StackedObject[]>(() => collectStackedObjects('tokens', 'token'))
+const resolvedAreaTemplates = computed<StackedObject[]>(() => collectStackedObjects('effects', 'area-template'))
 
 // ---- Real stacking across Leaflet panes ----------------------------------
 // One Leaflet pane per stack layer, z-indexed by the layer's rank and given
@@ -861,6 +878,10 @@ async function ensureMap() {
   })
 
   map.on('click', (e: any) => {
+    if (props.pickMode) {
+      emit('pick-point', coordsFromLatLng(e.latlng))
+      return
+    }
     if (props.measureMode) {
       emit('measure-point', coordsFromLatLng(e.latlng))
       return
@@ -1034,6 +1055,8 @@ function clearMap() {
     map.removeLayer(tokenLayer)
     tokenLayer = null
   }
+
+  areaLayer?.clear()
 
   if (tileLayer && map) {
     map.removeLayer(tileLayer)
@@ -1369,6 +1392,8 @@ function beginObjectDrag(
 // as-is) candidate whose on-screen hit area covers `containerPoint`. Pure
 // screen-pixel hit-testing; the actual decision (single/preferred/
 // ambiguous/none) is resolveHitDecision's job, not this function's.
+const AREA_OUTLINE_HIT_PX = 12
+
 function findMovableHitCandidates(containerPoint: { x: number; y: number }, forContextMenu = false): MoveCandidate[] {
   const candidates: MoveCandidate[] = []
 
@@ -1446,6 +1471,14 @@ function findMovableHitCandidates(containerPoint: { x: number; y: number }, forC
     }
   }
 
+  // Quick Overlays answer a right-click only on their OUTLINE (never their
+  // interior), so a big effect never hides what is under it.
+  if (forContextMenu && areaLayer) {
+    for (const hit of areaLayer.outlineCandidates(containerPoint, AREA_OUTLINE_HIT_PX)) {
+      candidates.push({ kind: 'area-template', objectId: hit.id, label: hit.label, distancePx: hit.distancePx, stackRank: hit.stackRank })
+    }
+  }
+
   // Outside the Move tool only pins and tokens respond to a click, so only
   // they are offered.
   return props.moveMode || forContextMenu ? candidates : candidates.filter((candidate) => candidate.kind === 'pin' || candidate.kind === 'token')
@@ -1507,6 +1540,8 @@ function startMoveGesture(kind: MovableObjectKind, objectId: string, nativeEvent
   if (decision.decision === 'none') return
 
   const target = decision.candidate
+  // Quick Overlays have their own handles; they are never Move-tool drag targets.
+  if (target.kind === 'area-template') return
   const registered = moveTargets.get(moveTargetKey(target.kind, target.objectId))
   if (!registered) return
 
@@ -2015,6 +2050,58 @@ function offerStackedTokens(nativeEvent: MouseEvent | undefined): boolean {
   return true
 }
 
+function areaItemFrom(object: StackedObject): AreaRenderItem {
+  const p = (object.properties ?? {}) as Record<string, unknown>
+  return {
+    id: String(object.objectId),
+    layerId: String(object.stackLayerId),
+    stackRank: Number(object.stackRank ?? 0),
+    order: Number(object.orderInLayer ?? 0),
+    locked: object.stackLocked === true || p.locked === true,
+    shape: p.shape === 'rectangle' ? 'rectangle' : 'circle',
+    label: String(object.name ?? p.label ?? ''),
+    x: Number(object.geometry?.coordinates?.x),
+    y: Number(object.geometry?.coordinates?.y),
+    radiusMeters: p.radiusMeters as number | undefined,
+    widthMeters: p.widthMeters as number | undefined,
+    heightMeters: p.heightMeters as number | undefined,
+    displayUnit: (p.displayUnit ?? 'ft') as AreaRenderItem['displayUnit'],
+    color: String(object.style?.color ?? '#ff7a3d'),
+    fillOpacity: Number(object.style?.fillOpacity ?? 0.3),
+    visibility: p.visibility === 'private' ? 'private' : 'world',
+    canManage: p.canManage === true
+  }
+}
+
+function ensureAreaLayer() {
+  if (areaLayer || !L || !map) return
+  areaLayer = createAreaTemplateLayer({
+    L,
+    getMap: () => map,
+    mapPointFor: (point) => mapPointFor(point),
+    coordsFromLatLng: (latlng) => coordsFromLatLng(latlng),
+    paneFor: (layerId) => paneFor(layerId),
+    getScale: () => props.areaScale ?? null,
+    getExtent: () => mapExtent,
+    isInteractive: () => !props.measureMode && !props.pickMode,
+    getSelectedId: () => props.selectedAreaTemplateId ?? null,
+    onSelect: (id) => emit('select-area-template', id),
+    onChange: (id, change) => emit('change-area-template', id, change)
+  })
+}
+
+function renderAreaTemplates() {
+  if (!L || !map) return
+  ensureAreaLayer()
+  const draft = props.areaDraft ?? null
+  const items = (resolvedAreaTemplates.value || [])
+    .map(areaItemFrom)
+    // The editor's preview replaces the saved template it is editing.
+    .filter((item) => !draft || draft.id !== item.id)
+  if (draft) items.push({ ...draft, draft: true })
+  areaLayer?.render(items)
+}
+
 function renderTokens() {
   if (!L || !map || !currentBounds) return
   // Same guard as renderPins: never rebuild the element being dragged.
@@ -2387,6 +2474,13 @@ function focusTargetFor(request: NonNullable<typeof props.focusRequest>): FocusT
     return { kind: 'extent', bounds: L.latLngBounds(latLngs) as BoundsLike }
   }
 
+  if (request.kind === 'area-template') {
+    const area = (resolvedAreaTemplates.value || []).find((candidate) => String(candidate.objectId) === id)
+    const item = area ? areaItemFrom(area) : null
+    const box = item && areaLayer ? areaLayer.boundsOf(item) : null
+    return box ? { kind: 'extent', bounds: L.latLngBounds([mapPointFor(box.min), mapPointFor(box.max)]) as BoundsLike } : null
+  }
+
   if (request.kind === 'token') {
     const token = (resolvedTokens.value || []).find((candidate) => String(candidate.objectId) === id)
     const position = token ? tokenPosition(token) : null
@@ -2664,6 +2758,7 @@ async function renderMap() {
 
   renderPins()
   renderTokens()
+  renderAreaTemplates()
 }
 
 watch(
@@ -2773,7 +2868,14 @@ watch(
     renderPins()
     renderLabels()
     renderTokens()
+    renderAreaTemplates()
   },
+  { deep: true }
+)
+
+watch(
+  () => [props.areaScale, props.selectedAreaTemplateId, props.areaDraft, props.measureMode, props.pickMode] as const,
+  () => renderAreaTemplates(),
   { deep: true }
 )
 
@@ -2941,7 +3043,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="absolute inset-0 overflow-hidden bg-[#09111a]" :class="{ 'eldra-measuring': measureMode }">
+  <div class="absolute inset-0 overflow-hidden bg-[#09111a]" :class="{ 'eldra-measuring': measureMode || pickMode }">
     <div ref="rootEl" class="h-full w-full" />
   </div>
 </template>
@@ -2961,6 +3063,47 @@ onBeforeUnmount(() => {
 .eldra-measuring :deep(.leaflet-container),
 .eldra-measuring :deep(.leaflet-grab) {
   cursor: crosshair;
+}
+
+/* Quick Overlays (Area Templates): the label never takes a pointer event; only
+   the outline's wide stroke and the handles do. */
+:deep(.eldra-area-label-icon) {
+  background: none;
+  border: none;
+  overflow: visible;
+  pointer-events: none;
+}
+:deep(.eldra-area-label) {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.25;
+  color: #fff;
+  text-shadow: 0 0 3px #000, 0 0 3px #000, 0 0 6px #000;
+  pointer-events: none;
+}
+:deep(.eldra-area-hit) {
+  cursor: pointer;
+}
+:deep(.eldra-area-handle) {
+  background: #fff;
+  border: 2px solid #111;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.45);
+  cursor: nwse-resize;
+  touch-action: none;
+}
+:deep(.eldra-area-handle-corner) {
+  border-radius: 3px;
+}
+:deep(.eldra-area-handle-radius) {
+  cursor: ew-resize;
+}
+:deep(.eldra-area-handle-move) {
+  background: rgba(255, 255, 255, 0.85);
+  cursor: move;
 }
 
 :deep(.eldra-measure-icon) {
@@ -3093,6 +3236,10 @@ onBeforeUnmount(() => {
 :deep(.leaflet-pane.leaflet-shadow-pane),
 :deep(.leaflet-pane.leaflet-marker-pane) {
   z-index: 1000 !important;
+}
+
+:deep(.leaflet-pane.eldra-area-handle-pane) {
+  z-index: 900 !important;
 }
 
 :deep(.leaflet-pane.leaflet-tooltip-pane) {

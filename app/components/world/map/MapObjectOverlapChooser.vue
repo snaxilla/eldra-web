@@ -7,7 +7,7 @@
 // viewport point the pointerdown landed on (clientX/clientY), since that's
 // the only coordinate space available before any one candidate is chosen.
 export type OverlapCandidate = {
-  kind: 'pin' | 'label' | 'road' | 'overlay' | 'token'
+  kind: 'pin' | 'label' | 'road' | 'overlay' | 'token' | 'area-template'
   objectId: string
   label: string
   distancePx: number
@@ -32,6 +32,7 @@ const kindLabel: Record<OverlapCandidate['kind'], string> = {
   road: 'Road',
   overlay: 'Overlay',
   token: 'Token',
+  'area-template': 'Quick overlay',
 }
 
 // Keeps the popover on-screen near the click point without needing a

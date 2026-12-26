@@ -136,7 +136,9 @@ export function distanceToPolyline(point: MapPoint, positions: MapPoint[]): numb
 }
 
 export type MoveCandidate = {
-  kind: MovableObjectKind
+  // 'area-template' (Quick Overlays) is a context-menu / chooser target only;
+  // it is never a Move-tool drag target (it has its own handles).
+  kind: MovableObjectKind | 'area-template'
   objectId: string
   label: string
   distancePx: number

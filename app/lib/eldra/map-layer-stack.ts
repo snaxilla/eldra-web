@@ -23,7 +23,7 @@
 //   scene_layer_objects.layer_id values and maps.layer_visibility keys keep
 //   their meaning with no data rewrite.
 
-export const LAYER_CONTENT_TYPES = ['pins', 'image-overlays', 'roads', 'labels', 'tokens'] as const
+export const LAYER_CONTENT_TYPES = ['pins', 'image-overlays', 'roads', 'labels', 'tokens', 'effects'] as const
 export type LayerContentType = typeof LAYER_CONTENT_TYPES[number]
 
 export const BASE_MAP_LAYER_ID = 'base-map'
@@ -46,7 +46,8 @@ export const CONTENT_TYPE_LABELS: Record<LayerContentType, string> = {
   'image-overlays': 'Image Overlays',
   'roads': 'Roads',
   'labels': 'Text / Labels',
-  'tokens': 'Tokens'
+  'tokens': 'Tokens',
+  'effects': 'Area Effects'
 }
 
 export const CONTENT_TYPE_OBJECT_NOUN: Record<LayerContentType, string> = {
@@ -54,7 +55,8 @@ export const CONTENT_TYPE_OBJECT_NOUN: Record<LayerContentType, string> = {
   'image-overlays': 'overlay',
   'roads': 'road',
   'labels': 'label',
-  'tokens': 'token'
+  'tokens': 'token',
+  'effects': 'area effect'
 }
 
 export function isLayerContentType(value: unknown): value is LayerContentType {
@@ -67,6 +69,7 @@ const DEFAULT_LAYER_SPECS: Array<{ layerId: string; name: string; contentType: L
   { layerId: 'image-overlays', name: 'Image Overlays', contentType: 'image-overlays' },
   { layerId: 'roads', name: 'Roads', contentType: 'roads' },
   { layerId: 'pins', name: 'Pins', contentType: 'pins' },
+  { layerId: 'effects', name: 'Area Effects', contentType: 'effects' },
   { layerId: 'tokens', name: 'Tokens', contentType: 'tokens' },
   { layerId: 'labels', name: 'Text / Labels', contentType: 'labels' }
 ]
@@ -86,6 +89,24 @@ export function buildDefaultStack(): StackLayer[] {
 export function withTokenLayer(layers: StackLayer[]): StackLayer[] {
   if (layers.some((layer) => layer.contentType === 'tokens')) return layers
   return [...layers, { layerId: 'tokens', name: 'Tokens', contentType: 'tokens', locked: false, opacity: 1, members: [] }]
+}
+
+// Same idea for Quick Overlays / Area Templates: a stack saved before they
+// existed gains the default Area Effects layer in memory, directly BELOW the
+// topmost Tokens layer (so a token is never covered by an effect), and the next
+// structural write stores it. No data migration.
+export function withEffectsLayer(layers: StackLayer[]): StackLayer[] {
+  if (layers.some((layer) => layer.contentType === 'effects')) return layers
+  const effects: StackLayer = { layerId: 'effects', name: 'Area Effects', contentType: 'effects', locked: false, opacity: 1, members: [] }
+  let tokensIndex = -1
+  layers.forEach((layer, index) => { if (layer.contentType === 'tokens') tokensIndex = index })
+  if (tokensIndex < 0) return [...layers, effects]
+  return [...layers.slice(0, tokensIndex), effects, ...layers.slice(tokensIndex)]
+}
+
+// Every default layer a stored stack may predate.
+export function withRequiredLayers(layers: StackLayer[]): StackLayer[] {
+  return withEffectsLayer(withTokenLayer(layers))
 }
 
 export function isDefaultLayerId(layerId: string): boolean {

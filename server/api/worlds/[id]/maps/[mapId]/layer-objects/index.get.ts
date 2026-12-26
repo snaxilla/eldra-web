@@ -29,7 +29,9 @@ export default defineEventHandler(async (event) => {
   const query = getQuery(event)
   const layerFilter = query.layerId ? String(query.layerId) : undefined
 
-  const stored = await listLayerObjects(mapId)
+  // Area templates are listed only by their own route, which applies their
+  // ownership and per-template visibility; they never appear here.
+  const stored = (await listLayerObjects(mapId)).filter((entry) => String(entry.object.objectType || '').toLowerCase() !== 'area-template')
 
   // AUTHORED LAYER STACK. Which layer an object belongs to -- and its order
   // inside it -- comes from the map's layer stack (members), not from the

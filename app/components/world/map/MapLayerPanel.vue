@@ -215,7 +215,7 @@ function onOpacity(layerId: string, event: Event) {
 // ---- object rows -----------------------------------------------------------
 function isSelected(kind: LayerContentType, objectId: string) {
   const selectedKind = props.selected?.kind
-  const map: Record<LayerContentType, string> = { 'pins': 'pin', 'roads': 'road', 'labels': 'label', 'image-overlays': 'overlay', 'tokens': 'token' }
+  const map: Record<LayerContentType, string> = { 'pins': 'pin', 'roads': 'road', 'labels': 'label', 'image-overlays': 'overlay', 'tokens': 'token', 'effects': 'area-template' }
   return selectedKind === map[kind] && String(props.selected?.id) === String(objectId)
 }
 

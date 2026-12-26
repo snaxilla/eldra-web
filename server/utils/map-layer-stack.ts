@@ -26,7 +26,7 @@ import {
   newLayerId,
   normalizeLayerName,
   resolvePlacements,
-  withTokenLayer,
+  withRequiredLayers,
   type LayerContentType,
   type PlacementObject,
   type StackLayer
@@ -97,7 +97,7 @@ export async function loadMapLayerStack(mapId: string): Promise<LoadedStack> {
   if (!result.ok) throw persistenceError(result)
 
   if (!result.row) return { revision: 0, persisted: false, layers: buildDefaultStack() }
-  return { revision: result.row.revision, persisted: true, layers: withTokenLayer(result.row.layers) }
+  return { revision: result.row.revision, persisted: true, layers: withRequiredLayers(result.row.layers) }
 }
 
 export function visibleLayersFor(layers: StackLayer[], viewer: Pick<StackViewer, 'canSeeLayer'>): StackLayer[] {
@@ -111,7 +111,7 @@ export function visibleLayersFor(layers: StackLayer[], viewer: Pick<StackViewer,
 async function ensurePersisted(mapId: string): Promise<StackRow> {
   const ensured = await getMapLayerStackStore().ensure(mapId, buildDefaultStack())
   if (!ensured.ok) throw persistenceError(ensured)
-  return { ...ensured.row, layers: withTokenLayer(ensured.row.layers) }
+  return { ...ensured.row, layers: withRequiredLayers(ensured.row.layers) }
 }
 
 // Writes the placement of objects no layer names yet into `members`
@@ -137,7 +137,7 @@ async function reconcileMembers(mapId: string, catalog: ObjectCatalog, contentTy
     if (!additions.size) continue
 
     const outcome = await store.mutate<undefined>(mapId, {}, (stored) => {
-      const current = { ...stored, layers: withTokenLayer(stored.layers) }
+      const current = { ...stored, layers: withRequiredLayers(stored.layers) }
       const named = new Set(current.layers.flatMap((layer) => layer.members))
       return {
         ok: true,
@@ -195,7 +195,7 @@ async function runStructural<T>(
   const outcome = await getMapLayerStackStore().mutate<T>(
     mapId,
     { expectedRevision: expectedRevision ?? null },
-    (current) => plan({ ...current, layers: withTokenLayer(current.layers) })
+    (current) => plan({ ...current, layers: withRequiredLayers(current.layers) })
   )
   if (!outcome.ok) throwForOutcome(outcome)
   return {

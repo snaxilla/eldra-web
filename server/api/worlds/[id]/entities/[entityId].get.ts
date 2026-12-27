@@ -197,6 +197,16 @@ export default defineEventHandler(async (event) => {
     })
   }
 
+  // Encounters (and their stored state) are served ONLY by the encounter
+  // routes, which project them per viewer. Never through the generic detail
+  // route, whose raw `blocks` would expose hidden combatants.
+  if (String(entity.entity_type) === 'encounter') {
+    throw createError({
+      statusCode: 404,
+      statusMessage: 'Entity not found in this world'
+    })
+  }
+
   // READ-VISIBILITY POLICY pass -- same 404 the world-mismatch check
   // above already uses, deliberately: a 403 here would confirm "this
   // entity exists, you just can't read it," which the existing

@@ -16,7 +16,7 @@ import {
   type WindowRect
 } from '~/lib/eldra/floating-window'
 
-export type FloatingWindowKind = 'enemy-statblock' | 'character-sheet'
+export type FloatingWindowKind = 'enemy-statblock' | 'character-sheet' | 'encounter-roster'
 
 export type FloatingWindowEntry = {
   id: string

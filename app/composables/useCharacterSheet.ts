@@ -51,6 +51,7 @@ import type { PresentationEntry } from '~/lib/content-presentation'
 import { emptyCharacterNotes, type StoredCharacterNotes } from '~/lib/characters/character-notes'
 import { emptyCharacterHealth, type StoredCharacterHealth } from '~/lib/characters/health'
 import type { AssembledInventoryItem } from '~/lib/characters/inventory'
+import type { EncounterView } from '~/lib/encounters/view-types'
 import {
   deriveSpellSlotLevels,
   SLOT_TABLE_BY_CASTER_TYPE,
@@ -129,33 +130,9 @@ type ActionsResponse =
   | { available: true; actions: CharacterAction[] }
   | { available: false; reason: string; message?: string }
 
-export type EncounterConditionView = {
-  id: string
-  conditionId: string
-  label: string
-  duration: number | null
-  source?: string
-}
-
-export type EncounterCombatantView = {
-  characterId: string
-  characterTitle: string
-  initiative: number
-  isCurrentTurn: boolean
-  conditions: EncounterConditionView[]
-}
-
-export type EncounterConditionOption = { id: string; label: string }
-
-export type EncounterView = {
-  id: string
-  title: string
-  status: 'active' | 'ended'
-  round: number
-  turnOrder: EncounterCombatantView[]
-  currentCombatant: EncounterCombatantView | null
-  availableConditions: EncounterConditionOption[]
-}
+export type {
+  EncounterCombatantView, EncounterConditionOption, EncounterConditionView, EncounterView
+} from '~/lib/encounters/view-types'
 
 const SECTION_LABELS: Record<'species' | 'class' | 'background', string> = {
   species: 'Species',
@@ -584,7 +561,7 @@ export async function useCharacterSheet(worldId: Ref<string>, characterId: Ref<s
   const encounterError = ref('')
 
   const isInSelectedEncounter = computed(() =>
-    encounterView.value?.turnOrder.some((c) => c.characterId === characterId.value) ?? false
+    encounterView.value?.combatants.some((c) => c.characterId === characterId.value) ?? false
   )
 
   async function loadEncounterView() {
@@ -611,7 +588,7 @@ export async function useCharacterSheet(worldId: Ref<string>, characterId: Ref<s
   watch(selectedEncounterId, loadEncounterView)
 
   const myCombatant = computed(() =>
-    encounterView.value?.turnOrder.find((c) => c.characterId === characterId.value) ?? null
+    encounterView.value?.combatants.find((c) => c.characterId === characterId.value) ?? null
   )
 
   const encounter = reactive({

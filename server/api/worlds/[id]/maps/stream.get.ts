@@ -16,10 +16,16 @@
 // happens where it already did: the real GET routes a client calls after
 // being told something changed.
 import { createError, defineEventHandler, getRouterParam } from 'h3'
-import { requireCapability } from '../../../../utils/authorization'
-import { mapRealtimeBridgeStatus, registerMapRealtimeClient } from '../../../../utils/map-realtime-bridge'
+import { can, requireCapability } from '../../../../utils/authorization'
+import { mapRealtimeBridgeStatus, registerMapRealtimeClient, sweepMapRealtimeClient } from '../../../../utils/map-realtime-bridge'
+import { createStreamSessionFromEvent } from '../../../../utils/stream-session'
 
-function sseEvent(eventName: string, payload: any) {
+// Also the sweep period: revalidates the session, the maximum age and the
+// account's CURRENT membership/management rights, so a removal or demotion
+// with no event to deliver is still noticed within about this long.
+const SWEEP_MS = 10_000
+
+function sseEvent(eventName: string, payload: unknown) {
   return `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`
 }
 
@@ -50,13 +56,24 @@ export default defineEventHandler(async (event) => {
     'X-Accel-Buffering': 'no'
   })
 
-  const send = (payload: any) => {
+  const write = (eventName: string, payload: unknown) => {
     if (res.destroyed || res.writableEnded) return
 
-    res.write(sseEvent('map-visibility', payload))
+    res.write(sseEvent(eventName, payload))
   }
 
-  const unregister = registerMapRealtimeClient({ worldId, send })
+  const registration = registerMapRealtimeClient({
+    worldId,
+    accountId: principal.accountId,
+    session: await createStreamSessionFromEvent(event),
+    // The role at connect time is only the starting value: it is re-derived
+    // from current rights before every delivery and on every sweep.
+    manager: can(principal, 'world.session.run', { kind: 'world', worldId }),
+    send: (payload) => write('map-visibility', payload),
+    sendNamed: write,
+    close: () => { if (!res.writableEnded) res.end() }
+  })
+  const unregister = registration.unregister
 
   res.write(sseEvent('ready', {
     worldId,
@@ -68,15 +85,20 @@ export default defineEventHandler(async (event) => {
 
     res.write(`: keep-alive ${Date.now()}\n\n`)
   }, 25000)
+  const sweep = setInterval(() => {
+    void sweepMapRealtimeClient(registration.id).catch(() => {})
+  }, SWEEP_MS)
 
   await new Promise<void>((resolve) => {
     const cleanup = () => {
       clearInterval(keepAlive)
+      clearInterval(sweep)
       unregister()
       resolve()
     }
 
     event.node.req.on('close', cleanup)
     event.node.req.on('aborted', cleanup)
+    res.on('close', cleanup)
   })
 })

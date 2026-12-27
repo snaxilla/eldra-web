@@ -55,6 +55,18 @@ export default defineEventHandler(async (event) => {
     })
   }
 
+  // PERMANENT DELETION OF AN ENCOUNTER IS DEFERRED. An encounter is ended
+  // (archived), never purged: its revisions are the canonical record, and
+  // removing the entity row while leaving revisions/slot rows behind is the
+  // one path that could orphan them. A purge needs its own design (revisions,
+  // slot, roll links, retention) and is not offered here.
+  if (String(entity.entity_type) === 'encounter') {
+    throw createError({
+      statusCode: 409,
+      statusMessage: 'Encounters are ended, not deleted. End it from the roster; ended encounters are kept.'
+    })
+  }
+
   await deleteMany('block_instances', entityId)
   await deleteMany('entity_actions', entityId)
   await deleteMany('entity_statblocks', entityId)

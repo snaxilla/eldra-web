@@ -12,7 +12,10 @@
 
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
+  __setMapRealtimeDepsForTesting,
   broadcastMapVisibilityChanged,
+  revalidateMapRealtimeWorld,
+  sweepMapRealtimeClient,
   mapRealtimeBridgeStatus,
   registerMapRealtimeClient
 } from '../../../server/utils/map-realtime-bridge'
@@ -133,5 +136,100 @@ describe('map-realtime-bridge', () => {
 
     expect(status.transport).toBe('eldra-local-sse')
     expect(status.clients).toBeGreaterThanOrEqual(2)
+  })
+
+  it('a managers-only broadcast reaches managers and never a Player or an unmarked client', () => {
+    const manager = registerAndTrack({ worldId: 'w-aud', manager: true })
+    const player = registerAndTrack({ worldId: 'w-aud', manager: false })
+    const unmarked = registerAndTrack({ worldId: 'w-aud' })
+    cleanups.push(manager.unregister, player.unregister, unmarked.unregister)
+
+    broadcastMapVisibilityChanged('w-aud', 'encounters', 'managers')
+    expect(manager.sends).toHaveLength(1)
+    expect(player.sends).toHaveLength(0)
+    expect(unmarked.sends).toHaveLength(0)
+
+    broadcastMapVisibilityChanged('w-aud', 'encounters')
+    expect(manager.sends).toHaveLength(2)
+    expect(player.sends).toHaveLength(1)
+    expect(unmarked.sends).toHaveLength(1)
+  })
+
+  describe('revalidation of already-connected streams', () => {
+    let access: { member: boolean, manager: boolean }
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+    function connect(worldId: string, manager: boolean) {
+      const sends: Array<{ scope: string }> = []
+      const named: Array<{ name: string, payload: unknown }> = []
+      let closed = false
+      const registration = registerMapRealtimeClient({
+        worldId, accountId: 'acct-1', manager,
+        send: (payload) => sends.push(payload),
+        sendNamed: (name, payload) => named.push({ name, payload }),
+        close: () => { closed = true }
+      })
+      cleanups.push(registration.unregister)
+      return { sends, named, isClosed: () => closed, id: registration.id }
+    }
+
+    beforeEach(() => {
+      access = { member: true, manager: true }
+      __setMapRealtimeDepsForTesting({ now: () => Date.now() + Math.random() * 0, resolveAccess: async () => ({ ...access }) })
+    })
+
+    it('a GM demoted to Player stops receiving manager-only signals and is told to re-read', async () => {
+      const client = connect('w-demote', true)
+      broadcastMapVisibilityChanged('w-demote', 'encounters', 'managers')
+      await flush()
+      expect(client.sends).toHaveLength(1)
+
+      access = { member: true, manager: false }
+      __setMapRealtimeDepsForTesting({ now: () => Date.now() + 10_000, resolveAccess: async () => ({ ...access }) })
+      broadcastMapVisibilityChanged('w-demote', 'encounters', 'managers')
+      await flush()
+      // Only the bare, content-free "re-read" signal -- never the privileged one.
+      expect(client.sends).toHaveLength(2)
+      expect(client.sends[1]!.scope).toBe('encounters')
+      broadcastMapVisibilityChanged('w-demote', 'encounters', 'managers')
+      await flush()
+      expect(client.sends).toHaveLength(2)
+      expect(client.isClosed()).toBe(false)
+    })
+
+    it('a member removed from the World gets access-lost and nothing else, and the stream ends', async () => {
+      const client = connect('w-removed', false)
+      access = { member: false, manager: false }
+      broadcastMapVisibilityChanged('w-removed', 'tokens')
+      await flush()
+      expect(client.sends).toHaveLength(0)
+      expect(client.named.map((n) => n.name)).toEqual(['access-lost'])
+      expect(client.isClosed()).toBe(true)
+      expect(mapRealtimeBridgeStatus().clients).toBeGreaterThanOrEqual(0)
+    })
+
+    it('a membership change is applied immediately, with no event and no sweep', async () => {
+      const client = connect('w-now', true)
+      access = { member: false, manager: false }
+      revalidateMapRealtimeWorld('w-now')
+      await flush()
+      expect(client.named.map((n) => n.name)).toEqual(['access-lost'])
+      expect(client.isClosed()).toBe(true)
+    })
+
+    it('the periodic sweep catches a removal that produced no event', async () => {
+      const client = connect('w-sweep', true)
+      access = { member: false, manager: false }
+      __setMapRealtimeDepsForTesting({ now: () => Date.now() + 10_000, resolveAccess: async () => ({ ...access }) })
+      expect(await sweepMapRealtimeClient(client.id)).toBe(false)
+      expect(client.named.map((n) => n.name)).toEqual(['access-lost'])
+    })
+
+    it('a stream older than the maximum age is told to reconnect through full authentication', async () => {
+      const client = connect('w-age', false)
+      __setMapRealtimeDepsForTesting({ now: () => Date.now() + 11 * 60 * 1000, resolveAccess: async () => ({ ...access }) })
+      expect(await sweepMapRealtimeClient(client.id)).toBe(false)
+      expect(client.named.map((n) => n.name)).toEqual(['reconnect'])
+    })
   })
 })

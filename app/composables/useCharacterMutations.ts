@@ -691,6 +691,9 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
   // this file's header for why all five share one domain.
   // -------------------------------------------------------------------
 
+  // Every writer goes through the canonical encounter writer: each command
+  // carries a fresh `requestId` (exactly-once) and the `expectedRevision` the
+  // sheet last saw (stale-write detection). A 409 hands back the fresh view.
   async function sendEncounterAction(body: Record<string, unknown>) {
     if (!sheet.encounter.selectedId || sheet.encounter.pending) return
 
@@ -700,10 +703,20 @@ export function useCharacterMutations(worldId: Ref<string>, characterId: Ref<str
     try {
       const result = await $fetch<{ ok: true; encounter: EncounterView }>(
         `/api/worlds/${worldId.value}/encounters/${sheet.encounter.selectedId}/actions`,
-        { method: 'POST', body, headers: sheet.sync.headers() }
+        {
+          method: 'POST',
+          body: {
+            ...body,
+            requestId: globalThis.crypto.randomUUID(),
+            expectedRevision: sheet.encounter.view?.revision
+          },
+          headers: sheet.sync.headers()
+        }
       )
       sheet.encounter.view = result.encounter
     } catch (fetchError: any) {
+      const fresh = fetchError?.data?.data?.encounter ?? fetchError?.data?.encounter
+      if (fresh) sheet.encounter.view = fresh
       sheet.encounter.error =
         fetchError?.data?.statusMessage || fetchError?.statusMessage || 'Could not update this encounter'
     } finally {

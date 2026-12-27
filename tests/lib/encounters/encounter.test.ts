@@ -1,386 +1,231 @@
-// Unit tests for app/lib/encounters/encounter.ts -- the pure Encounter
-// model behind the Encounter Management System.
-//
-// Pure module, nothing to mock. Mirrors health.test.ts's own coverage
-// shape: a stored record is re-validated rather than trusted, and every
-// mutation is a total, non-mutating function.
+// Unit tests for app/lib/encounters/encounter.ts -- the pure v2 Encounter model.
 
 import { describe, expect, it } from 'vitest'
 
 import {
-  advanceTurn,
-  applyCondition,
-  computeTurnOrder,
-  emptyEncounterState,
-  endEncounter,
-  joinEncounter,
-  leaveEncounter,
-  normalizeStoredEncounterState,
-  previousTurn,
-  removeCondition,
-  setInitiative,
-  tickConditionDuration,
-  type StoredEncounterState
+  addCombatant, adoptLegacyEncounterState, advanceTurn, applyCondition, emptyEncounterState, endEncounter,
+  normalizeStoredEncounterState, pauseEncounter, previousTurn, publishEncounter, removeCombatant, reopenEncounter,
+  reorderCombatant, resumeEncounter, setEncounterMap, setInitiative, sortByInitiative, startEncounter,
+  tickConditionDuration, turnOrder, unpublishEncounter, type StoredEncounterState
 } from '../../../app/lib/encounters/encounter'
 
-function state(overrides: Partial<StoredEncounterState> = {}): StoredEncounterState {
-  return { ...emptyEncounterState(), ...overrides }
+function must(result: ReturnType<typeof addCombatant>): StoredEncounterState {
+  if (!result.ok) throw new Error(`unexpected failure: ${result.message}`)
+  return result.state
 }
 
-describe('emptyEncounterState', () => {
-  it('starts active, at round 1, with no combatants and no current turn', () => {
-    expect(emptyEncounterState()).toEqual({
-      status: 'active', round: 1, currentTurnCharacterId: null, combatants: []
-    })
+function roster(inits: Array<[string, number | null]>): StoredEncounterState {
+  let state = emptyEncounterState({ title: 'T', mapId: 'map-1' })
+  for (const [id, init] of inits) {
+    state = must(addCombatant(state, { id, key: `character:${id}`, kind: 'character', ref: id, label: id }))
+    if (init !== null) state = must(setInitiative(state, id, init))
+  }
+  return state
+}
+
+const ids = (state: StoredEncounterState) => turnOrder(state).map((c) => c.id)
+
+describe('roster preparation is distinct from turn tracking', () => {
+  it('adding combatants never starts the turn or picks a current combatant', () => {
+    const state = roster([['a', 12], ['b', 8]])
+    expect(state.status).toBe('preparing')
+    expect(state.currentCombatantId).toBeNull()
+  })
+
+  it('a repeated Add of the same key is a no-op success, not a duplicate', () => {
+    const state = roster([['a', 12]])
+    const again = addCombatant(state, { id: 'zzz', key: 'character:a', kind: 'character', ref: 'a', label: 'a' })
+    expect(again.ok && again.changed).toBe(false)
+    expect(again.ok && again.state.combatants).toHaveLength(1)
+  })
+
+  it('Start needs at least one initiative and begins at round 1 on the top of the order', () => {
+    const empty = startEncounter(roster([['a', null]]))
+    expect(empty.ok).toBe(false)
+    const started = must(startEncounter(roster([['a', 5], ['b', 15]])))
+    expect(started.status).toBe('running')
+    expect(started.round).toBe(1)
+    expect(started.currentCombatantId).toBe('b')
   })
 })
 
-describe('normalizeStoredEncounterState', () => {
-  it('returns null for a malformed envelope', () => {
+describe('explicit saved order', () => {
+  it('the first initiative is placed at its sorted position without touching anyone else', () => {
+    let state = roster([['a', 20], ['b', 10], ['c', null]])
+    state = must(setInitiative(state, 'c', 15))
+    expect(ids(state)).toEqual(['a', 'c', 'b'])
+    expect(state.combatants.find((c) => c.id === 'a')!.initiative).toBe(20)
+  })
+
+  it('a tie goes after the existing tied combatants', () => {
+    let state = roster([['a', 10], ['b', 10], ['c', null]])
+    state = must(setInitiative(state, 'c', 10))
+    expect(ids(state)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('editing a number that is already set never reorders', () => {
+    let state = roster([['a', 20], ['b', 10]])
+    state = must(setInitiative(state, 'b', 99))
+    expect(ids(state)).toEqual(['a', 'b'])
+  })
+
+  it('manual reorder moves the combatant and never rewrites an initiative number', () => {
+    let state = roster([['a', 20], ['b', 10], ['c', 5]])
+    state = must(reorderCombatant(state, 'c', 0))
+    expect(ids(state)).toEqual(['c', 'a', 'b'])
+    expect(state.combatants.map((c) => [c.id, c.initiative])).toEqual([['c', 5], ['a', 20], ['b', 10]])
+  })
+
+  it('reordering skips unset combatants and leaves their slots alone', () => {
+    let state = roster([['a', 20], ['b', 10], ['x', null]])
+    const [a, b, x] = state.combatants
+    state = { ...state, combatants: [a!, x!, b!] }
+    state = must(reorderCombatant(state, 'b', 0))
+    expect(ids(state)).toEqual(['b', 'a'])
+    expect(state.combatants.map((c) => c.id)).toEqual(['b', 'x', 'a'])
+  })
+
+  it('sorting by initiative is a deliberate, stable operation', () => {
+    let state = roster([['a', 5], ['b', 15], ['c', 15]])
+    state = must(reorderCombatant(state, 'a', 0))
+    state = must(sortByInitiative(state))
+    expect(ids(state)).toEqual(['b', 'c', 'a'])
+  })
+
+  it('refuses to place a combatant with no initiative in the order', () => {
+    const result = reorderCombatant(roster([['a', null], ['b', 5]]), 'a', 0)
+    expect(result.ok).toBe(false)
+  })
+
+  it('refuses to clear the initiative of the combatant whose turn it is', () => {
+    const state = must(startEncounter(roster([['a', 20], ['b', 10]])))
+    expect(setInitiative(state, 'a', null).ok).toBe(false)
+  })
+})
+
+describe('turn tracking', () => {
+  const started = () => must(startEncounter(roster([['a', 20], ['b', 10], ['c', 5]])))
+
+  it('advances through the order and increments the round on wrap', () => {
+    let state = started()
+    state = must(advanceTurn(state)); expect(state.currentCombatantId).toBe('b')
+    state = must(advanceTurn(state)); expect(state.currentCombatantId).toBe('c')
+    state = must(advanceTurn(state)); expect([state.currentCombatantId, state.round]).toEqual(['a', 2])
+  })
+
+  it('Previous crosses a round boundary back to the last combatant of the prior round', () => {
+    let state = started()
+    for (let i = 0; i < 3; i++) state = must(advanceTurn(state))
+    expect([state.currentCombatantId, state.round]).toEqual(['a', 2])
+    state = must(previousTurn(state))
+    expect([state.currentCombatantId, state.round]).toEqual(['c', 1])
+  })
+
+  it('Previous is a no-op at the very start', () => {
+    const result = previousTurn(started())
+    expect(result.ok && result.changed).toBe(false)
+  })
+
+  it('does not advance unless running', () => {
+    expect(advanceTurn(roster([['a', 5]])).ok).toBe(false)
+    const paused = must(pauseEncounter(started()))
+    expect(advanceTurn(paused).ok).toBe(false)
+    expect(must(advanceTurn(must(resumeEncounter(paused)))).currentCombatantId).toBe('b')
+  })
+
+  it('a late addition and a reorder never move the current turn', () => {
+    let state = must(advanceTurn(started()))
+    state = must(addCombatant(state, { id: 'd', key: 'character:d', kind: 'character', ref: 'd', label: 'd', initiative: 30 }))
+    expect(state.currentCombatantId).toBe('b')
+    state = must(reorderCombatant(state, 'b', 0))
+    expect(state.currentCombatantId).toBe('b')
+    // Previous follows identity in the order as it stands now.
+    expect(must(previousTurn(state)).round).toBe(1)
+  })
+
+  it('removing the current combatant hands the turn to the next one in the order', () => {
+    let state = must(advanceTurn(started()))
+    state = must(removeCombatant(state, 'b'))
+    expect(state.currentCombatantId).toBe('c')
+  })
+
+  it('removing the last combatant of the order while current starts the next round', () => {
+    let state = started()
+    state = must(advanceTurn(must(advanceTurn(state))))
+    state = must(removeCombatant(state, 'c'))
+    expect([state.currentCombatantId, state.round]).toEqual(['a', 2])
+  })
+
+  it('removing everyone leaves no dangling current turn', () => {
+    let state = must(startEncounter(roster([['a', 1]])))
+    state = must(removeCombatant(state, 'a'))
+    expect(state.currentCombatantId).toBeNull()
+  })
+})
+
+describe('pause, end and reopen are distinct', () => {
+  it('ended encounters refuse edits until explicitly reopened, preserving round and turn', () => {
+    let state = must(advanceTurn(must(startEncounter(roster([['a', 20], ['b', 10]])))))
+    state = must(endEncounter(state))
+    expect(addCombatant(state, { id: 'z', key: 'character:z', kind: 'character', ref: 'z', label: 'z' }).ok).toBe(false)
+    expect(resumeEncounter(state).ok).toBe(false)
+    const reopened = must(reopenEncounter(state))
+    expect([reopened.status, reopened.currentCombatantId, reopened.round]).toEqual(['paused', 'b', 1])
+    expect(must(reopenEncounter(must(endEncounter(roster([['a', null]]))))).status).toBe('preparing')
+  })
+})
+
+describe('header and map', () => {
+  it('publishing needs a public title and unpublishing hides it again', () => {
+    expect(publishEncounter(emptyEncounterState(), '  ').ok).toBe(false)
+    const published = must(publishEncounter(emptyEncounterState({ title: 'Secret ambush' }), 'A quiet road'))
+    expect(published.publicTitle).toBe('A quiet road')
+    expect(published.title).toBe('Secret ambush')
+    expect(must(unpublishEncounter(published)).published).toBe(false)
+  })
+
+  it('the map cannot change once an enemy combatant exists', () => {
+    let state = emptyEncounterState({ mapId: 'm1' })
+    state = must(addCombatant(state, { id: 'e', key: 'token:t1', kind: 'enemy', ref: 't1', label: 'Goblin' }))
+    expect(setEncounterMap(state, 'm2').ok).toBe(false)
+  })
+})
+
+describe('conditions', () => {
+  it('apply and tick by combatant id', () => {
+    let state = roster([['a', 5]])
+    state = must(applyCondition(state, 'a', 'poisoned', { duration: 3 }))
+    state = must(tickConditionDuration(state, 'a', 'condition-1', -1))
+    expect(state.combatants[0]!.conditions[0]!.duration).toBe(2)
+  })
+})
+
+describe('storage', () => {
+  it('round-trips a v2 record and rejects anything else', () => {
+    const state = must(startEncounter(roster([['a', 5]])))
+    expect(normalizeStoredEncounterState(JSON.parse(JSON.stringify(state)))).toEqual(state)
+    expect(normalizeStoredEncounterState({ status: 'active', combatants: [] })).toBeNull()
     expect(normalizeStoredEncounterState(null)).toBeNull()
-    expect(normalizeStoredEncounterState('nope')).toBeNull()
-    expect(normalizeStoredEncounterState({})).toBeNull()
   })
 
-  it('reads back a well-formed record unchanged', () => {
-    const stored = { status: 'active', round: 2, currentTurnCharacterId: '1', combatants: [{ characterId: '1', initiative: 15, conditions: [] }] }
-    expect(normalizeStoredEncounterState(stored)).toEqual(stored)
+  it('adopts a v1 record keeping order, conditions, round and the current turn', () => {
+    const adopted = adoptLegacyEncounterState({
+      status: 'active', round: 3, currentTurnCharacterId: '2',
+      combatants: [
+        { characterId: '1', initiative: 8, conditions: [{ id: 'condition-1', conditionId: 'prone', duration: 2 }] },
+        { characterId: '2', initiative: 17, conditions: [] }
+      ]
+    }, { title: 'Old fight', published: true })!
+    expect(adopted.status).toBe('running')
+    expect(adopted.round).toBe(3)
+    expect(adopted.combatants.map((c) => c.ref)).toEqual(['2', '1'])
+    expect(adopted.combatants.find((c) => c.ref === '2')!.id).toBe(adopted.currentCombatantId)
+    expect(adopted.combatants.find((c) => c.ref === '1')!.conditions[0]!.conditionId).toBe('prone')
+    expect(adopted.publicTitle).toBe('Old fight')
   })
 
-  it('drops one malformed combatant without failing the whole record', () => {
-    const result = normalizeStoredEncounterState({
-      status: 'active', round: 1, currentTurnCharacterId: null,
-      combatants: [{ characterId: '1', initiative: 10 }, { initiative: 5 }]
-    })
-    expect(result?.combatants).toHaveLength(1)
-  })
-
-  it('drops a duplicate characterId, keeping the first', () => {
-    const result = normalizeStoredEncounterState({
-      status: 'active', round: 1, currentTurnCharacterId: null,
-      combatants: [{ characterId: '1', initiative: 10 }, { characterId: '1', initiative: 99 }]
-    })
-    expect(result?.combatants).toEqual([{ characterId: '1', initiative: 10, conditions: [] }])
-  })
-
-  it('clamps round to a minimum of 1', () => {
-    expect(normalizeStoredEncounterState({ status: 'active', round: -5, currentTurnCharacterId: null, combatants: [] })?.round).toBe(1)
-  })
-
-  it('degrades a currentTurnCharacterId that names no real combatant to null', () => {
-    const result = normalizeStoredEncounterState({
-      status: 'active', round: 1, currentTurnCharacterId: 'ghost', combatants: [{ characterId: '1', initiative: 10 }]
-    })
-    expect(result?.currentTurnCharacterId).toBeNull()
-  })
-
-  it('defaults an unrecognized status to active', () => {
-    expect(normalizeStoredEncounterState({ status: 'bogus', round: 1, currentTurnCharacterId: null, combatants: [] })?.status).toBe('active')
-  })
-
-  it('preserves negative initiative -- a low Dexterity modifier is legal', () => {
-    const result = normalizeStoredEncounterState({
-      status: 'active', round: 1, currentTurnCharacterId: null, combatants: [{ characterId: '1', initiative: -3 }]
-    })
-    expect(result?.combatants[0]?.initiative).toBe(-3)
-  })
-})
-
-describe('computeTurnOrder', () => {
-  it('sorts descending by initiative', () => {
-    const s = state({ combatants: [{ characterId: 'a', initiative: 5 }, { characterId: 'b', initiative: 20 }, { characterId: 'c', initiative: 12 }] })
-    expect(computeTurnOrder(s).map((c) => c.characterId)).toEqual(['b', 'c', 'a'])
-  })
-
-  it('ties keep join order -- stable sort is the tiebreak, no separate field needed', () => {
-    const s = state({ combatants: [{ characterId: 'first', initiative: 10 }, { characterId: 'second', initiative: 10 }, { characterId: 'third', initiative: 10 }] })
-    expect(computeTurnOrder(s).map((c) => c.characterId)).toEqual(['first', 'second', 'third'])
-  })
-
-  it('does not mutate the input state', () => {
-    const s = state({ combatants: [{ characterId: 'a', initiative: 1 }, { characterId: 'b', initiative: 9 }] })
-    computeTurnOrder(s)
-    expect(s.combatants.map((c) => c.characterId)).toEqual(['a', 'b'])
-  })
-})
-
-describe('joinEncounter', () => {
-  it('adds a new combatant', () => {
-    const result = joinEncounter(emptyEncounterState(), '1', 15)
-    expect(result.combatants).toEqual([{ characterId: '1', initiative: 15, conditions: [] }])
-  })
-
-  it('the first joiner becomes the current turn', () => {
-    const result = joinEncounter(emptyEncounterState(), '1', 15)
-    expect(result.currentTurnCharacterId).toBe('1')
-  })
-
-  it('a later joiner does not disturb whose turn it already is', () => {
-    const s = joinEncounter(emptyEncounterState(), '1', 5)
-    const result = joinEncounter(s, '2', 20) // higher initiative, joins later
-    expect(result.currentTurnCharacterId).toBe('1')
-  })
-
-  it('is a no-op for a character already in the encounter', () => {
-    const s = joinEncounter(emptyEncounterState(), '1', 15)
-    const result = joinEncounter(s, '1', 99)
-    expect(result.combatants).toEqual([{ characterId: '1', initiative: 15, conditions: [] }])
-  })
-
-  it('does not mutate the input state', () => {
-    const s = emptyEncounterState()
-    joinEncounter(s, '1', 15)
-    expect(s.combatants).toEqual([])
-  })
-})
-
-describe('leaveEncounter', () => {
-  it('removes the combatant', () => {
-    const s = joinEncounter(joinEncounter(emptyEncounterState(), '1', 15), '2', 10)
-    const result = leaveEncounter(s, '2')
-    expect(result.combatants.map((c) => c.characterId)).toEqual(['1'])
-  })
-
-  it('leaving a non-current combatant does not change whose turn it is', () => {
-    const s = joinEncounter(joinEncounter(emptyEncounterState(), '1', 15), '2', 10)
-    const result = leaveEncounter(s, '2')
-    expect(result.currentTurnCharacterId).toBe('1')
-  })
-
-  it('leaving the current combatant hands the turn to the next in order', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20) // current
-    s = joinEncounter(s, 'b', 10)
-    s = joinEncounter(s, 'c', 5)
-    const result = leaveEncounter(s, 'a')
-    expect(result.currentTurnCharacterId).toBe('b')
-  })
-
-  it('leaving the current combatant when they were last in order wraps to the first', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = joinEncounter(s, 'b', 10)
-    s = { ...s, currentTurnCharacterId: 'b' } // b (lowest initiative -> last in order) has the turn
-    const result = leaveEncounter(s, 'b')
-    expect(result.currentTurnCharacterId).toBe('a')
-  })
-
-  it('leaving the only combatant clears the current turn', () => {
-    const s = joinEncounter(emptyEncounterState(), '1', 15)
-    const result = leaveEncounter(s, '1')
-    expect(result.combatants).toEqual([])
-    expect(result.currentTurnCharacterId).toBeNull()
-  })
-
-  it('is a no-op for a character not in the encounter', () => {
-    const s = joinEncounter(emptyEncounterState(), '1', 15)
-    const result = leaveEncounter(s, 'ghost')
-    expect(result.combatants).toEqual(s.combatants)
-  })
-})
-
-describe('setInitiative', () => {
-  it('overrides a combatant\'s initiative', () => {
-    const s = joinEncounter(emptyEncounterState(), '1', 5)
-    const result = setInitiative(s, '1', 25)
-    expect(result.combatants).toEqual([{ characterId: '1', initiative: 25, conditions: [] }])
-  })
-
-  it('never touches currentTurnCharacterId -- reordering does not disturb whose turn it is', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 5) // current
-    s = joinEncounter(s, 'b', 20)
-    const result = setInitiative(s, 'a', 1) // now definitely last in order
-    expect(result.currentTurnCharacterId).toBe('a')
-  })
-
-  it('is a no-op for a character not in the encounter', () => {
-    const s = joinEncounter(emptyEncounterState(), '1', 15)
-    const result = setInitiative(s, 'ghost', 99)
-    expect(result.combatants).toEqual(s.combatants)
-  })
-})
-
-describe('advanceTurn', () => {
-  it('moves to the next combatant in initiative order', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = joinEncounter(s, 'b', 10)
-    const result = advanceTurn(s)
-    expect(result.currentTurnCharacterId).toBe('b')
-    expect(result.round).toBe(1)
-  })
-
-  it('wraps to the first combatant and increments the round after the last', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = joinEncounter(s, 'b', 10)
-    s = { ...s, currentTurnCharacterId: 'b' }
-    const result = advanceTurn(s)
-    expect(result.currentTurnCharacterId).toBe('a')
-    expect(result.round).toBe(2)
-  })
-
-  it('is a no-op with no combatants', () => {
-    const result = advanceTurn(emptyEncounterState())
-    expect(result).toEqual(emptyEncounterState())
-  })
-
-  it('does not mutate the input state', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = joinEncounter(s, 'b', 10)
-    const before = { ...s }
-    advanceTurn(s)
-    expect(s).toEqual(before)
-  })
-})
-
-describe('previousTurn', () => {
-  it('moves to the previous combatant in initiative order', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = joinEncounter(s, 'b', 10)
-    s = { ...s, currentTurnCharacterId: 'b' }
-    const result = previousTurn(s)
-    expect(result.currentTurnCharacterId).toBe('a')
-    expect(result.round).toBe(1)
-  })
-
-  it('wraps to the last combatant and decrements the round before the first, when round > 1', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = joinEncounter(s, 'b', 10)
-    s = { ...s, round: 2, currentTurnCharacterId: 'a' }
-    const result = previousTurn(s)
-    expect(result.currentTurnCharacterId).toBe('b')
-    expect(result.round).toBe(1)
-  })
-
-  it('is a no-op at round 1\'s first combatant -- nothing precedes the start of the encounter', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = joinEncounter(s, 'b', 10)
-    const result = previousTurn(s) // round 1, currentTurnCharacterId 'a' (first in order)
-    expect(result).toEqual(s)
-  })
-
-  it('is a no-op with no combatants', () => {
-    expect(previousTurn(emptyEncounterState())).toEqual(emptyEncounterState())
-  })
-})
-
-describe('endEncounter', () => {
-  it('sets status to ended, leaving everything else unchanged', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = { ...s, round: 3 }
-    const result = endEncounter(s)
-    expect(result.status).toBe('ended')
-    expect(result.round).toBe(3)
-    expect(result.combatants).toEqual(s.combatants)
-  })
-
-  it('leaves every combatant\'s conditions exactly where they were -- see this module\'s own CONDITIONS note', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'poisoned', { duration: 3 })
-    const result = endEncounter(s)
-    expect(result.combatants[0]?.conditions).toEqual(s.combatants[0]?.conditions)
-  })
-})
-
-describe('applyCondition', () => {
-  it('adds a condition to the named combatant', () => {
-    const s = joinEncounter(emptyEncounterState(), 'a', 20)
-    const result = applyCondition(s, 'a', 'poisoned', { duration: 3, source: 'Giant Spider' })
-    expect(result.combatants[0]?.conditions).toEqual([
-      { id: 'condition-1', conditionId: 'poisoned', duration: 3, source: 'Giant Spider' }
-    ])
-  })
-
-  it('defaults duration to null (indefinite) and omits an absent source', () => {
-    const s = joinEncounter(emptyEncounterState(), 'a', 20)
-    const result = applyCondition(s, 'a', 'prone')
-    expect(result.combatants[0]?.conditions).toEqual([{ id: 'condition-1', conditionId: 'prone', duration: null }])
-  })
-
-  it('allows a second instance of the same condition -- no stacking rule invented', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'poisoned', { duration: 2 })
-    const result = applyCondition(s, 'a', 'poisoned', { duration: 5 })
-    expect(result.combatants[0]?.conditions).toHaveLength(2)
-    expect(result.combatants[0]?.conditions.map((c) => c.duration)).toEqual([2, 5])
-  })
-
-  it('is a no-op for a character not in the encounter', () => {
-    const s = joinEncounter(emptyEncounterState(), 'a', 20)
-    const result = applyCondition(s, 'ghost', 'poisoned')
-    expect(result.combatants[0]?.conditions).toEqual([])
-  })
-
-  it('is a no-op for an empty conditionId', () => {
-    const s = joinEncounter(emptyEncounterState(), 'a', 20)
-    const result = applyCondition(s, 'a', '  ')
-    expect(result.combatants[0]?.conditions).toEqual([])
-  })
-
-  it('does not mutate the input state', () => {
-    const s = joinEncounter(emptyEncounterState(), 'a', 20)
-    applyCondition(s, 'a', 'poisoned')
-    expect(s.combatants[0]?.conditions).toEqual([])
-  })
-})
-
-describe('removeCondition', () => {
-  it('removes the named condition instance', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'poisoned')
-    s = applyCondition(s, 'a', 'prone')
-    const result = removeCondition(s, 'a', 'condition-1')
-    expect(result.combatants[0]?.conditions.map((c) => c.conditionId)).toEqual(['prone'])
-  })
-
-  it('is a no-op for an unmatched condition instance id', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'poisoned')
-    const result = removeCondition(s, 'a', 'condition-99')
-    expect(result.combatants[0]?.conditions).toEqual(s.combatants[0]?.conditions)
-  })
-
-  it('is a no-op for a character not in the encounter', () => {
-    const s = joinEncounter(emptyEncounterState(), 'a', 20)
-    const result = removeCondition(s, 'ghost', 'condition-1')
-    expect(result).toEqual(s)
-  })
-})
-
-describe('tickConditionDuration', () => {
-  it('decrements by a negative delta, floored at zero', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'poisoned', { duration: 1 })
-    const result = tickConditionDuration(s, 'a', 'condition-1', -1)
-    expect(result.combatants[0]?.conditions[0]?.duration).toBe(0)
-
-    const resultBelowZero = tickConditionDuration(result, 'a', 'condition-1', -5)
-    expect(resultBelowZero.combatants[0]?.conditions[0]?.duration).toBe(0)
-  })
-
-  it('increments by a positive delta -- a DM correction, not just a countdown', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'exhaustion', { duration: 1 })
-    const result = tickConditionDuration(s, 'a', 'condition-1', 1)
-    expect(result.combatants[0]?.conditions[0]?.duration).toBe(2)
-  })
-
-  it('never removes the condition, even at zero -- no automation', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'poisoned', { duration: 0 })
-    const result = tickConditionDuration(s, 'a', 'condition-1', -1)
-    expect(result.combatants[0]?.conditions).toHaveLength(1)
-  })
-
-  it('is a no-op for an indefinite condition (duration null) -- nothing to count', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'prone') // duration defaults to null
-    const result = tickConditionDuration(s, 'a', 'condition-1', -1)
-    expect(result.combatants[0]?.conditions[0]?.duration).toBeNull()
-  })
-
-  it('does not mutate the input state', () => {
-    let s = joinEncounter(emptyEncounterState(), 'a', 20)
-    s = applyCondition(s, 'a', 'poisoned', { duration: 3 })
-    const before = JSON.parse(JSON.stringify(s))
-    tickConditionDuration(s, 'a', 'condition-1', -1)
-    expect(s).toEqual(before)
+  it('a v1 record with no current turn adopts as preparing; ended stays ended', () => {
+    expect(adoptLegacyEncounterState({ status: 'active', round: 1, currentTurnCharacterId: null, combatants: [] }, { title: 't', published: false })!.status).toBe('preparing')
+    expect(adoptLegacyEncounterState({ status: 'ended', round: 4, currentTurnCharacterId: null, combatants: [] }, { title: 't', published: false })!.status).toBe('ended')
   })
 })

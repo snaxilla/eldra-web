@@ -76,25 +76,18 @@
 //     character's ownership history is exactly "ownership history," named
 //     explicitly in this task's own purge list.
 //
-//   A GENUINE GAP, FOUND AND DELIBERATELY NOT CLOSED HERE: an Encounter's
-//   `encounter_state` block (app/lib/encounters/encounter.ts) stores its
-//   combatants as a JSON array of `{ characterId, ... }` objects on the
-//   ENCOUNTER's own entity, not as a relational row keyed by the
-//   character's id -- so no schema-level sweep or entity_id-column
-//   filter can find it, and deleting a character currently listed as a
-//   combatant would leave a dangling characterId inside that JSON,
-//   exactly the kind of "preserved description" this revision is
-//   otherwise built to eliminate. NOT implemented: verified live,
-//   zero entities of entity_type 'encounter' exist in this deployment
-//   (`filter_count: 0`), and `joinEncounter` has no API route or client
-//   UI calling it anywhere in this codebase -- the feature that would
-//   ever populate a combatant list has not shipped. Closing this would
-//   mean querying every Encounter entity in the World, loading and
-//   patching its state via the already-existing, already-tested
-//   `leaveEncounter` (the correct reuse, not a new mechanism) -- real
-//   work, for a path nothing can reach today. Reported here rather than
-//   silently built around or silently ignored; revisit once Encounters
-//   ship a join flow.
+//   ENCOUNTERS (current model): a combatant is stored in the encounter's
+//   append-only `encounter_revisions` rows (server/utils/encounter-persistence.ts),
+//   as JSON, keyed `character:<id>` -- not as a relational row, so no
+//   entity_id-column sweep finds it. Deleting a character that is a combatant
+//   leaves its reference (and the label snapshot taken when it was added)
+//   inside those revisions. DELIBERATELY NOT PURGED HERE: revisions are
+//   append-only history and are not rewritten. The live view handles it: the
+//   combatant is flagged `sourceMissing` for the GM, who removes it
+//   explicitly (the turn is never disturbed), and a Player never sees a
+//   combatant whose character they cannot read. Rewriting or purging old
+//   revisions belongs to the deferred encounter retention/purge design
+//   (.github/docs/architecture/encounter-tracker.md).
 //
 //   NOT FOLLOWED, DELIBERATELY: character_sheets.class_entity_id/
 //   species_entity_id/background_entity_id and

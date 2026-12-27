@@ -150,6 +150,9 @@ export default defineEventHandler(async (event) => {
     }
   ]
 
+  // Encounter titles are GM-only until shown to players; never a relationship target.
+  andFilter.push({ entity_type: { _neq: 'encounter' } })
+
   if (excludeEntityId) {
     andFilter.push({ id: { _neq: excludeEntityId } })
   }

@@ -50,7 +50,8 @@ const SCRIPTS = [
   'create-map-layer-stack-schema.mjs',
   'create-chat-schema.mjs',
   'create-map-tokens-schema.mjs',
-  'alter-map-tokens-enemy-health.mjs'
+  'alter-map-tokens-enemy-health.mjs',
+  'create-encounter-revisions-schema.mjs'
 ]
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url))

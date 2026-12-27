@@ -15,6 +15,8 @@ export default defineEventHandler(async (event) => {
     const { buildStreamSessionKeys } = await import('../../utils/stream-session')
     const { closeCharacterSyncStreamsForSession } = await import('../../utils/character-sync-bridge')
     closeCharacterSyncStreamsForSession(buildStreamSessionKeys(event))
+    const { closeMapRealtimeStreamsForSession } = await import('../../utils/map-realtime-bridge')
+    closeMapRealtimeStreamsForSession(buildStreamSessionKeys(event))
   } catch {
     // Best-effort: ending streams must never block or fail a logout.
   }

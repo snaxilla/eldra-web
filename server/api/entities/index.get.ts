@@ -7,9 +7,10 @@ export default defineEventHandler(async (event) => {
   const response = await directusServiceRequest('/items/entities', {
     method: 'GET',
     query: {
+      // Encounters are served only by the (per-viewer) encounter routes.
       filter: worldId
-        ? { world_id: { _eq: worldId } }
-        : undefined,
+        ? { _and: [{ world_id: { _eq: worldId } }, { entity_type: { _neq: 'encounter' } }] }
+        : { entity_type: { _neq: 'encounter' } },
       fields: 'id,title,slug,world_id,system_key,entity_type,status,visibility,summary,created_at,updated_at'
     }
   })

@@ -30,6 +30,8 @@ export type MapMenuActionId =
   | 'open-sheet'
   | 'open-statblock'
   | 'open-character-sheet'
+  | 'add-to-encounter'
+  | 'open-encounter'
   | 'read-more'
   | 'toggle-visibility'
   | 'remove-token'
@@ -69,7 +71,7 @@ export type MapMenuFacts = {
   // restarts the ruler from the clicked point.
   measuring?: boolean
   // For a token target.
-  token?: { canMove: boolean, canManage: boolean, visibility?: 'world' | 'private', hasSheet: boolean, hasArticle: boolean, hasStatBlock?: boolean, hasCharacterSheet?: boolean }
+  token?: { canMove: boolean, canManage: boolean, visibility?: 'world' | 'private', hasSheet: boolean, hasArticle: boolean, hasStatBlock?: boolean, hasCharacterSheet?: boolean, canAddToEncounter?: boolean }
   // Quick Overlays (Area Templates). `available` false = the map has no usable
   // scale yet; `reason` says what to do about it (differs for who can set it).
   quickOverlay?: { available: boolean, reason?: string }
@@ -177,6 +179,9 @@ function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
   })
   actions.push(quickOverlayAction(facts))
   actions.push(...measureActions(facts))
+  // The encounter roster: every viewer may open it; what it shows is decided
+  // per viewer by the encounter routes.
+  actions.push({ id: 'open-encounter', label: 'Encounter' })
   return actions
 }
 
@@ -199,6 +204,7 @@ function objectActions(target: Extract<MapMenuTarget, { id: string }> & { kind: 
     const token = facts.token
     if (token?.hasStatBlock) actions.push({ id: 'open-statblock', label: 'Open Stat Block' })
     if (token?.hasCharacterSheet) actions.push({ id: 'open-character-sheet', label: 'Open Character Sheet' })
+    if (token?.canAddToEncounter) actions.push({ id: 'add-to-encounter', label: 'Add to Encounter' })
     // The sheet's own page (navigates away from the map).
     if (token?.hasSheet) actions.push({ id: 'open-sheet', label: 'Open Sheet Page' })
     if (token?.hasArticle) actions.push({ id: 'read-more', label: 'Read More' })

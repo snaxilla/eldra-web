@@ -47,11 +47,17 @@ export default defineEventHandler(async (event) => {
   }
   requireCapability(principal, 'world.entity.edit', { kind: 'world', worldId: String(worldId) })
 
-  const entityRes = await dxFetch(`/items/entities/${entityId}?fields=id,world_id`)
+  const entityRes = await dxFetch(`/items/entities/${entityId}?fields=id,world_id,entity_type`)
   const entity = entityRes?.data
 
   if (!entity || Number(entity.world_id) !== worldId) {
     throw createError({ statusCode: 404, statusMessage: 'Entity not found in this world' })
+  }
+
+  // An encounter's title and visibility are owned by the encounter tracker
+  // (Show to Players / set-title); a generic edit must not bypass them.
+  if (String(entity.entity_type) === 'encounter') {
+    throw createError({ statusCode: 403, statusMessage: 'Encounters are edited through the encounter tracker' })
   }
 
   const patch: any = {}

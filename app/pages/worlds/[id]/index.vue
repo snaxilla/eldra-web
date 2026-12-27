@@ -1299,6 +1299,10 @@ const stackLayersForScene = computed(() => {
 // Tokens arrive already filtered and assigned to layers by the server; this is
 // only their Scene Graph shape.
 const mapTokens = useMapTokens(worldId, currentMapId)
+// Encounter roster + initiative tracker (one tracker, shared by the floating
+// roster window). Every read/write goes through the encounter routes.
+const encounterAuth = useAuth()
+const encounterTracker = useEncounterTracker({ worldId, accountId: computed(() => encounterAuth.state.value.accountId ?? null) })
 // Quick Overlays (Area Templates): shared, scale-sized circles/rectangles. The
 // server returns only what this viewer may see, already placed in a layer.
 const areaTemplates = useMapAreaTemplates(worldId, currentMapId)
@@ -1306,6 +1310,16 @@ const areaTemplates = useMapAreaTemplates(worldId, currentMapId)
 // through the same Roll Event API as the character sheet.
 const mapRolls = useWorldRolls(worldId)
 const windowHost = ref<InstanceType<typeof FloatingWindowHost> | null>(null)
+
+function openEncounterRoster() {
+  windowHost.value?.open({
+    kind: 'encounter-roster',
+    key: 'roster',
+    subject: {},
+    title: 'Encounter',
+    size: { width: 380, height: 560 }
+  })
+}
 const tokenLayerObjects = computed<LayerObject[]>(() => mapTokens.tokens.value.map((token) => ({
   objectId: token.id,
   objectType: 'token',
@@ -1749,6 +1763,19 @@ watch(
 // `mapImageUrl`, which cannot change for a map whose id didn't change, so
 // the renderer is never remounted by this handler.
 async function handleMapVisibilityStreamEvent(streamEvent: MapVisibilityStreamEvent) {
+  if (streamEvent.reason === 'access-lost') {
+    // Membership removed or session ended: clear the roster now and let the
+    // floating windows re-check (and close) without waiting for their timer.
+    encounterTracker.reset()
+    void windowHost.value?.recheckAccess()
+    return
+  }
+  if (streamEvent.reason === 'broadcast' && streamEvent.scope === 'encounters') {
+    encounterTracker.onSignal('encounters', 'broadcast')
+    return
+  }
+  if (streamEvent.reason === 'catch-up') encounterTracker.onSignal('encounters', 'catch-up')
+  if (streamEvent.reason === 'broadcast' && streamEvent.scope === 'tokens') encounterTracker.onSignal('tokens', 'broadcast')
   if (streamEvent.reason === 'broadcast' && streamEvent.scope === 'tokens') {
     await mapTokens.load()
     return
@@ -2350,6 +2377,7 @@ const menuFacts = computed<MapMenuFacts>(() => {
         hasArticle: Boolean(token.source?.articleUrl),
         // Encounter-private: only an Owner/GM, only for an enemy placement.
         hasStatBlock: token.sourceType === 'enemy' && token.canManage,
+        canAddToEncounter: token.canManage,
         // The floating sheet is a working companion, so it is offered only to a
         // viewer who may edit this character's sheet (owner or manager). Reading
         // someone else's sheet stays with "Open Sheet Page"; the sheet's own
@@ -2533,6 +2561,15 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
       })
       return
     }
+    case 'open-encounter':
+      openEncounterRoster()
+      return
+    case 'add-to-encounter': {
+      if (target.kind !== 'token') return
+      openEncounterRoster()
+      void encounterTracker.addTokenToSelected(target.id)
+      return
+    }
     case 'open-character-sheet': {
       if (target.kind !== 'token' && target.kind !== 'portrait') return
       const characterId = target.kind === 'token'
@@ -2580,6 +2617,38 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
 // places, moves or selects anything. Not finding one says only that nothing
 // visible to this viewer exists -- a hidden placement looks the same.
 let locateNoticeTimer: ReturnType<typeof setTimeout> | null = null
+
+// Locate a combatant's token on THIS map. Only tokens this viewer can already
+// see are in the list, so a hidden or other-map token is simply unavailable.
+async function locateEncounterToken(tokenId: string) {
+  await mapTokens.load()
+  if (!mapTokens.tokens.value.some((token) => token.id === tokenId)) {
+    menuNotice(LOCATE_UNAVAILABLE_MESSAGE)
+    return
+  }
+  focusRequest.value = { kind: 'token', objectId: tokenId, nonce: ++focusNonce, highlight: true }
+}
+
+function openEncounterSheet(characterId: string, name: string) {
+  windowHost.value?.open({
+    kind: 'character-sheet',
+    key: characterId,
+    subject: { characterId },
+    title: name || 'Character Sheet',
+    size: { width: 440, height: 640 }
+  })
+}
+
+function openEncounterStatblock(tokenId: string, name: string) {
+  const token = mapTokens.tokens.value.find((item) => item.id === tokenId)
+  if (!token || token.sourceType !== 'enemy' || !token.canManage) return
+  windowHost.value?.open({
+    kind: 'enemy-statblock',
+    key: `${currentMapId.value}:${token.id}`,
+    subject: { mapId: currentMapId.value, tokenId: token.id },
+    title: name || token.name
+  })
+}
 
 async function locateCharacter(entityId: string) {
   // Re-read what this viewer may see, so a deleted or newly hidden token is not located.
@@ -4121,6 +4190,13 @@ watch(pendingSearchSelection, async (selection) => {
       ref="windowHost"
       :world-id="worldId"
       :rolls="mapRolls"
+      :tracker="encounterTracker"
+      :map-id="currentMapId"
+      :selected-token-id="selectedTokenId"
+      @select-token="selectToken"
+      @locate-token="locateEncounterToken"
+      @open-sheet="openEncounterSheet"
+      @open-statblock="openEncounterStatblock"
     />
 
     <WorldEntityContextDrawer

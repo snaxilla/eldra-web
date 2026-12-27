@@ -26,7 +26,9 @@ export default defineEventHandler(async (event) => {
 
   const entity = entityRes?.data
 
-  if (!entity) {
+  // Encounters (and their raw state blocks) are never served by this
+  // unauthenticated-by-world legacy route.
+  if (!entity || String(entity.entity_type) === 'encounter') {
     throw createError({
       statusCode: 404,
       statusMessage: 'Entity not found'

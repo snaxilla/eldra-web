@@ -40,7 +40,9 @@ describe('character write routes announce their changes', () => {
   it('the encounter condition/initiative route announces to each combatant', () => {
     const source = readFileSync(join(process.cwd(), 'server/api/worlds/[id]/encounters/[encounterId]/actions.post.ts'), 'utf8')
     expect(source).toMatch(/defineCharacterWriteHandler/)
-    expect(source).toMatch(/markCharacterChanged\(id, 'conditions'\)/)
+    // The announcement lives in the canonical writer the route calls.
+    const writer = readFileSync(join(process.cwd(), 'server/utils/encounter-actions.ts'), 'utf8')
+    expect(writer).toMatch(/markCharacterChanged\(id, 'conditions'\)/)
   })
 
   it('every persistence helper for a character block marks the change after writing', () => {

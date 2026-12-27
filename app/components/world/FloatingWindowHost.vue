@@ -5,12 +5,24 @@
 import FloatingWindow from '~/components/world/FloatingWindow.vue'
 import EnemyTokenPanel from '~/components/world/enemy/EnemyTokenPanel.vue'
 import CharacterSheetView from '~/components/characters/CharacterSheetView.vue'
+import EncounterRoster from '~/components/world/encounter/EncounterRoster.vue'
+import type { EncounterTracker } from '~/composables/useEncounterTracker'
 import type { useWorldRolls } from '~/composables/useWorldRolls'
 import type { WindowRect } from '~/lib/eldra/floating-window'
 
 const props = defineProps<{
   worldId: string
   rolls: ReturnType<typeof useWorldRolls>
+  tracker?: EncounterTracker
+  mapId?: string
+  selectedTokenId?: string
+}>()
+
+const emit = defineEmits<{
+  'select-token': [tokenId: string]
+  'locate-token': [tokenId: string]
+  'open-sheet': [characterId: string, name: string]
+  'open-statblock': [tokenId: string, name: string]
 }>()
 
 const auth = useAuth()
@@ -19,7 +31,7 @@ const registry = useFloatingWindows({
   worldId: toRef(props, 'worldId')
 })
 
-defineExpose({ open: registry.open, close: registry.close, closeAll: registry.closeAll, windows: registry.windows })
+defineExpose({ open: registry.open, close: registry.close, closeAll: registry.closeAll, windows: registry.windows, recheckAccess: () => recheckAccess() })
 
 watch(() => auth.state.value.accountId, (next, previous) => {
   if (next !== previous) registry.closeAll()
@@ -55,7 +67,9 @@ async function recheckAccess() {
         ? `/api/worlds/${props.worldId}/characters/${entry.subject.characterId}/assembly`
         : entry.kind === 'enemy-statblock' && entry.subject.mapId && entry.subject.tokenId
           ? `/api/worlds/${props.worldId}/maps/${entry.subject.mapId}/tokens/${entry.subject.tokenId}/health`
-          : null
+          : entry.kind === 'encounter-roster'
+            ? `/api/worlds/${props.worldId}/encounters`
+            : null
       if (!probe) continue
       try {
         await $fetch(probe, { credentials: 'include', headers: { 'cache-control': 'no-cache' } })
@@ -115,6 +129,16 @@ function onRect(id: string, rect: WindowRect) {
         :token-name="entry.title"
         :rolls="rolls"
         @unavailable="registry.close(entry.id)"
+      />
+      <EncounterRoster
+        v-if="entry.kind === 'encounter-roster' && tracker"
+        :tracker="tracker"
+        :map-id="mapId ?? ''"
+        :selected-token-id="selectedTokenId"
+        @select-token="emit('select-token', $event)"
+        @locate-token="emit('locate-token', $event)"
+        @open-sheet="(id, name) => emit('open-sheet', id, name)"
+        @open-statblock="(id, name) => emit('open-statblock', id, name)"
       />
       <!-- The canonical V2 sheet, in its embedded form: same data, same
            write routes and authorization as the page, laid out for this

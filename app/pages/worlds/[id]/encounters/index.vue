@@ -1,15 +1,8 @@
 <script setup lang="ts">
-// Encounters -- the Encounter Management System's DM entry point. Lists
-// every Encounter in this World and creates new ones.
-//
-// Reuses GET /api/worlds/:id/entities?type=encounter&summary=1 verbatim --
-// an Encounter is its own `entities` row (server/utils/encounter-persistence.ts's
-// own header), so the already-generic entities list route needs no change
-// to list them. This page performs no encounter-specific computation of its
-// own: creating calls POST /api/worlds/:id/encounters
-// (server/utils/encounter-actions.ts's `createEncounter`) and this page
-// only routes to the result.
-
+// Encounters -- every encounter THIS viewer may see in the World, and (for an
+// Owner/GM) creating one. A thin host over the same tracker the map's roster
+// window uses (useEncounterTracker): the list is per-viewer, so a GM-only
+// encounter never appears for a Player.
 import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
 
 definePageMeta({
@@ -18,142 +11,129 @@ definePageMeta({
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuth()
 const worldId = computed(() => String(route.params.id || ''))
+const tracker = useEncounterTracker({ worldId, accountId: computed(() => auth.state.value.accountId ?? null) })
 
-type EncounterSummary = {
-  id: string | number
-  title: string
-  status?: string
-}
-
-const { data: encounters, pending, refresh } = await useFetch<EncounterSummary[]>(
-  () => `/api/worlds/${worldId.value}/entities?type=encounter&summary=1`,
-  { default: () => [] }
-)
+type MapOption = { id: string, title: string }
+const { data: maps } = await useFetch<MapOption[]>(() => `/api/worlds/${worldId.value}/maps`, { default: () => [] })
 
 const title = ref('')
-const creating = ref(false)
-const createError = ref('')
+const mapId = ref('')
+const formError = ref('')
+watchEffect(() => {
+  if (!mapId.value && maps.value?.length) mapId.value = maps.value[0]!.id
+})
 
-function encounterUrl(encounter: EncounterSummary) {
-  return `/worlds/${worldId.value}/encounters/${encounter.id}`
+onMounted(() => { void tracker.loadList() })
+
+function encounterUrl(id: string) {
+  return `/worlds/${worldId.value}/encounters/${id}`
 }
 
 async function createEncounter() {
-  if (creating.value) return
   const trimmed = title.value.trim()
-  if (!trimmed) {
-    createError.value = 'Encounter title is required.'
-    return
-  }
-
-  creating.value = true
-  createError.value = ''
-
-  try {
-    const res = await $fetch<{ success: true; encounter: { id: string; title: string } }>(
-      `/api/worlds/${worldId.value}/encounters`,
-      { method: 'POST', body: { title: trimmed } }
-    )
+  if (!trimmed) { formError.value = 'Encounter title is required.'; return }
+  if (!mapId.value) { formError.value = 'Choose the map this encounter happens on.'; return }
+  formError.value = ''
+  if (await tracker.create(trimmed, mapId.value)) {
     title.value = ''
-    await router.push(encounterUrl(res.encounter))
-  } catch (error: any) {
-    createError.value =
-      error?.data?.statusMessage || error?.statusMessage || 'Could not create encounter.'
-  } finally {
-    creating.value = false
+    await router.push(encounterUrl(tracker.selectedId.value))
+  } else {
+    formError.value = tracker.error.value || 'Could not create encounter.'
   }
 }
 </script>
 
 <template>
-  <!-- `display: contents` -- see backgrounds.vue's own identical comment
-       in app/pages/worlds/[id]/backgrounds.vue. -->
   <div class="contents">
-  <div class="h-full overflow-y-auto bg-transparent">
-    <div class="mx-auto max-w-[1100px] p-6">
-      <section class="eldra-ornate-panel eldra-frame-corners eldra-corner-runes rounded-none border p-6 backdrop-blur-xl">
-        <div class="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <div class="text-xs uppercase tracking-[0.35em] text-[#9f9278]">Encounter Management</div>
-            <h1 class="mt-3 text-4xl font-semibold tracking-tight text-white">Encounters</h1>
-            <p class="mt-2 max-w-3xl text-sm leading-7 text-[#d8ceb8]">
-              Track initiative, round, and whose turn it is. Combat Resolution itself still happens on
-              each character's own Actions panel -- this page only organizes the battle around it.
-            </p>
+    <div class="h-full overflow-y-auto bg-transparent">
+      <div class="mx-auto max-w-[1100px] p-6">
+        <section class="eldra-ornate-panel eldra-frame-corners eldra-corner-runes rounded-none border p-6 backdrop-blur-xl">
+          <div class="text-xs uppercase tracking-[0.35em] text-[#9f9278]">
+            Encounter Tracker
           </div>
-
-          <button
-            type="button"
-            class="eldra-button rounded-none px-4 py-2 text-sm"
-            @click="refresh"
-          >
-            Refresh
-          </button>
-        </div>
-
-        <div class="mt-6 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-          <input
-            v-model="title"
-            class="eldra-input min-h-11 rounded-none px-4 py-3 text-sm"
-            placeholder="New encounter title, e.g. Goblin Ambush"
-            @keyup.enter="createEncounter"
-          >
-          <button
-            type="button"
-            class="eldra-button min-h-11 rounded-none px-4 py-3 text-sm font-semibold disabled:opacity-50"
-            :disabled="creating"
-            @click="createEncounter"
-          >
-            {{ creating ? 'Creating…' : 'Create Encounter' }}
-          </button>
-        </div>
-
-        <div
-          v-if="createError"
-          class="mt-3 rounded-none border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200"
-        >
-          {{ createError }}
-        </div>
-      </section>
-
-      <section class="mt-6">
-        <div
-          v-if="pending"
-          class="eldra-ornate-panel eldra-frame-corners rounded-none border p-8 text-center text-[#d8ceb8]"
-        >
-          Loading encounters...
-        </div>
-
-        <div
-          v-else-if="!encounters?.length"
-          class="eldra-ornate-panel eldra-frame-corners rounded-none border p-10 text-center"
-        >
-          <div class="text-xl font-semibold text-white">No encounters yet</div>
-          <p class="mt-2 text-sm text-[#9f9278]">
-            Create one above to start tracking initiative and turns.
+          <h1 class="mt-3 text-4xl font-semibold tracking-tight text-white">
+            Encounters
+          </h1>
+          <p class="mt-2 max-w-3xl text-sm leading-7 text-[#d8ceb8]">
+            Track initiative, round, and whose turn it is. It is a tracker: nothing here limits
+            movement or any other action.
           </p>
-        </div>
 
-        <div
-          v-else
-          class="grid gap-4 sm:grid-cols-2"
-        >
-          <NuxtLink
-            v-for="encounter in encounters"
-            :key="encounter.id"
-            :to="encounterUrl(encounter)"
-            class="eldra-ornate-panel eldra-frame-corners block rounded-none border p-5 backdrop-blur-xl"
+          <div
+            v-if="tracker.canManage.value"
+            class="mt-6 grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,14rem)_auto]"
           >
-            <h2 class="break-words text-xl font-semibold text-white">
-              {{ encounter.title }}
-            </h2>
-          </NuxtLink>
-        </div>
-      </section>
-    </div>
-  </div>
+            <input
+              v-model="title"
+              class="eldra-input min-h-11 rounded-none px-4 py-3 text-sm"
+              placeholder="New encounter title, e.g. Goblin Ambush"
+              data-testid="encounters-new-title"
+              @keyup.enter="createEncounter"
+            >
+            <select
+              v-model="mapId"
+              class="eldra-input min-h-11 rounded-none px-3 py-3 text-sm"
+              aria-label="Encounter map"
+            >
+              <option
+                v-for="map in maps"
+                :key="map.id"
+                :value="map.id"
+              >
+                {{ map.title }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="eldra-button min-h-11 rounded-none px-4 py-3 text-sm font-semibold disabled:opacity-50"
+              :disabled="tracker.pending.value"
+              data-testid="encounters-create"
+              @click="createEncounter"
+            >
+              Create Encounter
+            </button>
+          </div>
+          <div
+            v-if="formError"
+            class="mt-3 rounded-none border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200"
+          >
+            {{ formError }}
+          </div>
+        </section>
 
-  <WorldSearchFallbackDrawer :world-id="worldId" />
+        <section class="mt-6">
+          <div
+            v-if="!tracker.summaries.value.length"
+            class="eldra-ornate-panel eldra-frame-corners rounded-none border p-10 text-center"
+          >
+            <div class="text-xl font-semibold text-white">
+              No encounters yet
+            </div>
+          </div>
+          <div
+            v-else
+            class="grid gap-4 sm:grid-cols-2"
+          >
+            <NuxtLink
+              v-for="encounter in tracker.summaries.value"
+              :key="encounter.id"
+              :to="encounterUrl(encounter.id)"
+              class="eldra-ornate-panel eldra-frame-corners block rounded-none border p-5 backdrop-blur-xl"
+            >
+              <h2 class="break-words text-xl font-semibold text-white">
+                {{ encounter.title }}
+              </h2>
+              <div class="mt-1 text-xs uppercase tracking-[0.2em] text-[#9f9278]">
+                {{ encounter.status }}
+              </div>
+            </NuxtLink>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <WorldSearchFallbackDrawer :world-id="worldId" />
   </div>
 </template>

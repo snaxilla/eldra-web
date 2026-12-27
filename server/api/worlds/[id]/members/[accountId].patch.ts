@@ -11,6 +11,7 @@
 import { createError, defineEventHandler, getRouterParam, readBody } from 'h3'
 import { requireCapability } from '../../../../utils/authorization'
 import { updateMemberRole, type WorldMembershipRole } from '../../../../utils/world-memberships'
+import { revalidateMapRealtimeWorld } from '../../../../utils/map-realtime-bridge'
 
 const ASSIGNABLE_ROLES: readonly WorldMembershipRole[] = ['gm', 'worldbuilder', 'player', 'observer']
 
@@ -35,5 +36,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const membership = await updateMemberRole(worldId, accountId, role as WorldMembershipRole)
+  // Live streams re-check their recipient's rights now, not at the next event.
+  revalidateMapRealtimeWorld(worldId)
   return { membership }
 })

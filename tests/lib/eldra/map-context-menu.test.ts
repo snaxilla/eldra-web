@@ -28,12 +28,12 @@ const map = { kind: 'map', x: 10, y: 20 } as const
 
 describe('empty map menu', () => {
   it('Owner/GM in Play: add a combatant, place, locate; no Build actions', () => {
-    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player', 'add-quick-overlay', 'measure'])
+    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player', 'add-quick-overlay', 'measure', 'open-encounter'])
   })
 
   it('a Player never gets enemy placement or Build actions', () => {
     const actions = ids(mapMenuActions(map, facts()))
-    expect(actions).toEqual(['place-character', 'locate-player', 'add-quick-overlay', 'measure'])
+    expect(actions).toEqual(['place-character', 'locate-player', 'add-quick-overlay', 'measure', 'open-encounter'])
   })
 
   it('Build mode offers the four authoring actions plus the personal ruler', () => {
@@ -71,7 +71,7 @@ describe('empty map menu', () => {
 
   it('explains an unavailable picker rather than hiding it', () => {
     const actions = mapMenuActions(map, facts({ placeableCharacters: 0, locatableCharacters: 0, needsPartyChoice: true }))
-    expect(actions.map(a => a.disabledReason)).toEqual(['Choose a Party first', 'Choose a Party first', undefined, undefined])
+    expect(actions.map(a => a.disabledReason)).toEqual(['Choose a Party first', 'Choose a Party first', undefined, undefined, undefined])
     const none = mapMenuActions(map, facts({ locatableCharacters: 0 })).find(a => a.id === 'locate-player')!
     expect(none.disabledReason).toBe('No one is placed on this map')
   })

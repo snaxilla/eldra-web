@@ -8,6 +8,7 @@
 import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { requireCapability } from '../../../../utils/authorization'
 import { removeMember } from '../../../../utils/world-memberships'
+import { revalidateMapRealtimeWorld } from '../../../../utils/map-realtime-bridge'
 
 export default defineEventHandler(async (event) => {
   const worldId = getRouterParam(event, 'id') || ''
@@ -23,5 +24,7 @@ export default defineEventHandler(async (event) => {
   requireCapability(principal, 'world.member.remove', { kind: 'world', worldId })
 
   await removeMember(worldId, accountId, principal.accountId)
+  // Live streams re-check their recipient's rights now, not at the next event.
+  revalidateMapRealtimeWorld(worldId)
   return { removed: true }
 })

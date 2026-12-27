@@ -71,11 +71,17 @@ export default defineEventHandler(async (event) => {
   }
   requireCapability(principal, 'world.entity.edit', { kind: 'world', worldId: String(worldId) })
 
-  const entityRes = await dxFetch(`/items/entities/${entityId}?fields=id,world_id`)
+  const entityRes = await dxFetch(`/items/entities/${entityId}?fields=id,world_id,entity_type`)
   const entity = entityRes?.data
 
   if (!entity || Number(entity.world_id) !== worldId) {
     throw createError({ statusCode: 404, statusMessage: 'Entity not found in this world' })
+  }
+
+  // Encounter state lives in the revision log; nothing may write blocks on an
+  // encounter entity (the legacy `encounter_state` block is read-only).
+  if (String(entity.entity_type) === 'encounter') {
+    throw createError({ statusCode: 403, statusMessage: 'Encounters are edited through the encounter tracker' })
   }
 
   const data = body?.data && typeof body.data === 'object' ? body.data : {}

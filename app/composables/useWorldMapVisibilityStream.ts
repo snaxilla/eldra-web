@@ -23,13 +23,16 @@ export type MapVisibilityStreamEvent =
   // Configuration pass) is a sibling to 'pins' -- see
   // server/utils/map-realtime-bridge.ts's own header for why it is kept
   // separate rather than folded in.
-  | { reason: 'broadcast'; scope: 'map' | 'layer-objects' | 'pins' | 'pin-settings' | 'layer-stack' | 'tokens' | 'area-templates' }
+  | { reason: 'broadcast'; scope: 'map' | 'layer-objects' | 'pins' | 'pin-settings' | 'layer-stack' | 'tokens' | 'area-templates' | 'encounters' }
   // The connection just opened (first connect OR a reconnect after a
   // drop -- EventSource's own 'open' fires for both) or the tab just
   // regained focus after being hidden. Either way, broadcasts may have
   // been missed while disconnected/backgrounded, so the caller should
   // treat this as "refresh everything relevant," not just one scope.
   | { reason: 'catch-up' }
+  // The server ended this stream because this viewer no longer has access
+  // (membership removed, session revoked). The stream is NOT reopened.
+  | { reason: 'access-lost' }
 
 export function useWorldMapVisibilityStream(
   worldId: Ref<string> | string,
@@ -45,7 +48,7 @@ export function useWorldMapVisibilityStream(
     try {
       const payload = JSON.parse(event.data)
       const scope = payload?.scope
-      if (scope === 'map' || scope === 'layer-objects' || scope === 'pins' || scope === 'pin-settings' || scope === 'layer-stack' || scope === 'tokens' || scope === 'area-templates') {
+      if (scope === 'map' || scope === 'layer-objects' || scope === 'pins' || scope === 'pin-settings' || scope === 'layer-stack' || scope === 'tokens' || scope === 'area-templates' || scope === 'encounters') {
         onEvent({ reason: 'broadcast', scope })
       }
     } catch {
@@ -66,6 +69,12 @@ export function useWorldMapVisibilityStream(
 
     eventSource = new EventSource(`/api/worlds/${resolvedWorldId()}/maps/stream`)
     eventSource.addEventListener('map-visibility', handleBroadcast)
+    eventSource.addEventListener('access-lost', () => {
+      // Stop: EventSource would otherwise reconnect and be refused again.
+      eventSource?.close()
+      eventSource = null
+      onEvent({ reason: 'access-lost' })
+    })
     // Fires on the first successful connect AND after every automatic
     // reconnect EventSource performs on its own following a dropped
     // connection -- exactly "catch up after reconnect."

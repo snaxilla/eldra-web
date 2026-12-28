@@ -21,6 +21,7 @@ import { requireMapVisibilityWriteAccess } from './map-visibility'
 import { isWorldOwnerOrGM, normalizeRecordVisibility } from './record-visibility'
 import { isWorldArticleEligibleEntityType, worldArticleAudienceFromStored, worldArticleAudienceToStored } from '../../app/lib/eldra/world-article-audience'
 import { rowOf, rowsOf, recordOf } from './encounter-rows'
+import { effectiveLinkedMap } from './map-pins'
 
 export type LinkedRevealState =
   | 'already-visible'
@@ -56,12 +57,23 @@ export async function loadPinRevealContext(pinId: string): Promise<PinRevealCont
   const worldId = String(map?.world ?? '')
   if (!worldId) throw createError({ statusCode: 404, statusMessage: 'Map not found' })
 
+  const entityId = pin.entity_id ? String(pin.entity_id) : null
+  // The destination the pin actually opens: its own link, else the article's.
+  let articleMapId: unknown = null
+  if (!pin.linked_map_id && entityId) {
+    const core = rowsOf(await directusServiceRequest('/items/block_instances', {
+      method: 'GET', query: { filter: { _and: [{ entity_id: { _eq: entityId } }, { block_key: { _eq: 'location_core' } }] }, fields: 'id,data', limit: 1 }
+    }).catch(() => null))[0]
+    const data = recordOf(core?.data) ?? {}
+    articleMapId = data.linkedMapId ?? data.linked_map_id ?? null
+  }
+
   return {
     pinId: String(pin.id),
     mapId,
     worldId,
-    entityId: pin.entity_id ? String(pin.entity_id) : null,
-    linkedMapId: pin.linked_map_id ? String(pin.linked_map_id) : null,
+    entityId,
+    linkedMapId: effectiveLinkedMap(pin.linked_map_id ? String(pin.linked_map_id) : null, articleMapId).id,
     // NULL (a pin that predates the setting) is OFF.
     revealLinkedContent: pin.reveal_linked_content === true
   }

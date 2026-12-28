@@ -56,6 +56,7 @@ import MapPartyRail from '~/components/world/map/MapPartyRail.vue'
 import MapAddTokenPanel from '~/components/world/map/MapAddTokenPanel.vue'
 import MapTokenControls from '~/components/world/map/MapTokenControls.vue'
 import MapContextMenu, { type MapMenuPicker } from '~/components/world/map/MapContextMenu.vue'
+import MapPinRevealDialog from '~/components/world/map/MapPinRevealDialog.vue'
 import {
   LOCATE_UNAVAILABLE_MESSAGE,
   centerRectAt,
@@ -2181,17 +2182,22 @@ function onMapContextMenu(payload: {
     overlapChooserPosition.value = { x: payload.clientX, y: payload.clientY }
     overlapChooserForMenu.value = { source: payload.source }
   } else {
-    openContextMenu({ kind: 'map', x: payload.x, y: payload.y }, payload.clientX, payload.clientY, { snap: payload.snap })
+    // A keyboard-opened menu has no clicked spot, only the view's centre.
+    openContextMenu({ kind: 'map', x: payload.x, y: payload.y }, payload.clientX, payload.clientY, { snap: payload.snap, chooseSpot: payload.source === 'keyboard', ...(payload.source === 'keyboard' ? { title: 'Map · centre of view' } : {}) })
   }
 }
 
 // The visible Actions button: the same empty-map menu, at the centre of the
 // part of the map that is not covered by panels.
-function openActionsButton(event: MouseEvent) {
+function openActionsAt(clientX: number, clientY: number) {
   const centre = mapRenderer.value?.workspaceCenter()
   if (!centre) return
+  openContextMenu({ kind: 'map', x: centre.x, y: centre.y }, clientX, clientY, { title: 'Map · centre of view', chooseSpot: true })
+}
+
+function openActionsButton(event: MouseEvent) {
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  openContextMenu({ kind: 'map', x: centre.x, y: centre.y }, rect.left, rect.bottom + 4, { title: 'Map · centre of view', chooseSpot: true })
+  openActionsAt(rect.left, rect.bottom + 4)
 }
 
 // Build's Add…: the same creation actions as a right-click on the map, but with
@@ -2456,6 +2462,14 @@ const menuFacts = computed<MapMenuFacts>(() => {
     const template = areaTemplates.templates.value.find((item) => item.id === id)
     if (template) facts.areaTemplate = { canManage: template.canManage, visibility: template.visibility }
   }
+  if (menu?.target.kind === 'pin') {
+    const id = menu.target.id
+    const pin = pins.value.find((item) => String(item.id) === id)
+    if (pin) {
+      const audience = effectivePinAudience(pin)
+      facts.pin = { canManage: canManageVisibility.value, revealed: audience.mode === 'world' || audience.mode === 'inherit' }
+    }
+  }
   if (menu?.target.kind === 'token') {
     const id = menu.target.id
     const token = mapTokens.tokens.value.find((item) => item.id === id)
@@ -2569,6 +2583,8 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
   if (!state) return
   const { menu } = state
   const offered = state.actions.find((action) => action.id === id && !action.disabledReason)
+  // The facts this menu was offered with; closing it drops the target they describe.
+  const factsAtOpen = menuFacts.value
   closeContextMenu()
   if (!offered) {
     menuNotice('That action is no longer available.')
@@ -2615,6 +2631,15 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
     case 'remove-area':
       if (target.kind === 'area-template') removeAreaTemplate(target.id)
       return
+    case 'toggle-pin-visibility': {
+      if (target.kind !== 'pin') return
+      const pin = pins.value.find((item) => String(item.id) === target.id)
+      if (!pin) return
+      const revealed = factsAtOpen.pin?.revealed === true
+      // Reveal follows the pin's saved linked-reveal setting; Hide is the pin only.
+      void requestPinAudience(String(pin.id), revealed ? { mode: 'gm-only' } : { mode: 'world' })
+      return
+    }
     case 'add-pin':
     case 'add-label':
     case 'add-overlay':
@@ -2868,6 +2893,12 @@ const createEntitySuccess = ref('')
 const editingPin = ref<any | null>(null)
 
 const showLayerPanel = ref(false)
+// Layers and Actions are manager tools. A Player's map controls are Measure and the
+// Party rail; the rest of what a Player can do from the map (Place Character, Locate,
+// Quick Overlays, Encounter) stays in the right-click menu, reachable by the Menu
+// key / Shift+F10 on the focused map and by touch long-press. This only hides
+// controls -- the endpoints still decide what anyone may do.
+const showManagerMapTools = computed(() => canManageMaps.value || mapTokens.rail.value.isManager)
 
 // ---- Layers panel actions -----------------------------------------------
 async function refreshAfterStackChange() {
@@ -3524,6 +3555,14 @@ function editPin(pin: any) {
     // A link this editor's viewer may not read arrives as null + this flag; the
     // save below must then leave the stored link ALONE rather than clear it.
     linkedMapRestricted: pin.linkedMapRestricted === true,
+    // What the pin opens when it has no link of its own: the linked article's
+    // Location Details map. Shown (never saved onto the pin) by the editor.
+    inheritedLinkedMap: pin.linkedMapSource === 'article' && pin.linkedMap
+      ? { id: String(pin.linkedMap.id), title: String(pin.linkedMap.title || 'Untitled Map') }
+      : null,
+    // The link as loaded. An unrelated save sends the link only when the viewer
+    // actually changed it, so a stale list can never clear a link set elsewhere.
+    _loadedLinkedMapId: pin.linkedMapId ?? null,
     revealLinkedContent: pin.revealLinkedContent === true,
     summary: pin.summary || '',
     image: pin.imageFileId || null,
@@ -3580,7 +3619,11 @@ async function requestPinAudience(pinId: string, audience: Audience) {
   if (!pinId || pinRevealBusy.value) return
   pinRevealResult.value = null
 
-  if (audience.mode === 'world' && editingPin.value?.revealLinkedContent === true) {
+  const savedPin = pins.value.find((item) => String(item.id) === String(pinId))
+  const linkedSetting = editingPin.value && String(editingPin.value.id) === String(pinId)
+    ? editingPin.value.revealLinkedContent === true
+    : savedPin?.revealLinkedContent === true
+  if (audience.mode === 'world' && linkedSetting) {
     try {
       const preview = await $fetch<{ revealLinkedContent: boolean, targets: PinRevealTarget[] }>(`/api/map-pins/${pinId}/reveal-preview`)
       const changing = preview.targets.filter((target) => target.state !== 'already-visible')
@@ -3641,6 +3684,9 @@ async function setPinAudience(pinId: string, audience: Audience) {
     }
 
     const linked = result.linked ?? []
+    if (!linked.length && !showPinEditor.value) {
+      pinRevealResult.value = { ok: true, lines: [audience.mode === 'world' ? 'Pin revealed to Players.' : audience.mode === 'gm-only' ? 'Pin hidden from Players. What it links to was not changed.' : 'Pin visibility updated.'] }
+    }
     if (linked.length) {
       pinRevealResult.value = {
         ok: result.linkedComplete === true,
@@ -3704,13 +3750,16 @@ async function savePin() {
     pinType: editingPin.value.pinType || null,
     icon: editingPin.value.icon || 'marker',
     entityId: normalizeEntityId(editingPin.value.entityId),
-    ...(editingPin.value.linkedMapRestricted ? {} : { linkedMapId: editingPin.value.linkedMapId || null }),
+    ...(editingPin.value.linkedMapRestricted || (editingPin.value.id && (editingPin.value.linkedMapId || null) === (editingPin.value._loadedLinkedMapId ?? null))
+      ? {}
+      : { linkedMapId: editingPin.value.linkedMapId || null }),
     summary: editingPin.value.summary?.trim() ? editingPin.value.summary.trim() : null,
     image: editingPin.value.image || null,
     inheritFromEntity: editingPin.value.inheritFromEntity === true,
     artworkAdjustment: editingPin.value.artworkAdjustment || null,
   }
 
+  let savedPin: unknown = null
   try {
     if (editingPin.value.id) {
       const updated = await $fetch(`/api/map-pins/${editingPin.value.id}`, {
@@ -3726,6 +3775,7 @@ async function savePin() {
       }
 
       selectedPinId.value = updated.id
+      savedPin = updated
     } else {
       if (!ensureDestination('pins')) {
         saveError.value = stackNotice.value
@@ -3744,12 +3794,27 @@ async function savePin() {
 
       pins.value.push(created)
       selectedPinId.value = created.id
+      savedPin = created
     }
 
-    await syncLinkedArticleSummaryFromPin(payload)
+    const articleArtwork = (savedPin as { articleArtwork?: string } | null)?.articleArtwork
+
+    // Secondary write to the article: the pin is already saved, so a failure here is
+    // reported as a partial outcome, not as the pin failing to save.
+    let summarySyncFailed = false
+    try {
+      await syncLinkedArticleSummaryFromPin(payload)
+    } catch (syncError) {
+      console.error('Pin saved, but the linked article summary was not updated', syncError)
+      summarySyncFailed = true
+    }
     await fetchPins()
 
     closePinEditor()
+    if (summarySyncFailed) stackNotice.value = 'Pin saved. The linked article\'s summary was not updated (you may not be able to edit that article).'
+    // The pin is saved either way; this only says its article picture was not filled in.
+    else if (articleArtwork === 'no-permission') stackNotice.value = 'Pin saved. The linked article has no picture yet, and you cannot edit that article, so its picture was not set from this pin.'
+    else if (articleArtwork === 'failed') stackNotice.value = 'Pin saved. Setting the linked article\'s picture from this pin did not work; set it from the article.'
   } catch (e: any) {
     console.error('Failed to save pin', e)
     saveError.value =
@@ -4284,6 +4349,7 @@ watch(pendingSearchSelection, async (selection) => {
       aria-label="Map tools"
     >
       <button
+        v-if="showManagerMapTools"
         type="button"
         class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
         :aria-pressed="showLayerPanel"
@@ -4312,7 +4378,7 @@ watch(pendingSearchSelection, async (selection) => {
       </button>
 
       <button
-        v-if="mode !== 'build'"
+        v-if="mode !== 'build' && showManagerMapTools"
         type="button"
         class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
         aria-haspopup="menu"
@@ -4390,7 +4456,7 @@ watch(pendingSearchSelection, async (selection) => {
     />
 
     <div
-      v-if="mapImageUrl && mapTokens.rail.value.contexts.length"
+      v-if="mapImageUrl && (mapTokens.rail.value.contexts.length || !showManagerMapTools)"
       class="pointer-events-none absolute bottom-24 top-32 z-20 flex flex-col items-end transition-[right] duration-200"
       data-map-occluder
       :class="rightPanelWidth ? 'max-md:hidden' : ''"
@@ -4403,6 +4469,8 @@ watch(pendingSearchSelection, async (selection) => {
         :members="mapTokens.rail.value.members"
         :placed-ids="placedCharacterIds"
         :active-id="inspectedCharacterId"
+        :map-actions="!showManagerMapTools"
+        @map-menu="(point) => openActionsAt(point.clientX, point.clientY)"
         @select-context="mapTokens.selectContext"
         @open="openRosterCharacter"
         @drop="onRosterDrop"
@@ -4602,6 +4670,16 @@ watch(pendingSearchSelection, async (selection) => {
       :client-y="overlapChooserPosition.y"
       @choose="chooseOverlapCandidate"
       @close="closeOverlapChooser"
+    />
+
+    <MapPinRevealDialog
+      v-if="!showPinEditor && (pendingPinReveal || pinRevealResult)"
+      :targets="pendingPinReveal?.targets ?? null"
+      :busy="pinRevealBusy"
+      :result="pinRevealResult"
+      @confirm="confirmPinReveal"
+      @cancel="cancelPinReveal"
+      @dismiss="pinRevealResult = null"
     />
 
     <MapContextMenu

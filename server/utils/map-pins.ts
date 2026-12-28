@@ -1,4 +1,5 @@
-import type { Principal } from './authorization'
+import { can, type Principal } from './authorization'
+import { fileBelongsToWorld } from './world-page-presentation'
 import { isWorldOwnerOrGM, mayReadRecord } from './record-visibility'
 import { isPinReadable, type MapVisibilityInfo } from './map-visibility'
 import { mayReadWorldArticle } from './world-article-visibility'
@@ -64,6 +65,12 @@ type ResolvedPinRecord = {
   resolvedImageUrl: string | null
   hasLinkedEntity: boolean
   hasLinkedMap: boolean
+  // Where the destination map comes from: the pin's OWN link ('pin'), the linked
+  // article's Location Details when the pin has none ('article'), or neither.
+  // `linkedMapId` above stays the pin's explicit link only, so saving an
+  // unrelated pin field never copies an inherited link onto the pin. Never
+  // reported for a destination this viewer may not open.
+  linkedMapSource: 'pin' | 'article' | null
   // A link exists but THIS viewer may not open it (the map is GM-only or in
   // another World). No id, title, slug or artwork of the target is ever
   // returned in that case -- only the fact that the link is not available,
@@ -328,14 +335,40 @@ function normalizeBoolean(value: any) {
   return Boolean(value)
 }
 
+// The one rule for "which map does this pin open": the pin's own link wins; with
+// none, the linked article's Location Details map is used. Shared with the
+// linked-reveal planner (map-pin-reveal.ts) so Open Map and the reveal
+// confirmation can never disagree.
+export function effectiveLinkedMap(
+  pinLinkedMapId: string | null,
+  articleLinkedMapId: unknown
+): { id: string | null, source: 'pin' | 'article' | null } {
+  if (pinLinkedMapId) return { id: pinLinkedMapId, source: 'pin' }
+  const inherited = String(articleLinkedMapId ?? '').trim()
+  return inherited ? { id: inherited, source: 'article' } : { id: null, source: null }
+}
+
 async function resolvePin(item: any, principal: Principal | null, pinWorldId: string | null = null): Promise<ResolvedPinRecord> {
   const entityId = item?.entity_id ? Number(item.entity_id) : null
   const linkedMapId = item?.linked_map_id ? String(item.linked_map_id) : null
 
-  const [entity, linkedMapResult] = await Promise.all([
-    loadEntityPreview(entityId, principal),
-    loadLinkedMapPreview(linkedMapId, principal, pinWorldId),
-  ])
+  // The article is read first because it may supply the destination when the pin
+  // has none. A viewer who may not read the article never inherits through it
+  // (loadEntityPreview returns null for them).
+  const entity = await loadEntityPreview(entityId, principal)
+  const destination = effectiveLinkedMap(linkedMapId, entity?.location_core?.linkedMapId)
+  const linkedMapResult = await loadLinkedMapPreview(destination.id, principal, pinWorldId)
+
+  // The article's own Location Details map id would otherwise reach a viewer
+  // who may not open that map (the pin card prints it). Only a readable map's
+  // id is kept.
+  const articleMapId = String(entity?.location_core?.linkedMapId ?? '').trim()
+  if (entity?.location_core && articleMapId) {
+    const articlePreview = articleMapId === destination.id
+      ? linkedMapResult
+      : await loadLinkedMapPreview(articleMapId, principal, pinWorldId)
+    if (!articlePreview.preview) entity.location_core = { ...entity.location_core, linkedMapId: null }
+  }
   const linkedMap = linkedMapResult.preview
   const manager = principal && pinWorldId ? isWorldOwnerOrGM(principal, pinWorldId) : false
 
@@ -380,6 +413,7 @@ async function resolvePin(item: any, principal: Principal | null, pinWorldId: st
     resolvedImageUrl,
     hasLinkedEntity: !!entity,
     hasLinkedMap: !!linkedMap,
+    linkedMapSource: linkedMap ? destination.source : null,
     linkedMapRestricted: linkedMapResult.restricted,
     revealLinkedContent: manager && item?.reveal_linked_content === true,
   }
@@ -476,6 +510,53 @@ export async function setPinAudience(
   }
 }
 
+// A pin's own preview artwork becomes the linked article's artwork ONLY when the
+// article has none -- a one-time fill of an empty slot, never an overwrite and
+// never the other direction. Without it, a Location whose pin had artwork set
+// (or was linked) after the article was created shows initials on its card and
+// summary while the pin shows the picture. Best effort: it needs the viewer's
+// own world.entity.edit (a pin editor gains no article write it did not have),
+// the file must be an image of this World, and any failure leaves everything as
+// it was.
+// What happened to the linked article's picture when a pin's artwork was saved.
+// Only 'no-permission' and 'failed' are worth telling the viewer about.
+export type ArticleArtworkOutcome = 'seeded' | 'article-has-art' | 'no-permission' | 'failed' | 'not-applicable'
+
+export async function seedArticleArtworkFromPin(
+  entityId: number | null | undefined,
+  fileId: string | null | undefined,
+  principal: Principal,
+  worldId: string | null
+): Promise<ArticleArtworkOutcome> {
+  if (!entityId || !fileId || !worldId) return 'not-applicable'
+  try {
+    if (!can(principal, 'world.entity.edit', { kind: 'world', worldId })) return 'no-permission'
+
+    const entity = (await dxFetch(`/items/entities/${entityId}?fields=id,world_id,image`))?.data
+    if (!entity || String(entity.world_id) !== String(worldId)) return 'not-applicable'
+    if (entity.image) return 'article-has-art'
+
+    const blocks = (await dxFetch(`/items/block_instances?filter[entity_id][_eq]=${entityId}&fields=id,data&limit=-1`))?.data
+    if (Array.isArray(blocks) && blocks.some((block: { data?: { image?: unknown } }) => block?.data?.image)) return 'article-has-art'
+
+    const file = (await dxFetch(`/files/${encodeURIComponent(fileId)}?fields=id,world_id,type`))?.data
+    if (!file || !fileBelongsToWorld(file.world_id, worldId) || !String(file.type || '').startsWith('image/')) return 'not-applicable'
+
+    await dxFetch(`/items/entities/${entityId}`, { method: 'PATCH', body: JSON.stringify({ image: String(fileId) }) })
+    return 'seeded'
+  } catch {
+    // Seeding is a convenience; the pin write it follows already succeeded, so a
+    // failure here is reported as an outcome, never thrown.
+    return 'failed'
+  }
+}
+
+// The pin is already saved; this only says whether its linked article's picture
+// could be filled in too. Left off unless there is something to tell.
+function withArticleArtwork<T extends object>(pin: T, outcome: ArticleArtworkOutcome): T & { articleArtwork?: 'no-permission' | 'failed' } {
+  return outcome === 'no-permission' || outcome === 'failed' ? { ...pin, articleArtwork: outcome } : pin
+}
+
 export async function createPin(data: {
   mapId: string
   title: string
@@ -537,7 +618,8 @@ export async function createPin(data: {
     json = await dxFetch('/items/map_pins', { method: 'POST', body: JSON.stringify(createBody) })
   }
 
-  return await resolvePin(json?.data, principal, worldId)
+  const articleArtwork = await seedArticleArtworkFromPin(linkEntityId, data.image, principal, worldId)
+  return withArticleArtwork(await resolvePin(json?.data, principal, worldId), articleArtwork)
 }
 
 export async function updatePin(pinId: string, data: Partial<{
@@ -596,7 +678,14 @@ export async function updatePin(pinId: string, data: Partial<{
     body: JSON.stringify(body)
   })
 
-  return await resolvePin(json?.data, principal, worldId)
+  // Only when this write set the artwork or (re)linked the article; the pin's own
+  // artwork stays on the pin either way.
+  let articleArtwork: ArticleArtworkOutcome = 'not-applicable'
+  if (data.image || data.entityId) {
+    const saved = json?.data
+    articleArtwork = await seedArticleArtworkFromPin(saved?.entity_id ? Number(saved.entity_id) : null, saved?.image ? String(saved.image) : null, principal, worldId)
+  }
+  return withArticleArtwork(await resolvePin(json?.data, principal, worldId), articleArtwork)
 }
 
 export async function deletePin(pinId: string): Promise<void> {

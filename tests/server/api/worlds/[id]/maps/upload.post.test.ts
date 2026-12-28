@@ -17,7 +17,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Principal } from '../../../../../../server/utils/authorization'
 
-const { uploadFileMock, createMapMock, updateMapMock, generateMapTilesMock, requireCapabilityMock, readStreamingMultipartFormMock } = vi.hoisted(() => ({
+const { directusServiceRequestMock, uploadFileMock, createMapMock, updateMapMock, generateMapTilesMock, requireCapabilityMock, readStreamingMultipartFormMock } = vi.hoisted(() => ({
+  directusServiceRequestMock: vi.fn(),
   uploadFileMock: vi.fn(),
   createMapMock: vi.fn(),
   updateMapMock: vi.fn(),
@@ -30,6 +31,10 @@ vi.mock('../../../../../../server/utils/directus-maps', () => ({
   uploadFile: uploadFileMock,
   createMap: createMapMock,
   updateMap: updateMapMock
+}))
+
+vi.mock('../../../../../../server/utils/directus', () => ({
+  directusServiceRequest: directusServiceRequestMock
 }))
 
 vi.mock('../../../../../../server/utils/map-tiles', () => ({
@@ -109,6 +114,7 @@ function fakeEvent(worldId: string, principal: Principal | null, body: Buffer, e
 
 beforeEach(() => {
   uploadFileMock.mockReset()
+  directusServiceRequestMock.mockReset()
   createMapMock.mockReset()
   updateMapMock.mockReset()
   generateMapTilesMock.mockReset()
@@ -263,5 +269,39 @@ describe('POST /api/worlds/:id/maps/upload', () => {
 
     await expect(handler(event)).rejects.toMatchObject({ statusCode: 400 })
     expect(uploadFileMock).not.toHaveBeenCalled()
+  })
+
+  describe('existingFileId (Media Gallery pick)', () => {
+    it('points the map at the gallery file without creating a second /files record', async () => {
+      directusServiceRequestMock.mockResolvedValue({ data: { id: 'gal-1', world_id: 6, type: 'image/png', filename_download: 'battle.png' } })
+      createMapMock.mockResolvedValue({ id: 'map-9' })
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, arrayBuffer: async () => new Uint8Array([9, 9]).buffer })
+      vi.stubGlobal('fetch', fetchMock)
+      try {
+        const body = buildMultipartBody([
+          { name: 'title', value: 'Battle' },
+          { name: 'type', value: 'battlemap' },
+          { name: 'existingFileId', value: 'gal-1' }
+        ])
+        await handler(fakeEvent('6', ownerPrincipal('6'), body))
+      } finally {
+        vi.unstubAllGlobals()
+      }
+      expect(uploadFileMock).not.toHaveBeenCalled()
+      expect(createMapMock.mock.calls[0][3]).toBe('gal-1')
+    })
+
+    it('answers 404 for a file that belongs to another World', async () => {
+      directusServiceRequestMock.mockResolvedValue({ data: { id: 'gal-2', world_id: 7, type: 'image/png' } })
+      const body = buildMultipartBody([{ name: 'title', value: 'x' }, { name: 'existingFileId', value: 'gal-2' }])
+      await expect(handler(fakeEvent('6', ownerPrincipal('6'), body))).rejects.toMatchObject({ statusCode: 404 })
+      expect(createMapMock).not.toHaveBeenCalled()
+    })
+
+    it('answers 404 for a missing file', async () => {
+      directusServiceRequestMock.mockRejectedValue(new Error('nope'))
+      const body = buildMultipartBody([{ name: 'title', value: 'x' }, { name: 'existingFileId', value: 'zzz' }])
+      await expect(handler(fakeEvent('6', ownerPrincipal('6'), body))).rejects.toMatchObject({ statusCode: 404 })
+    })
   })
 })

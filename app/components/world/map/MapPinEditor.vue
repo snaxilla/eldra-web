@@ -689,7 +689,7 @@ watch(
                 v-model="editingPin.linkedMapId"
                 class="eldra-input w-full rounded-none px-4 py-3 text-sm"
               >
-                <option :value="null" class="bg-slate-900 text-slate-100">No linked map</option>
+                <option :value="null" class="bg-slate-900 text-slate-100">{{ editingPin.inheritedLinkedMap ? 'Use the linked article\'s map' : 'No linked map' }}</option>
                 <option
                   v-for="mapOption in mapOptions"
                   :key="mapOption.id"
@@ -700,7 +700,14 @@ watch(
                 </option>
               </select>
 
-              <p class="mt-2 text-xs text-eldra-text-faint">
+              <p
+                v-if="!editingPin.linkedMapId && editingPin.inheritedLinkedMap"
+                class="mt-2 text-xs text-eldra-text-soft"
+                data-testid="pin-inherited-map"
+              >
+                Opens "{{ editingPin.inheritedLinkedMap.title }}", the map set in the linked article's Location Details. Choose a map here to override it.
+              </p>
+              <p v-else class="mt-2 text-xs text-eldra-text-faint">
                 Choose a destination map for drill-down navigation.
               </p>
             </div>

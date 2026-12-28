@@ -269,3 +269,18 @@ describe('creation actions shared by right-click and toolbar Add…', () => {
     for (const tool of ['select', 'move', '', null, undefined]) expect(isPlacementTool(tool)).toBe(false)
   })
 })
+
+describe('pin Reveal / Hide from the Play menu', () => {
+  const pin = { kind: 'pin', id: 'p1', name: 'Idiot Cliff' } as const
+
+  it('offers Reveal to Players for a hidden pin and Hide from Players for a revealed one, to managers in Play', () => {
+    expect(mapMenuActions(pin, facts({ pin: { canManage: true, revealed: false } })).find(a => a.id === 'toggle-pin-visibility')?.label).toBe('Reveal to Players')
+    expect(mapMenuActions(pin, facts({ pin: { canManage: true, revealed: true } })).find(a => a.id === 'toggle-pin-visibility')?.label).toBe('Hide from Players')
+  })
+
+  it('offers it to nobody else, and not in Build', () => {
+    expect(ids(mapMenuActions(pin, facts({ pin: { canManage: false, revealed: false } })))).toEqual(['inspect'])
+    expect(ids(mapMenuActions(pin, facts()))).toEqual(['inspect'])
+    expect(ids(mapMenuActions(pin, facts({ mode: 'build', pin: { canManage: true, revealed: false } })))).toEqual(['edit', 'move'])
+  })
+})

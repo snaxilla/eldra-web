@@ -36,3 +36,20 @@ export async function buildFileFromGallerySelection(
     }
   }
 }
+
+// The Maps form uses a Media Gallery image IN PLACE: the server points the new
+// map at the existing file instead of receiving a second copy of its bytes (a
+// copy left two identical records in the gallery). Only the id travels.
+export type GalleryReferenceResult =
+  | { ok: true; file: { id: string; name: string }; title: string | null }
+  | { ok: false; error: string }
+
+export function describeGallerySelection(selected: Partial<GallerySelectedFile> | null | undefined): GalleryReferenceResult {
+  const id = String(selected?.id ?? '').trim()
+  if (!id) return { ok: false, error: 'Could not use the selected image from the gallery.' }
+  return {
+    ok: true,
+    file: { id, name: selected?.filename || selected?.title || id },
+    title: selected?.title || null
+  }
+}

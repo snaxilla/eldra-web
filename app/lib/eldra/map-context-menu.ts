@@ -35,6 +35,7 @@ export type MapMenuActionId =
   | 'bring-players'
   | 'read-more'
   | 'toggle-visibility'
+  | 'toggle-pin-visibility'
   | 'remove-token'
   | 'locate'
   | 'place-portrait'
@@ -76,6 +77,9 @@ export type MapMenuFacts = {
   // Quick Overlays (Area Templates). `available` false = the map has no usable
   // scale yet; `reason` says what to do about it (differs for who can set it).
   quickOverlay?: { available: boolean, reason?: string }
+  // For a pin target. `canManage` = the viewer may change who sees it;
+  // `revealed` = Players can currently see it (saved visibility 'world').
+  pin?: { canManage: boolean, revealed: boolean }
   // For an area-template target.
   areaTemplate?: { canManage: boolean, visibility?: 'world' | 'private' }
   // For a portrait target.
@@ -222,9 +226,15 @@ function objectActions(target: Extract<MapMenuTarget, { id: string }> & { kind: 
   }
 
   // Authored objects: Play lets a viewer look at a pin; Build edits and moves.
-  return facts.mode === 'build'
+  const actions: MapMenuAction[] = facts.mode === 'build'
     ? [{ id: 'edit', label: 'Edit' }, { id: 'move', label: 'Move' }]
     : [{ id: 'inspect', label: 'Inspect' }]
+  // Reveal/Hide is about the pin only (Hide never hides what it links to); it is
+  // offered in Play for managers and the endpoint still decides.
+  if (target.kind === 'pin' && facts.mode === 'play' && facts.pin?.canManage) {
+    actions.push({ id: 'toggle-pin-visibility', label: facts.pin.revealed ? 'Hide from Players' : 'Reveal to Players' })
+  }
+  return actions
 }
 
 function portraitActions(facts: MapMenuFacts): MapMenuAction[] {

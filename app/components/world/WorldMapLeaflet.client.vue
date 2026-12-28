@@ -2160,20 +2160,62 @@ function renderTokens() {
 // One entry point for the pointer (right-click, long-press) and the keyboard
 // (Menu key / Shift+F10 on a focused marker). It only REPORTS what is at the
 // point; the page decides what to offer. Never places, moves or pans anything.
-function reportContextMenu(clientX: number, clientY: number, source: 'pointer' | 'keyboard'): boolean {
-  if (!map) return false
-  const containerPoint = map.mouseEventToContainerPoint({ clientX, clientY } as MouseEvent)
-  const latlng = map.containerPointToLatLng(containerPoint)
+function contextPayloadAt(clientX: number, clientY: number) {
+  const containerPoint = map!.mouseEventToContainerPoint({ clientX, clientY } as MouseEvent)
+  const latlng = map!.containerPointToLatLng(containerPoint)
   const snapTarget = findNearbySnapTarget(latlng)
-  emit('context-menu', {
+  return {
     clientX,
     clientY,
     ...coordsFromLatLng(latlng),
     snap: snapTarget ? snapTargetToCoords(snapTarget) : null,
+  }
+}
+
+function reportContextMenu(clientX: number, clientY: number, source: 'pointer' | 'keyboard'): boolean {
+  if (!map) return false
+  const containerPoint = map.mouseEventToContainerPoint({ clientX, clientY } as MouseEvent)
+  emit('context-menu', {
+    ...contextPayloadAt(clientX, clientY),
     candidates: findMovableHitCandidates(containerPoint, true),
     source,
   })
   return true
+}
+
+// Touch long-press. Browsers differ on whether a held touch fires `contextmenu`
+// (Android does, iOS Safari does not), so a held, unmoved single touch opens the
+// same menu itself; whichever of the two arrives second is ignored.
+const LONG_PRESS_MS = 550
+const LONG_PRESS_SLOP_PX = 10
+let longPress: { pointerId: number, x: number, y: number, timer: ReturnType<typeof setTimeout> } | null = null
+let lastContextMenuAt = 0
+
+function cancelLongPress() {
+  if (longPress) clearTimeout(longPress.timer)
+  longPress = null
+}
+
+function handleLongPressDown(event: PointerEvent) {
+  if (event.pointerType !== 'touch' || !event.isPrimary) return cancelLongPress()
+  if ((event.target as Element | null)?.closest('.leaflet-control, button, input, textarea, select, a')) return
+  cancelLongPress()
+  const { pointerId, clientX, clientY } = event
+  longPress = {
+    pointerId, x: clientX, y: clientY,
+    timer: setTimeout(() => {
+      longPress = null
+      if (activeObjectDrag?.moved) return
+      if (activeObjectDrag) cancelObjectDrag()
+      lastContextMenuAt = Date.now()
+      reportContextMenu(clientX, clientY, 'pointer')
+    }, LONG_PRESS_MS),
+  }
+}
+
+function handleLongPressMove(event: PointerEvent) {
+  if (!longPress || event.pointerId !== longPress.pointerId) return
+  if (Math.hypot(event.clientX - longPress.x, event.clientY - longPress.y) > LONG_PRESS_SLOP_PX) cancelLongPress()
 }
 
 function handleMapContextMenu(event: MouseEvent) {
@@ -2182,6 +2224,10 @@ function handleMapContextMenu(event: MouseEvent) {
   if (target?.closest('.leaflet-control')) return
   event.preventDefault()
   event.stopPropagation()
+  // The long-press timer already opened this menu a moment ago.
+  if (Date.now() - lastContextMenuAt < 1000) return
+  cancelLongPress()
+  lastContextMenuAt = Date.now()
   const drag = activeObjectDrag
   // A held press that has not moved is a long-press: drop it and show the menu.
   // A drag that is moving keeps going.
@@ -2194,8 +2240,20 @@ function handleMapContextMenu(event: MouseEvent) {
 
 function handleMapKeydown(event: KeyboardEvent) {
   if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
-  const marker = (event.target as Element | null)?.closest('.leaflet-marker-icon')
-  if (!marker) return
+  const keyTarget = event.target as Element | null
+  const marker = keyTarget?.closest('.leaflet-marker-icon')
+  if (!marker) {
+    // The map itself (not a button, field or other control) has focus: open the
+    // empty-map menu at the centre of the uncovered view -- the keyboard path to
+    // what a right-click on empty map offers, for viewers without a toolbar button.
+    if (keyTarget?.closest('button, input, textarea, select, a, .leaflet-control') || !rootEl.value) return
+    event.preventDefault()
+    const rect = rootEl.value.getBoundingClientRect()
+    const x = rect.left + (viewportInset('left') + rect.width - viewportInset('right')) / 2
+    const y = rect.top + rect.height / 2
+    emit('context-menu', { ...contextPayloadAt(x, y), candidates: [], source: 'keyboard' })
+    return
+  }
   event.preventDefault()
   const rect = marker.getBoundingClientRect()
   // A pin's anchor is its tip, a token's is its centre; use whichever finds it.
@@ -3014,6 +3072,10 @@ onMounted(async () => {
   document.addEventListener('keydown', handleMoveToolKeydown)
   rootEl.value?.addEventListener('contextmenu', handleMapContextMenu)
   rootEl.value?.addEventListener('keydown', handleMapKeydown)
+  rootEl.value?.addEventListener('pointerdown', handleLongPressDown)
+  rootEl.value?.addEventListener('pointermove', handleLongPressMove)
+  rootEl.value?.addEventListener('pointerup', cancelLongPress)
+  rootEl.value?.addEventListener('pointercancel', cancelLongPress)
 })
 
 
@@ -3021,6 +3083,11 @@ onBeforeUnmount(() => {
   document.removeEventListener('keydown', handleMoveToolKeydown)
   rootEl.value?.removeEventListener('contextmenu', handleMapContextMenu)
   rootEl.value?.removeEventListener('keydown', handleMapKeydown)
+  rootEl.value?.removeEventListener('pointerdown', handleLongPressDown)
+  rootEl.value?.removeEventListener('pointermove', handleLongPressMove)
+  rootEl.value?.removeEventListener('pointerup', cancelLongPress)
+  rootEl.value?.removeEventListener('pointercancel', cancelLongPress)
+  cancelLongPress()
   if (locateHighlightTimer) clearTimeout(locateHighlightTimer)
   // A drag mid-gesture at unmount time (e.g. navigating away) must still
   // release pointer capture and re-enable panning on whatever `map`

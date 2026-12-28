@@ -5,6 +5,8 @@ import { createError, defineEventHandler, getRequestHeader, getRouterParam } fro
 import { createMap, updateMap, uploadFile } from '../../../../utils/directus-maps'
 import { generateMapTiles } from '../../../../utils/map-tiles'
 import { requireCapability } from '../../../../utils/authorization'
+import { directusServiceRequest } from '../../../../utils/directus'
+import { fileBelongsToWorld } from '../../../../utils/world-page-presentation'
 import { DEFAULT_MAX_UPLOAD_BYTES, MultipartFileTooLargeError, readStreamingMultipartForm } from '../../../../utils/streaming-multipart'
 
 // Re-exported under this route's own name for callers/tests that import
@@ -65,13 +67,36 @@ export default defineEventHandler(async (event) => {
   const generateTiles = ['1', 'true', 'yes', 'on'].includes(generateTilesRaw.toLowerCase())
   const tileMaxZoom = Number.isFinite(tileMaxZoomRaw) ? Math.max(0, Math.min(10, tileMaxZoomRaw)) : 7
 
-  if (!file?.data?.length) {
-    throw createError({ statusCode: 400, statusMessage: 'Missing file' })
+  // A map made from an image already in this World's Media Gallery points at that
+  // same file. Re-uploading its bytes (what choosing "Browse Media Gallery" used to
+  // do) left two identical records in the gallery for one image.
+  const existingFileId = String(fields.existingFileId || '').trim()
+  let source: { data: Buffer, filename: string, fileId: string | null }
+
+  if (!file?.data?.length && existingFileId) {
+    const meta = (await directusServiceRequest(`/files/${encodeURIComponent(existingFileId)}`, {
+      method: 'GET',
+      query: { fields: 'id,world_id,type,filename_download' }
+    }).catch(() => null) as { data?: Record<string, unknown> } | null)?.data
+    // One answer for missing and foreign, so an id from another World is not confirmed.
+    if (!meta?.id || !fileBelongsToWorld(meta.world_id, worldId) || !String(meta.type || '').startsWith('image/')) {
+      throw createError({ statusCode: 404, statusMessage: 'That image was not found in this World\'s gallery.' })
+    }
+    const base = (process.env.DIRECTUS_URL || process.env.NUXT_PUBLIC_DIRECTUS_URL || '').replace(/\/$/, '')
+    const res = await fetch(`${base}/assets/${encodeURIComponent(existingFileId)}`, { headers: { Authorization: `Bearer ${process.env.DIRECTUS_TOKEN || ''}` } })
+    if (!res.ok) throw createError({ statusCode: 502, statusMessage: 'The gallery image could not be read.' })
+    source = { data: Buffer.from(await res.arrayBuffer()), filename: String(meta.filename_download || 'map.png'), fileId: String(meta.id) }
+  } else {
+    if (!file?.data?.length) {
+      throw createError({ statusCode: 400, statusMessage: 'Missing file' })
+    }
+    console.log(`[maps/upload] world ${worldId} parsed upload: ${file.filename} (${file.data.length} bytes)`)
+    source = { data: file.data, filename: file.filename, fileId: null }
   }
 
-  console.log(`[maps/upload] world ${worldId} parsed upload: ${file.filename} (${file.data.length} bytes)`)
-
-  const uploaded = await uploadFile(file.data, file.filename, file.mimeType || 'image/png', worldId)
+  const uploaded = source.fileId
+    ? { id: source.fileId }
+    : await uploadFile(source.data, source.filename, file?.mimeType || 'image/png', worldId)
 
   const created = await createMap(worldId, title, type as any, uploaded.id, generateTiles
     ? {
@@ -94,8 +119,8 @@ export default defineEventHandler(async (event) => {
   try {
     const tileMeta = await generateMapTiles({
       mapId: String(created.id),
-      buffer: file.data,
-      filename: file.filename || 'map.png',
+      buffer: source.data,
+      filename: source.filename || 'map.png',
       minZoom: 0,
       maxZoom: tileMaxZoom
     })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { buildFileFromGallerySelection } from '~/lib/maps/gallery-selection'
+import { describeGallerySelection } from '~/lib/maps/gallery-selection'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 import { canEditWorldMaps, canManageMapVisibility } from '~/lib/eldra/world-map-eligibility'
 import WorldSearchFallbackDrawer from '~/components/world/WorldSearchFallbackDrawer.vue'
@@ -113,6 +113,8 @@ const showUploadForm = ref(false)
 const uploadTitle = ref('')
 const uploadType = ref<'world' | 'country' | 'area' | 'detail'>('area')
 const uploadFile = ref<File | null>(null)
+// An image already in the Media Gallery, chosen instead of a device file.
+const galleryFile = ref<{ id: string, name: string } | null>(null)
 const generateTiles = ref(true)
 const tileMaxZoom = ref(7)
 const uploadBusy = ref(false)
@@ -152,6 +154,7 @@ const filteredMaps = computed(() => {
 function onFileChange(event: Event) {
   const target = event.target as HTMLInputElement
   uploadFile.value = target.files?.[0] || null
+  if (uploadFile.value) galleryFile.value = null
 }
 
 // Area 1 (Media Gallery): WorldMediaPicker's established selection
@@ -166,14 +169,15 @@ function onFileChange(event: Event) {
 async function selectGalleryImage(file: any) {
   uploadError.value = ''
 
-  const result = await buildFileFromGallerySelection(file, (url) => $fetch<Blob>(url, { responseType: 'blob' }))
-
+  const result = describeGallerySelection(file)
   if (!result.ok) {
     uploadError.value = result.error
     return
   }
 
-  uploadFile.value = result.file
+  // The map will use this very file; nothing is re-uploaded (see uploadMap).
+  uploadFile.value = null
+  galleryFile.value = result.file
   if (!uploadTitle.value.trim() && result.title) {
     uploadTitle.value = result.title
   }
@@ -201,7 +205,7 @@ async function uploadMap() {
     return
   }
 
-  if (!uploadFile.value) {
+  if (!uploadFile.value && !galleryFile.value) {
     uploadError.value = 'Please choose a map image.'
     return
   }
@@ -212,7 +216,8 @@ async function uploadMap() {
     const formData = new FormData()
     formData.append('title', uploadTitle.value.trim())
     formData.append('type', uploadType.value)
-    formData.append('file', uploadFile.value)
+    if (galleryFile.value) formData.append('existingFileId', galleryFile.value.id)
+    else if (uploadFile.value) formData.append('file', uploadFile.value)
     formData.append('generateTiles', generateTiles.value ? 'true' : 'false')
     formData.append('tileMaxZoom', String(tileMaxZoom.value || 7))
 
@@ -224,6 +229,7 @@ async function uploadMap() {
     uploadTitle.value = ''
     uploadType.value = 'area'
     uploadFile.value = null
+    galleryFile.value = null
     uploadSuccess.value = generateTiles.value ? 'Map created and tiled.' : 'Map created.'
     showUploadForm.value = false
 
@@ -463,8 +469,8 @@ function parentOptionsFor(mapId: string) {
                 >
               </label>
 
-              <span v-if="uploadFile" class="truncate text-sm text-[#d8ceb8]">
-                Selected: {{ uploadFile.name }}
+              <span v-if="uploadFile || galleryFile" class="truncate text-sm text-[#d8ceb8]">
+                Selected: {{ uploadFile?.name || galleryFile?.name }}
               </span>
             </div>
           </div>

@@ -263,3 +263,11 @@ unconditionally safe; read that section first.
 - **Live PC-state synchronization** between simultaneously open views of one
   character (and across tabs). Not implemented; it needs a design (push channel vs.
   refetch-on-focus) before any code.
+
+## Production bug-fix pass: Player toolbar, pin art, destinations, gallery picks
+
+- **Player toolbar.** Layers and Actions show only to viewers who can manage maps or are Owner/GM (`showManagerMapTools`); Measure shows for everyone. Players keep Place Character / Locate / Quick Overlay / Encounter in the empty-map menu: Menu key or Shift+F10 on the focused map (opens at the view's centre and asks the Player to pick a spot), and a 550 ms touch long-press (iOS Safari fires no `contextmenu`). Only controls are hidden; endpoints still authorize. The Player initiative-tracker facelift remains deferred.
+- **Pin Reveal/Hide in Play.** `toggle-pin-visibility` in the pin menu (managers only). Reveal follows the pin's saved linked-reveal setting (ON: confirmation listing direct targets; OFF: pin only); Hide posts `gm-only` and never touches linked content. The confirmation/result live in `MapPinRevealDialog.vue` when the Pin editor is closed.
+- **Effective pin destination.** The pin's own `linked_map_id` wins; otherwise the article's `location_core.linkedMapId` (`effectiveLinkedMap`, `server/utils/map-pins.ts`). Open Map, the Edit Pin hint, and linked reveal all use it; `linkedMapSource` says which. A restricted article map is stripped from what a Player receives. The editor omits `linkedMapId` from a save unless the viewer changed it.
+- **Pin art -> article.** When a pin with a linked article gets its own image and the article has no image (entity or block), the article's `entities.image` is filled once (`seedArticleArtworkFromPin`). Never overwrites, never copies back. Needs `world.entity.edit`; the file must be an image of the same World.
+- **Maps gallery pick.** Choosing an image from the Media Gallery sends `existingFileId`; the map points at that file instead of uploading a second copy.

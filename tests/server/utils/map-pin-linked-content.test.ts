@@ -40,7 +40,7 @@ beforeEach(() => {
   process.env.DIRECTUS_TOKEN = 'test'
 })
 
-const { listPinsForMap } = await import('../../../server/utils/map-pins')
+const { listPinsForMap, seedArticleArtworkFromPin } = await import('../../../server/utils/map-pins')
 const { planLinkedReveal, applyLinkedReveal, linkedRevealComplete } = await import('../../../server/utils/map-pin-reveal')
 
 describe('a visible pin does not authorize its linked map', () => {
@@ -200,5 +200,54 @@ describe('Reveal linked map and article with this pin', () => {
     expect(result[1]!.state).toBe('revealed')
     const create = writes.find((w) => w.path === '/items/block_instances')!
     expect(create.body).toMatchObject({ entity_id: 7, block_key: 'article_override', data: { audience: { mode: 'world' } } })
+  })
+})
+
+
+describe('pin artwork seeds an article that has none (never overwrites)', () => {
+  const editor = principal('ed', { [W]: ['world.read', 'world.entity.edit'] })
+  function serve(entity: Record<string, unknown>, blocks: unknown[] = [], file: Record<string, unknown> = { id: 'f1', world_id: W, type: 'image/png' }) {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.includes('/items/entities/9?')) return ok(entity)
+      if (url.includes('/items/block_instances')) return ok(blocks)
+      if (url.includes('/files/f1')) return ok(file)
+      if (init?.method === 'PATCH') return ok({})
+      return ok([])
+    })
+  }
+  const patches = () => fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'PATCH')
+
+  it('fills an empty article image from the pin image', async () => {
+    serve({ id: 9, world_id: W, image: null })
+    expect(await seedArticleArtworkFromPin(9, 'f1', editor, W)).toBe('seeded')
+    expect(patches()).toHaveLength(1)
+    expect(String(patches()[0]![0])).toContain('/items/entities/9')
+    expect(JSON.parse(String((patches()[0]![1] as RequestInit).body))).toEqual({ image: 'f1' })
+  })
+  it('never overwrites existing article art (entity image or block image)', async () => {
+    serve({ id: 9, world_id: W, image: 'other' })
+    expect(await seedArticleArtworkFromPin(9, 'f1', editor, W)).toBe('article-has-art')
+    serve({ id: 9, world_id: W, image: null }, [{ id: 1, data: { image: 'blockimg' } }])
+    expect(await seedArticleArtworkFromPin(9, 'f1', editor, W)).toBe('article-has-art')
+    expect(patches()).toHaveLength(0)
+  })
+  it('does nothing without entity-edit authority, for another World\'s file, or a non-image', async () => {
+    serve({ id: 9, world_id: W, image: null })
+    expect(await seedArticleArtworkFromPin(9, 'f1', player, W)).toBe('no-permission')
+    serve({ id: 9, world_id: W, image: null }, [], { id: 'f1', world_id: '99', type: 'image/png' })
+    await seedArticleArtworkFromPin(9, 'f1', editor, W)
+    serve({ id: 9, world_id: W, image: null }, [], { id: 'f1', world_id: W, type: 'application/pdf' })
+    await seedArticleArtworkFromPin(9, 'f1', editor, W)
+    expect(patches()).toHaveLength(0)
+  })
+
+  it('reports a failed article write as an outcome instead of throwing (the pin is already saved)', async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') return { ok: false, status: 500, text: async () => '{"errors":[{"message":"boom"}]}' }
+      if (url.includes('/items/entities/9?')) return ok({ id: 9, world_id: W, image: null })
+      if (url.includes('/files/f1')) return ok({ id: 'f1', world_id: W, type: 'image/png' })
+      return ok([])
+    })
+    await expect(seedArticleArtworkFromPin(9, 'f1', editor, W)).resolves.toBe('failed')
   })
 })

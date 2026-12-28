@@ -10,6 +10,9 @@ const props = defineProps<{
   // entity ids with a token on the current map that this viewer can see.
   placedIds: string[]
   activeId: string
+  // Show the "Map actions" button: the empty-map menu for a viewer without the
+  // toolbar's Actions button (a Player). Reuses the same menu; no separate list.
+  mapActions?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -18,6 +21,7 @@ const emit = defineEmits<{
   'drop': [payload: { entityId: string, clientX: number, clientY: number }]
   // Right-click, the Menu key, or the Actions button on a portrait.
   'menu': [payload: { entityId: string, clientX: number, clientY: number }]
+  'map-menu': [payload: { clientX: number, clientY: number }]
 }>()
 
 const DRAG_THRESHOLD_PX = 8
@@ -131,6 +135,21 @@ onBeforeUnmount(() => {
     class="flex w-16 flex-col items-center gap-2"
     aria-label="Party roster"
   >
+    <button
+      v-if="props.mapActions"
+      type="button"
+      class="flex size-10 shrink-0 items-center justify-center rounded-full border border-eldra-accent/55 bg-eldra-panel/95 text-eldra-text-soft shadow-[0_6px_14px_rgba(0,0,0,0.45)] hover:text-eldra-text-strong focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent-bright [@media(pointer:coarse)]:size-12"
+      aria-label="Map actions"
+      title="Map actions"
+      aria-haspopup="menu"
+      data-map-actions-button
+      @click="(event) => { const rect = (event.currentTarget as HTMLElement).getBoundingClientRect(); emit('map-menu', { clientX: rect.left, clientY: rect.bottom + 4 }) }"
+    >
+      <UIcon
+        name="i-lucide-ellipsis"
+        class="size-5"
+      />
+    </button>
     <select
       v-if="props.contexts.length > 1"
       class="w-16 shrink-0 border border-eldra-accent/32 bg-eldra-panel/95 px-1 py-1.5 text-[0.65rem] text-eldra-text"

@@ -17,7 +17,7 @@
 
 import { describe, expect, it } from 'vitest'
 
-import { buildFileFromGallerySelection } from '../../../app/lib/maps/gallery-selection'
+import { buildFileFromGallerySelection, describeGallerySelection } from '../../../app/lib/maps/gallery-selection'
 
 describe('buildFileFromGallerySelection', () => {
   it('builds a File with the gallery filename, type, and bytes -- the correct asset reaching the form', async () => {
@@ -71,5 +71,17 @@ describe('buildFileFromGallerySelection', () => {
     const fetchBlob = async () => new Blob([new Uint8Array([1])], { type: 'image/png' })
     const result = await buildFileFromGallerySelection({ id: 'file-6', url: 'u' }, fetchBlob)
     expect(result.ok && result.title).toBeNull()
+  })
+})
+
+describe('describeGallerySelection', () => {
+  it('carries only the existing file id, so no second copy of the image is ever uploaded', () => {
+    const result = describeGallerySelection({ id: 'file-1', title: 'Sword Coast', filename: 'sword-coast.png', url: '/api/assets/file-1' })
+    expect(result).toEqual({ ok: true, file: { id: 'file-1', name: 'sword-coast.png' }, title: 'Sword Coast' })
+  })
+
+  it('refuses a selection with no id', () => {
+    expect(describeGallerySelection({ title: 'x' }).ok).toBe(false)
+    expect(describeGallerySelection(null).ok).toBe(false)
   })
 })

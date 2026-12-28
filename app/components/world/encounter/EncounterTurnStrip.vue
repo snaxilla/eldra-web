@@ -160,7 +160,7 @@ function initial(name: string) {
   <section
     v-if="model && view"
     ref="root"
-    class="eldra-ornate-panel eldra-glass-surface pointer-events-auto relative flex w-full min-w-0 flex-wrap items-stretch gap-2 rounded-none border px-2 py-1.5 text-sm text-eldra-text sm:flex-nowrap"
+    class="pointer-events-none relative flex w-fit min-w-0 flex-wrap items-start gap-x-3 gap-y-2 text-sm text-eldra-text sm:flex-nowrap sm:items-center"
     :aria-label="`Turn order: ${model.title}`"
     data-testid="turn-strip"
     :data-state="model.state"
@@ -168,63 +168,67 @@ function initial(name: string) {
   >
     <!-- Header row: round, current actor, controls. On a narrow screen this is the
          first row and the upcoming turns wrap below; from `sm` up the wrapper vanishes
-         (display: contents) and everything shares one row. -->
-    <div class="flex min-w-0 flex-1 items-stretch gap-2 sm:contents">
-    <!-- Round + status (always visible) ---------------------------------------- -->
-    <div class="flex shrink-0 flex-col justify-center border-r border-eldra-accent/24 pr-2" data-testid="turn-strip-round">
-      <span class="text-xs uppercase tracking-[0.18em] text-eldra-text-faint">{{ model.state === 'preparing' ? 'Preparing' : model.state === 'ended' ? 'Ended' : model.state === 'paused' ? 'Paused' : 'Turn order' }}</span>
-      <span class="text-base font-semibold leading-tight text-eldra-text-strong" data-testid="turn-strip-round-label">{{ model.roundLabel }}</span>
-      <span v-if="t.stale.value" class="text-[0.65rem] uppercase leading-tight tracking-wider text-amber-200" data-testid="turn-strip-stale" role="status">Reconnecting…</span>
+         (display: contents) and everything shares one row. The strip itself has no
+         enclosing panel: only the pieces below are hit-testable, so the map stays live
+         in the gaps. -->
+    <div class="flex min-w-0 flex-1 items-center gap-3 max-sm:w-full sm:contents">
+    <!-- Round badge (always visible) -------------------------------------------- -->
+    <div class="pointer-events-auto flex shrink-0 flex-col items-center rounded-full border border-eldra-accent/45 bg-black/60 px-3 py-1 leading-tight shadow-[0_2px_10px_rgba(0,0,0,0.35)] backdrop-blur-sm" data-testid="turn-strip-round">
+      <span class="text-[0.6rem] uppercase tracking-[0.2em] text-eldra-text-muted">{{ model.state === 'preparing' ? 'Preparing' : model.state === 'ended' ? 'Ended' : model.state === 'paused' ? 'Paused' : 'Turn order' }}</span>
+      <span class="text-sm font-semibold text-eldra-text-strong" data-testid="turn-strip-round-label">{{ model.roundLabel }}</span>
+      <span v-if="t.stale.value" class="text-[0.6rem] uppercase leading-tight tracking-wider text-amber-200" data-testid="turn-strip-stale" role="status">Reconnecting…</span>
     </div>
 
-    <!-- Current actor ------------------------------------------------------------ -->
-    <div v-if="model.current" class="flex min-w-0 shrink items-center gap-2 border-r border-eldra-accent/24 pr-2" data-testid="turn-strip-current" :data-combatant="model.current.combatantId">
+    <!-- Current actor: the visual anchor ----------------------------------------- -->
+    <div v-if="model.current" class="flex min-w-0 shrink-0 items-center gap-2 max-sm:shrink" data-testid="turn-strip-current" :data-combatant="model.current.combatantId">
       <button
         type="button"
-        class="relative size-12 shrink-0 overflow-hidden rounded-full border-2 border-eldra-accent outline-none focus-visible:ring-2 focus-visible:ring-eldra-accent"
+        class="pointer-events-auto relative size-16 shrink-0 overflow-hidden rounded-full border-[3px] border-eldra-accent bg-eldra-panel shadow-[0_0_0_2px_rgba(0,0,0,0.45),0_4px_14px_rgba(0,0,0,0.5)] outline-none focus-visible:ring-2 focus-visible:ring-eldra-text-strong focus-visible:ring-offset-2 focus-visible:ring-offset-black max-sm:size-14 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
         :aria-label="`Inspect ${model.current.name}`"
         aria-current="step"
         data-testid="turn-strip-current-portrait"
         @click="pick(model.current)"
       >
         <img v-if="model.current.portraitUrl" :src="model.current.portraitUrl" alt="" class="size-full object-cover">
-        <span v-else class="flex size-full items-center justify-center bg-eldra-panel text-lg font-semibold text-eldra-accent" aria-hidden="true">{{ initial(model.current.name) }}</span>
+        <span v-else class="flex size-full items-center justify-center text-2xl font-semibold text-eldra-accent" aria-hidden="true">{{ initial(model.current.name) }}</span>
       </button>
-      <span class="min-w-0">
-        <span class="block max-w-[11rem] truncate font-semibold text-eldra-text-strong max-sm:max-w-[7rem]" :title="model.current.name" data-testid="turn-strip-current-name">{{ model.current.name }}</span>
-        <span class="block text-xs font-semibold uppercase tracking-wider text-eldra-accent">▶ {{ model.state === 'paused' ? 'Paused' : 'Acting now' }}</span>
+      <span class="pointer-events-auto flex min-w-0 items-center gap-1 rounded-r-full bg-gradient-to-r from-black/70 via-black/55 to-transparent py-1 pl-2 pr-3">
+        <span class="min-w-0">
+          <span class="block max-w-[11rem] truncate text-base font-semibold leading-tight text-eldra-text-strong [text-shadow:0_1px_3px_rgba(0,0,0,0.9)] max-sm:max-w-[6rem]" :title="model.current.name" data-testid="turn-strip-current-name">{{ model.current.name }}</span>
+          <span class="block whitespace-nowrap text-[0.7rem] font-semibold uppercase leading-tight tracking-[0.16em] text-eldra-accent max-sm:text-[0.6rem] max-sm:tracking-[0.08em] [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]">▶ {{ model.state === 'paused' ? 'Paused' : 'Acting now' }}</span>
+        </span>
+        <button
+          type="button"
+          class="grid size-8 shrink-0 place-items-center rounded-full text-eldra-text-muted outline-none hover:bg-black/30 hover:text-eldra-text focus-visible:ring-2 focus-visible:ring-eldra-accent pointer-coarse:size-11"
+          :aria-label="`Actions for ${model.current.name}`"
+          :aria-expanded="openFor === model.current.combatantId"
+          data-testid="turn-strip-actions-button"
+          @click="toggleActions(model.current)"
+        >
+          ⋯
+        </button>
       </span>
-      <button
-        type="button"
-        class="grid size-9 shrink-0 place-items-center text-eldra-text-muted outline-none hover:text-eldra-text focus-visible:ring-2 focus-visible:ring-eldra-accent pointer-coarse:size-11"
-        :aria-label="`Actions for ${model.current.name}`"
-        :aria-expanded="openFor === model.current.combatantId"
-        data-testid="turn-strip-actions-button"
-        @click="toggleActions(model.current)"
-      >
-        ⋯
-      </button>
     </div>
-    <div v-else-if="model.state === 'resolving'" class="flex min-w-0 shrink-0 items-center border-r border-eldra-accent/24 pr-2" data-testid="turn-strip-resolving" role="status">
+    <div v-else-if="model.state === 'resolving'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full border border-eldra-accent/30 bg-black/60 px-4 py-2 backdrop-blur-sm" data-testid="turn-strip-resolving" role="status">
       <span class="font-semibold text-eldra-text-strong">GM resolving actions</span>
     </div>
-    <div v-else-if="model.state === 'ended'" class="flex min-w-0 shrink-0 items-center border-r border-eldra-accent/24 pr-2 text-eldra-text-muted" data-testid="turn-strip-ended">
+    <div v-else-if="model.state === 'ended'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full border border-eldra-accent/30 bg-black/60 px-4 py-2 text-eldra-text-muted backdrop-blur-sm" data-testid="turn-strip-ended">
       Encounter ended
     </div>
-    <div v-else-if="model.state === 'preparing'" class="flex min-w-0 shrink-0 items-center border-r border-eldra-accent/24 pr-2 text-eldra-text-muted" data-testid="turn-strip-preparing">
+    <div v-else-if="model.state === 'preparing'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full border border-eldra-accent/30 bg-black/60 px-4 py-2 text-eldra-text-muted backdrop-blur-sm" data-testid="turn-strip-preparing">
       <span class="max-w-[12rem] truncate">{{ model.waiting ? `${model.waiting} waiting for initiative` : 'Waiting for the GM to start' }}</span>
     </div>
-    <div v-else-if="model.state === 'paused'" class="flex min-w-0 shrink-0 items-center border-r border-eldra-accent/24 pr-2 text-eldra-text-muted" data-testid="turn-strip-paused">
+    <div v-else-if="model.state === 'paused'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full border border-eldra-accent/30 bg-black/60 px-4 py-2 text-eldra-text-muted backdrop-blur-sm" data-testid="turn-strip-paused">
       Paused
     </div>
 
-    <!-- Own initiative + close ---------------------------------------------------- -->
-    <div class="flex shrink-0 items-center gap-1 max-sm:ml-auto sm:order-last">
+    <!-- Own initiative + close (secondary) --------------------------------------- -->
+    <div class="pointer-events-auto flex shrink-0 items-center gap-1 rounded-full bg-black/50 px-1 backdrop-blur-sm max-sm:ml-auto sm:order-last">
       <span v-if="t.lastRoll.value" class="px-1 text-xs font-semibold text-eldra-text-strong" role="status" data-testid="turn-strip-last-roll">Rolled {{ t.lastRoll.value.total }}</span>
       <button
         v-if="model.ownInitiative.length"
         type="button"
-        class="eldra-button min-h-9 rounded-none px-2 text-xs font-semibold pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+        class="eldra-button min-h-8 rounded-full px-3 text-xs font-semibold pointer-coarse:min-h-11 pointer-coarse:min-w-11"
         :aria-expanded="initiativeOpen"
         data-testid="turn-strip-initiative-toggle"
         @click="initiativeOpen = !initiativeOpen"
@@ -233,7 +237,7 @@ function initial(name: string) {
       </button>
       <button
         type="button"
-        class="grid size-9 place-items-center text-eldra-text-muted outline-none hover:text-eldra-text focus-visible:ring-2 focus-visible:ring-eldra-accent pointer-coarse:size-11"
+        class="grid size-8 place-items-center rounded-full text-eldra-text-muted outline-none hover:text-eldra-text focus-visible:ring-2 focus-visible:ring-eldra-accent pointer-coarse:size-11"
         aria-label="Hide turn order"
         data-testid="turn-strip-close"
         @click="emit('close')"
@@ -244,37 +248,37 @@ function initial(name: string) {
 
     </div>
 
-    <!-- Upcoming (bounded, scrollable, with visible controls) -------------------- -->
-    <div v-if="model.items.length" class="flex min-w-0 flex-1 items-center gap-1 max-sm:basis-full" data-testid="turn-strip-upcoming">
+    <!-- Upcoming: smaller portrait-led entries (bounded, scrollable) ---------------- -->
+    <div v-if="model.items.length" class="flex min-w-0 shrink items-center gap-1 max-sm:basis-full" data-testid="turn-strip-upcoming">
       <button
         v-if="canScrollBack"
         type="button"
-        class="grid size-9 shrink-0 place-items-center outline-none hover:text-eldra-accent focus-visible:ring-2 focus-visible:ring-eldra-accent pointer-coarse:size-11"
+        class="pointer-events-auto grid size-8 shrink-0 place-items-center rounded-full bg-black/55 outline-none hover:text-eldra-accent focus-visible:ring-2 focus-visible:ring-eldra-accent pointer-coarse:size-11"
         aria-label="Scroll turn order back"
         data-testid="turn-strip-scroll-back"
         @click="scrollBy(-1)"
       >
         ‹
       </button>
-      <ol ref="scroller" class="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-0.5" :aria-label="model.sequenced ? 'Upcoming turns' : 'Turn order'" @scroll.passive="measure">
+      <ol ref="scroller" class="pointer-events-auto flex min-w-0 items-start gap-2.5 overflow-x-auto px-1 py-1" :aria-label="model.sequenced ? 'Upcoming turns' : 'Turn order'" @scroll.passive="measure">
         <template v-for="item in model.items" :key="item.type === 'boundary' ? 'boundary' : item.entry.combatantId">
-          <li v-if="item.type === 'boundary'" class="shrink-0 self-stretch border-l border-dashed border-eldra-accent/60 pl-2 text-[0.65rem] uppercase leading-tight tracking-wider text-eldra-text-faint" data-testid="turn-strip-boundary">
+          <li v-if="item.type === 'boundary'" class="shrink-0 self-stretch border-l border-dashed border-eldra-accent/60 pl-2 text-[0.6rem] uppercase leading-tight tracking-wider text-eldra-text-muted [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]" data-testid="turn-strip-boundary">
             <span class="flex h-full items-center">{{ item.label }}</span>
           </li>
           <li v-else class="shrink-0" data-testid="turn-strip-item" :data-combatant="item.entry.combatantId">
             <button
               type="button"
-              class="group flex items-center justify-center gap-1.5 border border-eldra-accent/24 px-1 py-0.5 text-left pointer-coarse:min-h-11 pointer-coarse:min-w-11 outline-none hover:border-eldra-accent focus-visible:ring-2 focus-visible:ring-eldra-accent"
+              class="group flex w-14 flex-col items-center gap-0.5 rounded-md outline-none pointer-coarse:min-h-11 pointer-coarse:min-w-11 max-sm:w-11"
               :aria-label="`Inspect ${item.entry.name}`"
               data-testid="turn-strip-item-button"
               :aria-expanded="openFor === item.entry.combatantId"
               @click="pick(item.entry)"
             >
-              <span class="size-8 shrink-0 overflow-hidden rounded-full border border-eldra-accent/40">
+              <span class="size-11 shrink-0 overflow-hidden rounded-full border-2 border-eldra-accent/55 bg-eldra-panel shadow-[0_2px_8px_rgba(0,0,0,0.5)] group-hover:border-eldra-accent group-focus-visible:border-eldra-text-strong group-focus-visible:ring-2 group-focus-visible:ring-eldra-accent max-sm:size-10">
                 <img v-if="item.entry.portraitUrl" :src="item.entry.portraitUrl" alt="" class="size-full object-cover">
-                <span v-else class="flex size-full items-center justify-center bg-eldra-panel text-xs font-semibold text-eldra-accent" aria-hidden="true">{{ initial(item.entry.name) }}</span>
+                <span v-else class="flex size-full items-center justify-center text-base font-semibold text-eldra-accent" aria-hidden="true">{{ initial(item.entry.name) }}</span>
               </span>
-              <span class="block max-w-[6.5rem] truncate text-xs font-medium max-sm:hidden" :title="item.entry.name">{{ item.entry.name }}</span>
+              <span class="block w-full truncate rounded bg-black/45 px-1 text-center text-[0.65rem] font-medium leading-tight text-eldra-text-strong [text-shadow:0_1px_3px_rgba(0,0,0,0.95)] max-sm:hidden" :title="item.entry.name">{{ item.entry.name }}</span>
             </button>
           </li>
         </template>
@@ -282,7 +286,7 @@ function initial(name: string) {
       <button
         v-if="canScrollForward"
         type="button"
-        class="grid size-9 shrink-0 place-items-center outline-none hover:text-eldra-accent focus-visible:ring-2 focus-visible:ring-eldra-accent pointer-coarse:size-11"
+        class="pointer-events-auto grid size-8 shrink-0 place-items-center rounded-full bg-black/55 outline-none hover:text-eldra-accent focus-visible:ring-2 focus-visible:ring-eldra-accent pointer-coarse:size-11"
         aria-label="Scroll turn order forward"
         data-testid="turn-strip-scroll-forward"
         @click="scrollBy(1)"
@@ -290,12 +294,11 @@ function initial(name: string) {
         ›
       </button>
     </div>
-    <div v-else class="flex-1 max-sm:hidden" />
 
     <!-- Anchored: per-combatant actions ------------------------------------------ -->
     <div
       v-if="actionEntry"
-      class="eldra-ornate-panel eldra-glass-surface absolute left-2 top-full z-10 mt-1 flex min-w-[12rem] flex-col gap-1 rounded-none border p-2"
+      class="eldra-ornate-panel eldra-glass-surface pointer-events-auto absolute left-2 top-full z-10 mt-1 flex min-w-[12rem] flex-col gap-1 rounded-none border p-2"
       role="group"
       :aria-label="`Actions for ${actionEntry.name}`"
       data-testid="turn-strip-menu"
@@ -308,7 +311,7 @@ function initial(name: string) {
     <!-- Anchored: own initiative --------------------------------------------------- -->
     <div
       v-if="initiativeOpen && model.ownInitiative.length"
-      class="eldra-ornate-panel eldra-glass-surface absolute right-2 top-full z-10 mt-1 w-[min(22rem,calc(100vw-2rem))] rounded-none border p-2"
+      class="eldra-ornate-panel eldra-glass-surface pointer-events-auto absolute right-2 top-full z-10 mt-1 w-[min(22rem,calc(100vw-2rem))] rounded-none border p-2"
       role="group"
       aria-label="Your initiative"
       data-testid="turn-strip-initiative"

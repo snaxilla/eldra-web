@@ -64,6 +64,11 @@ type ResolvedPinRecord = {
   resolvedImageUrl: string | null
   hasLinkedEntity: boolean
   hasLinkedMap: boolean
+  // A link exists but THIS viewer may not open it (the map is GM-only or in
+  // another World). No id, title, slug or artwork of the target is ever
+  // returned in that case -- only the fact that the link is not available,
+  // so the UI can say so instead of silently doing nothing.
+  linkedMapRestricted: boolean
 }
 
 function baseUrl() {
@@ -254,12 +259,42 @@ async function assertEntityLinkReadable(entityId: number, principal: Principal):
   }
 }
 
-async function loadLinkedMapPreview(linkedMapId: string | null) {
-  if (!linkedMapId) return null
+// A pin may only link a map of its OWN World. Checked only when a link is
+// being set (never for an update that leaves the existing link alone), and a
+// foreign or missing map is reported identically so the write never confirms
+// whether a map id exists elsewhere.
+async function assertLinkedMapInWorld(linkedMapId: string, worldId: string): Promise<void> {
+  const json = await dxFetch(`/items/maps/${linkedMapId}?fields=id,world`).catch(() => null)
+  // A dangling link (deleted map) is left alone so the pin stays editable; only
+  // a map that exists in ANOTHER World is refused.
+  if (json?.data && String(json.data.world ?? '') !== String(worldId)) {
+    throw createError({ statusCode: 404, statusMessage: 'Map not found in this world' })
+  }
+}
 
-  const mapJson = await dxFetch(`/items/maps/${linkedMapId}?fields=*`)
+// A visible pin does not authorize its linked map. The preview (title, slug,
+// artwork) is only produced for a viewer who could read that map directly:
+// same World as the pin, World membership, and the map's own visibility (the
+// shared `mayReadRecord` rule -- a 'private' map is Owner/GM-only). Anything
+// else is reported as restricted WITHOUT disclosing which map it is.
+async function loadLinkedMapPreview(
+  linkedMapId: string | null,
+  principal: Principal | null,
+  pinWorldId: string | null
+): Promise<{ preview: ResolvedPinRecord['linkedMap'], restricted: boolean }> {
+  if (!linkedMapId) return { preview: null, restricted: false }
+
+  const mapJson = await dxFetch(`/items/maps/${linkedMapId}?fields=*`).catch(() => null)
   const map = mapJson?.data
-  if (!map) return null
+  // A dangling link (the map was deleted) is "no link", not a restriction.
+  if (!map) return { preview: null, restricted: false }
+
+  const mapWorldId = String(map.world ?? '')
+  const sameWorld = !pinWorldId || mapWorldId === String(pinWorldId)
+  const readable = principal
+    ? sameWorld && mayReadRecord(principal, { worldId: mapWorldId, visibility: map.visibility, ownerAccountId: null })
+    : false
+  if (!readable) return { preview: null, restricted: true }
 
   let imageUrl: string | null = null
   if (map.image) {
@@ -269,10 +304,13 @@ async function loadLinkedMapPreview(linkedMapId: string | null) {
   }
 
   return {
-    id: String(map.id),
-    title: String(map.title || 'Untitled Map'),
-    slug: map.slug ? String(map.slug) : null,
-    imageUrl,
+    preview: {
+      id: String(map.id),
+      title: String(map.title || 'Untitled Map'),
+      slug: map.slug ? String(map.slug) : null,
+      imageUrl,
+    },
+    restricted: false
   }
 }
 
@@ -285,14 +323,15 @@ function normalizeBoolean(value: any) {
   return Boolean(value)
 }
 
-async function resolvePin(item: any, principal: Principal | null): Promise<ResolvedPinRecord> {
+async function resolvePin(item: any, principal: Principal | null, pinWorldId: string | null = null): Promise<ResolvedPinRecord> {
   const entityId = item?.entity_id ? Number(item.entity_id) : null
   const linkedMapId = item?.linked_map_id ? String(item.linked_map_id) : null
 
-  const [entity, linkedMap] = await Promise.all([
+  const [entity, linkedMapResult] = await Promise.all([
     loadEntityPreview(entityId, principal),
-    loadLinkedMapPreview(linkedMapId),
+    loadLinkedMapPreview(linkedMapId, principal, pinWorldId),
   ])
+  const linkedMap = linkedMapResult.preview
 
   const pinTitle = item?.title ? String(item.title) : ''
   const pinSummary = item?.summary ? String(item.summary) : null
@@ -309,7 +348,8 @@ async function resolvePin(item: any, principal: Principal | null): Promise<Resol
     id: String(item?.id || ''),
     mapId: String(item?.map_id || ''),
     entityId,
-    linkedMapId,
+    // A restricted target's id is never returned to a viewer who may not read it.
+    linkedMapId: linkedMapResult.restricted ? null : linkedMapId,
     title: pinTitle,
     x: Number(item?.x ?? 0),
     y: Number(item?.y ?? 0),
@@ -334,6 +374,7 @@ async function resolvePin(item: any, principal: Principal | null): Promise<Resol
     resolvedImageUrl,
     hasLinkedEntity: !!entity,
     hasLinkedMap: !!linkedMap,
+    linkedMapRestricted: linkedMapResult.restricted,
   }
 }
 
@@ -381,7 +422,7 @@ export async function listPinsForMap(
     isPinReadable(principal, mapInfo, item?.visibility, item?.visibility_account_ids)
   )
 
-  const resolvedPins = await Promise.all(readableItems.map((item: any) => resolvePin(item, principal)))
+  const resolvedPins = await Promise.all(readableItems.map((item: any) => resolvePin(item, principal, mapInfo.worldId)))
 
   // Selective pin reveals pass -- a "Specific Players" pin's OWN roster
   // of included accounts is a GM-authoring detail, not something an
@@ -438,8 +479,12 @@ export async function createPin(data: {
   image?: string | null
   inheritFromEntity?: boolean
   artworkAdjustment?: MapPinArtworkAdjustment | null
-}, principal: Principal) {
+}, principal: Principal, worldId: string | null = null) {
   const linkEntityId = data.entityId || null
+
+  if (data.linkedMapId && worldId) {
+    await assertLinkedMapInWorld(String(data.linkedMapId), worldId)
+  }
 
   // A NEW pin always creates a NEW link (there is no prior relationship
   // to "leave untouched") -- so any non-null `entityId` here is validated
@@ -469,7 +514,7 @@ export async function createPin(data: {
     })
   })
 
-  return await resolvePin(json?.data, principal)
+  return await resolvePin(json?.data, principal, worldId)
 }
 
 export async function updatePin(pinId: string, data: Partial<{
@@ -485,7 +530,7 @@ export async function updatePin(pinId: string, data: Partial<{
   image: string | null
   inheritFromEntity: boolean
   artworkAdjustment: MapPinArtworkAdjustment | null
-}>, principal: Principal) {
+}>, principal: Principal, worldId: string | null = null) {
   const body: any = {}
 
   if (data.title !== undefined) body.title = data.title
@@ -496,6 +541,7 @@ export async function updatePin(pinId: string, data: Partial<{
   if (data.icon !== undefined) body.icon = data.icon
   if (data.entityId !== undefined) body.entity_id = data.entityId
   if (data.linkedMapId !== undefined) body.linked_map_id = data.linkedMapId
+  if (data.linkedMapId && worldId) await assertLinkedMapInWorld(String(data.linkedMapId), worldId)
   if (data.summary !== undefined) body.summary = data.summary
   if (data.image !== undefined) body.image = data.image
   if (data.inheritFromEntity !== undefined) body.inherit_from_entity = data.inheritFromEntity
@@ -525,7 +571,7 @@ export async function updatePin(pinId: string, data: Partial<{
     body: JSON.stringify(body)
   })
 
-  return await resolvePin(json?.data, principal)
+  return await resolvePin(json?.data, principal, worldId)
 }
 
 export async function deletePin(pinId: string): Promise<void> {

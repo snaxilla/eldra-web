@@ -95,7 +95,8 @@ describe('POST /api/map-pins -- authorization boundary preserved, principal forw
 
     expect(createPinMock).toHaveBeenCalledWith(
       expect.objectContaining({ mapId: MAP_ID, entityId: 42 }),
-      p
+      p,
+      WORLD_ID
     )
   })
 
@@ -111,7 +112,8 @@ describe('POST /api/map-pins -- authorization boundary preserved, principal forw
 
     expect(createPinMock).toHaveBeenCalledWith(
       expect.objectContaining({ artworkAdjustment: { zoom: 150, offsetX: 0, offsetY: 0, trim: true } }),
-      p
+      p,
+      WORLD_ID
     )
   })
 
@@ -121,7 +123,7 @@ describe('POST /api/map-pins -- authorization boundary preserved, principal forw
 
     await handler(event(p, { mapId: MAP_ID, x: 1, y: 2, artworkAdjustment: 'nope' }))
 
-    expect(createPinMock).toHaveBeenCalledWith(expect.objectContaining({ artworkAdjustment: null }), p)
+    expect(createPinMock).toHaveBeenCalledWith(expect.objectContaining({ artworkAdjustment: null }), p, WORLD_ID)
   })
 
   it('createPin\'s own rejection (unreadable linked entity) propagates through the route unchanged', async () => {

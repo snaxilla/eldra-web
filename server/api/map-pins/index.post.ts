@@ -84,7 +84,7 @@ export default defineEventHandler(async (event) => {
     image: normalizeString(body.image),
     inheritFromEntity: body.inheritFromEntity !== false,
     artworkAdjustment: normalizeArtworkAdjustmentInput(body.artworkAdjustment),
-  }, principal)
+  }, principal, worldId)
 
   // Name the pin in its layer's ordered members. All-or-nothing: if the layer
   // vanished or changed meanwhile, the pin row THIS request just created is

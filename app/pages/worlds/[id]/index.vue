@@ -327,15 +327,46 @@ async function addPinType(label: string) {
   }
 }
 
+// A map is addressed in the URL by its slug, or by its id when it has none (maps
+// made before slugs existed). Either form must open it -- never a silent no-op.
+function mapUrlKey(map: { slug?: unknown, id?: unknown } | null | undefined): string {
+  return String(map?.slug || map?.id || '')
+}
+function mapMatchesKey(map: { slug?: unknown, id?: unknown }, key: string): boolean {
+  return Boolean(key) && (String(map.slug || '') === key || String(map.id || '') === key)
+}
+
 const activeMap = computed(() => {
   const list = maps.value || []
 
   if (selectedMapSlug.value) {
-    const bySlug = list.find((m: any) => String(m.slug || '') === selectedMapSlug.value)
+    const bySlug = list.find((m) => mapMatchesKey(m, selectedMapSlug.value))
     if (bySlug) return bySlug
   }
 
   return list.find((m: any) => m.isDefaultWorldMap) || list[0] || null
+})
+
+// A requested map (?map=) the viewer's own, authorized map list does not contain:
+// it is hidden from them, was removed, or the list is stale. The page falls back
+// to the default map, so this is surfaced rather than leaving the click looking
+// like it did nothing. Nothing about the requested map is shown -- not even
+// whether it exists.
+const requestedMapUnavailable = computed(() =>
+  Boolean(selectedMapSlug.value)
+  && !mapsLoading.value
+  && !(maps.value || []).some((m) => mapMatchesKey(m, selectedMapSlug.value))
+)
+const mapOpenNotice = ref('')
+const requestedMapRechecked = ref('')
+
+// A map the viewer was just sent to may have been revealed after their list was
+// loaded. Re-read the authorized list once per requested map before telling them
+// it is unavailable.
+watch([selectedMapSlug, requestedMapUnavailable], async ([key, missing]) => {
+  if (!import.meta.client || !key || !missing || requestedMapRechecked.value === key) return
+  requestedMapRechecked.value = key
+  await loadMaps()
 })
 
 const worldRootMap = computed(() => {
@@ -2744,8 +2775,9 @@ const selectedPinReadMoreUrl = computed(() => {
 })
 
 const selectedPinMapUrl = computed(() => {
-  if (!selectedPin.value?.linkedMap?.slug) return null
-  return `/worlds/${worldId.value}?map=${selectedPin.value.linkedMap.slug}`
+  const key = mapUrlKey(selectedPin.value?.linkedMap)
+  if (!key) return null
+  return `/worlds/${worldId.value}?map=${encodeURIComponent(key)}`
 })
 
 const showPinEditor = ref(false)
@@ -3103,6 +3135,7 @@ function openNewPinEditor(coords: { x: number; y: number }) {
     icon: 'marker',
     entityId: null,
     linkedMapId: null,
+    linkedMapRestricted: false,
     summary: '',
     image: null,
     imageUrl: null,
@@ -3423,6 +3456,9 @@ function editPin(pin: any) {
     icon: pin.icon || 'marker',
     entityId: pin.entityId ?? null,
     linkedMapId: pin.linkedMapId ?? null,
+    // A link this editor's viewer may not read arrives as null + this flag; the
+    // save below must then leave the stored link ALONE rather than clear it.
+    linkedMapRestricted: pin.linkedMapRestricted === true,
     summary: pin.summary || '',
     image: pin.imageFileId || null,
     imageUrl: pin.imageUrl || null,
@@ -3513,7 +3549,7 @@ async function savePin() {
     pinType: editingPin.value.pinType || null,
     icon: editingPin.value.icon || 'marker',
     entityId: normalizeEntityId(editingPin.value.entityId),
-    linkedMapId: editingPin.value.linkedMapId || null,
+    ...(editingPin.value.linkedMapRestricted ? {} : { linkedMapId: editingPin.value.linkedMapId || null }),
     summary: editingPin.value.summary?.trim() ? editingPin.value.summary.trim() : null,
     image: editingPin.value.image || null,
     inheritFromEntity: editingPin.value.inheritFromEntity === true,
@@ -3767,8 +3803,15 @@ function pinLocationMetaLines(pin: any) {
 }
 
 function openLinkedMap() {
-  if (!selectedPin.value?.linkedMap?.slug) return
-  router.push(`/worlds/${worldId.value}?map=${selectedPin.value.linkedMap.slug}`)
+  mapOpenNotice.value = ''
+  const url = selectedPinMapUrl.value
+  if (!url) {
+    mapOpenNotice.value = selectedPin.value?.linkedMapRestricted
+      ? "This pin's map hasn't been shared with you yet."
+      : 'This pin has no map to open.'
+    return
+  }
+  router.push(url)
 }
 
 const selectedPinContextEntity = computed(() => {
@@ -3796,7 +3839,9 @@ const selectedPinContextEntity = computed(() => {
     tags,
     detailLines: pinLocationMetaLines(pin),
     destinationMapTitle: pin.linkedMap?.title || '',
-    destinationMapUrl: selectedPinMapUrl.value || ''
+    destinationMapUrl: selectedPinMapUrl.value || '',
+    destinationMapRestricted: Boolean(pin.linkedMapRestricted),
+    destinationMapNotice: mapOpenNotice.value
   }
 })
 
@@ -4019,6 +4064,32 @@ watch(pendingSearchSelection, async (selection) => {
       @move-object-to-layer="onMoveObjectToLayer"
       @reorder-object="onReorderObject"
     />
+
+    <!-- Player notice, placed BELOW the toolbar so it never covers it. -->
+    <div class="pointer-events-none absolute top-[8.5rem] z-40 flex max-w-[min(32rem,calc(100vw-2rem))] flex-col gap-2 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] [&>*]:pointer-events-auto">
+    <div
+      v-if="requestedMapUnavailable && requestedMapRechecked === selectedMapSlug"
+      data-testid="map-unavailable"
+      class="eldra-ornate-panel eldra-glass-surface flex max-w-[min(32rem,calc(100vw-2rem))] items-start gap-3 rounded-none border px-4 py-3 text-sm text-eldra-text-soft"
+      role="alert"
+    >
+      <span class="flex-1">That map isn't available to you. It may not have been shared yet, or it no longer exists. You're viewing the default map.</span>
+      <button
+        type="button"
+        class="text-xs uppercase tracking-wider text-eldra-text-faint hover:text-eldra-text"
+        @click="router.back()"
+      >
+        Go back
+      </button>
+      <button
+        type="button"
+        class="text-xs uppercase tracking-wider text-eldra-text-faint hover:text-eldra-text"
+        @click="router.replace({ path: `/worlds/${worldId}` })"
+      >
+        Dismiss
+      </button>
+    </div>
+    </div>
 
     <div
       v-if="stackNotice"

@@ -76,7 +76,7 @@ export default defineEventHandler(async (event) => {
     image: normalizeString(body.image),
     inheritFromEntity: body.inheritFromEntity !== undefined ? body.inheritFromEntity === true : undefined,
     artworkAdjustment: normalizeArtworkAdjustmentInput(body.artworkAdjustment),
-  }, principal)
+  }, principal, worldId)
 
   // Universal Move tool -- this route had no realtime broadcast at all
   // before (only visibility.post.ts did, scope 'pins'); without it, a

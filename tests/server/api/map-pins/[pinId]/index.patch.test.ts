@@ -115,7 +115,8 @@ describe('PATCH /api/map-pins/:pinId -- authorization boundary preserved, princi
     expect(updatePinMock).toHaveBeenCalledWith(
       PIN_ID,
       expect.objectContaining({ title: 'Renamed Pin' }),
-      p
+      p,
+      WORLD_ID
     )
   })
 
@@ -134,7 +135,8 @@ describe('PATCH /api/map-pins/:pinId -- authorization boundary preserved, princi
     expect(updatePinMock).toHaveBeenCalledWith(
       PIN_ID,
       expect.objectContaining({ artworkAdjustment: undefined }),
-      p
+      p,
+      WORLD_ID
     )
   })
 
@@ -146,7 +148,7 @@ describe('PATCH /api/map-pins/:pinId -- authorization boundary preserved, princi
 
     await handler(event(p, { artworkAdjustment: null }))
 
-    expect(updatePinMock).toHaveBeenCalledWith(PIN_ID, expect.objectContaining({ artworkAdjustment: null }), p)
+    expect(updatePinMock).toHaveBeenCalledWith(PIN_ID, expect.objectContaining({ artworkAdjustment: null }), p, WORLD_ID)
   })
 
   it('passes an object artworkAdjustment through to updatePin', async () => {
@@ -160,7 +162,8 @@ describe('PATCH /api/map-pins/:pinId -- authorization boundary preserved, princi
     expect(updatePinMock).toHaveBeenCalledWith(
       PIN_ID,
       expect.objectContaining({ artworkAdjustment: { zoom: 80, offsetX: -10, offsetY: 10, trim: false } }),
-      p
+      p,
+      WORLD_ID
     )
   })
 

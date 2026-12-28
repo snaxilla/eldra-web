@@ -75,7 +75,11 @@ const contextRailClass = computed(() => isInline.value
   ? 'eldra-ornate-panel eldra-glass-surface isolate relative h-full w-full border'
   : [
       // Theming Phase 3A: shared darkglass + theme ornaments (surfaces.css).
-      'eldra-ornate-panel eldra-glass-surface isolate fixed right-0 top-0 z-30 h-full border-l',
+      // Above the floating Chat launcher (z-60): its default spot is the bottom-right
+      // corner, exactly where this panel's action row (Read More / Open Map) sits, so
+      // a lower value made Open Map unclickable (the click landed on Chat). Floating
+      // windows (z-70+) still stack above this.
+      'eldra-ornate-panel eldra-glass-surface isolate fixed right-0 top-0 z-[61] h-full border-l',
       contextRailVariant.value === 'sheet'
         ? 'w-full max-w-[440px]'
         : 'w-[380px] max-w-[calc(100vw-1rem)]'
@@ -280,6 +284,8 @@ const destinationMapTitle = computed(() =>
   String(activeEntity.value?.destinationMapTitle || activeEntity.value?.destination_map_title || '').trim()
 )
 
+const destinationMapRestricted = computed(() => Boolean(activeEntity.value?.destinationMapRestricted))
+const destinationMapNotice = computed(() => String(activeEntity.value?.destinationMapNotice || '').trim())
 const destinationMapUrl = computed(() =>
   String(activeEntity.value?.destinationMapUrl || activeEntity.value?.destination_map_url || '').trim()
 )
@@ -517,6 +523,23 @@ function readMore() {
             >
               Unresolved
             </div>
+          </div>
+
+          <div
+            v-if="destinationMapRestricted && !destinationMapTitle"
+            data-testid="destination-map-restricted"
+            class="eldra-glass-section mt-5 rounded-none p-4 text-sm text-eldra-text-soft"
+            role="status"
+          >
+            This pin links to a map that hasn't been shared with you yet.
+          </div>
+
+          <div
+            v-if="destinationMapNotice"
+            class="eldra-glass-section mt-3 rounded-none p-3 text-sm text-eldra-text-soft"
+            role="alert"
+          >
+            {{ destinationMapNotice }}
           </div>
 
           <div

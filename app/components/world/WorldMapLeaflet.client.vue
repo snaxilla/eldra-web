@@ -22,6 +22,9 @@ import { makeLabelHtml, nativeResolutionZoomFor, resolveLabelScaleFactor } from 
 import {
   MOVE_LINE_HIT_RADIUS_PX,
   MOVE_POINT_HIT_RADIUS_PX,
+  pinHitBox,
+  pinHitPadding,
+  pointInBox,
   canDragObject,
   distanceBetweenPoints,
   distanceToPolyline,
@@ -1394,16 +1397,27 @@ function beginObjectDrag(
 // ambiguous/none) is resolveHitDecision's job, not this function's.
 const AREA_OUTLINE_HIT_PX = 12
 
-function findMovableHitCandidates(containerPoint: { x: number; y: number }, forContextMenu = false): MoveCandidate[] {
+function findMovableHitCandidates(containerPoint: { x: number; y: number }, forContextMenu = false, touch = false): MoveCandidate[] {
   const candidates: MoveCandidate[] = []
 
+  // A pin is hit by its VISIBLE marker (head to tip), not by a circle around its
+  // anchor: the anchor is the tip, so a circle left the head -- the biggest part
+  // of the marker, and what a viewer aims at -- outside the target. Padding makes
+  // it comfortable to hit; a point only inside the padding loses to a pin whose
+  // marker it is actually on.
+  const pinSize = pinMarkerSize()
+  const pad = pinHitPadding(touch)
+  const pinHits: Array<{ candidate: MoveCandidate, inside: boolean }> = []
   for (const pin of resolvedPins.value || []) {
-    const point = map.latLngToContainerPoint(pinToLatLng(pin))
-    const distancePx = distanceBetweenPoints(containerPoint, point)
-    if (distancePx <= MOVE_POINT_HIT_RADIUS_PX) {
-      candidates.push({ kind: 'pin', objectId: String(pin.id), label: pin.title || 'Pin', distancePx, stackRank: pin.layerRank })
-    }
+    const tip = map.latLngToContainerPoint(pinToLatLng(pin))
+    const box = pinHitBox(tip, pinSize, pad)
+    if (!pointInBox(containerPoint, box)) continue
+    const inside = pointInBox(containerPoint, pinHitBox(tip, pinSize, 0))
+    const centre = { x: tip.x, y: tip.y - pinSize.height / 2 }
+    pinHits.push({ inside, candidate: { kind: 'pin', objectId: String(pin.id), label: pin.title || 'Pin', distancePx: distanceBetweenPoints(containerPoint, centre), stackRank: pin.layerRank } })
   }
+  const pinsOnMarker = pinHits.some(hit => hit.inside)
+  for (const hit of pinHits) if (!pinsOnMarker || hit.inside) candidates.push(hit.candidate)
 
   for (const labelObject of resolvedLabels.value || []) {
     const coordinates = labelObject.geometry?.coordinates
@@ -1936,6 +1950,15 @@ function renderImageOverlays() {
   }
 }
 
+// The pin marker's on-screen box, from the same numbers renderPins uses for the
+// icon (size follows the map's zoom; the anchor is the tip, bottom-centre).
+function pinMarkerSize(): { width: number, height: number } {
+  const zoomFraction = computeZoomFraction(map.getZoom(), map.getMinZoom(), map.getMaxZoom())
+  const referenceZoom = pinReferenceZoom(zoomFraction)
+  const pinScale = scaledSize(1, referenceZoom, PIN_ZOOM_TUNING.damping, PIN_ZOOM_TUNING.min, PIN_ZOOM_TUNING.max)
+  return { width: 20 * pinScale, height: 28 * pinScale }
+}
+
 function renderPins() {
   if (!L || !map || !markerLayer) return
   // Universal Move tool -- see renderRoads's identical guard above.
@@ -1950,11 +1973,7 @@ function renderPins() {
   // re-expressed in the untiled path's original reference frame -- never
   // the raw, map-type-dependent `map.getZoom()` -- see PIN_ZOOM_TUNING's
   // own comment above for why.
-  const zoomFraction = computeZoomFraction(map.getZoom(), map.getMinZoom(), map.getMaxZoom())
-  const referenceZoom = pinReferenceZoom(zoomFraction)
-  const pinScale = scaledSize(1, referenceZoom, PIN_ZOOM_TUNING.damping, PIN_ZOOM_TUNING.min, PIN_ZOOM_TUNING.max)
-  const width = 20 * pinScale
-  const height = 28 * pinScale
+  const { width, height } = pinMarkerSize()
 
   ensureStackPanes()
 
@@ -2172,12 +2191,12 @@ function contextPayloadAt(clientX: number, clientY: number) {
   }
 }
 
-function reportContextMenu(clientX: number, clientY: number, source: 'pointer' | 'keyboard'): boolean {
+function reportContextMenu(clientX: number, clientY: number, source: 'pointer' | 'keyboard', touch = false): boolean {
   if (!map) return false
   const containerPoint = map.mouseEventToContainerPoint({ clientX, clientY } as MouseEvent)
   emit('context-menu', {
     ...contextPayloadAt(clientX, clientY),
-    candidates: findMovableHitCandidates(containerPoint, true),
+    candidates: findMovableHitCandidates(containerPoint, true, touch),
     source,
   })
   return true
@@ -2189,7 +2208,7 @@ function reportContextMenu(clientX: number, clientY: number, source: 'pointer' |
 const LONG_PRESS_MS = 550
 const LONG_PRESS_SLOP_PX = 10
 let longPress: { pointerId: number, x: number, y: number, timer: ReturnType<typeof setTimeout> } | null = null
-let lastContextMenuAt = 0
+let longPressFiredAt = 0
 
 function cancelLongPress() {
   if (longPress) clearTimeout(longPress.timer)
@@ -2207,8 +2226,8 @@ function handleLongPressDown(event: PointerEvent) {
       longPress = null
       if (activeObjectDrag?.moved) return
       if (activeObjectDrag) cancelObjectDrag()
-      lastContextMenuAt = Date.now()
-      reportContextMenu(clientX, clientY, 'pointer')
+      longPressFiredAt = Date.now()
+      reportContextMenu(clientX, clientY, 'pointer', true)
     }, LONG_PRESS_MS),
   }
 }
@@ -2224,10 +2243,10 @@ function handleMapContextMenu(event: MouseEvent) {
   if (target?.closest('.leaflet-control')) return
   event.preventDefault()
   event.stopPropagation()
-  // The long-press timer already opened this menu a moment ago.
-  if (Date.now() - lastContextMenuAt < 1000) return
+  // The long-press timer already opened this menu a moment ago (only a held touch
+  // sets this, so quick successive mouse right-clicks are never swallowed).
+  if (Date.now() - longPressFiredAt < 1000) return
   cancelLongPress()
-  lastContextMenuAt = Date.now()
   const drag = activeObjectDrag
   // A held press that has not moved is a long-press: drop it and show the menu.
   // A drag that is moving keeps going.

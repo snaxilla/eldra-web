@@ -57,6 +57,32 @@ export const MOVE_DRAG_THRESHOLD_PX = 4
 export const MOVE_POINT_HIT_RADIUS_PX = 18
 export const MOVE_LINE_HIT_RADIUS_PX = 10
 
+// A pin is hit by its visible marker box (anchored at the tip, bottom-centre)
+// plus a little padding -- not by a circle around the tip, which left the head
+// outside the target. Touch gets more padding; neither is large enough to take
+// over the map around the pin.
+export const PIN_HIT_PADDING_PX = 4
+export const PIN_HIT_PADDING_TOUCH_PX = 10
+
+export type HitBox = { left: number, top: number, right: number, bottom: number }
+
+export function pinHitPadding(touch: boolean): number {
+  return touch ? PIN_HIT_PADDING_TOUCH_PX : PIN_HIT_PADDING_PX
+}
+
+export function pinHitBox(tip: MapPoint, size: { width: number, height: number }, padding: number): HitBox {
+  return {
+    left: tip.x - size.width / 2 - padding,
+    right: tip.x + size.width / 2 + padding,
+    top: tip.y - size.height - padding,
+    bottom: tip.y + padding,
+  }
+}
+
+export function pointInBox(point: MapPoint, box: HitBox): boolean {
+  return point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom
+}
+
 export function hasExceededDragThreshold(
   dxPx: number,
   dyPx: number,

@@ -43,12 +43,16 @@ watch(() => auth.state.value.accountId, (next, previous) => {
 // window is open the host re-checks: on a slow timer and whenever the tab
 // regains focus. One /auth/me read, plus one cheap read per open
 // window (the sheet's assembly, or the enemy token's GM-only health); a 401/403/404 closes that window and its content with it.
+// An open Player turn strip is verified the same way (a denial clears it; an outage does not).
 const ACCESS_RECHECK_MS = 15000
 let recheckTimer: ReturnType<typeof setInterval> | null = null
 let rechecking = false
 
 async function recheckAccess() {
-  if (rechecking || registry.windows.value.length === 0) return
+  // The Player's turn strip is not a window but holds protected encounter content,
+  // so it rides the same sweep (see EncounterTracker.verifyAccess).
+  const stripOpen = Boolean(props.tracker?.stripId.value)
+  if (rechecking || (registry.windows.value.length === 0 && !stripOpen)) return
   rechecking = true
   try {
     try {
@@ -59,8 +63,10 @@ async function recheckAccess() {
     }
     if (!auth.state.value.authenticated) {
       registry.closeAll()
+      props.tracker?.reset()
       return
     }
+    if (stripOpen) await props.tracker?.verifyAccess()
     // (An account change closes everything through the accountId watcher above.)
     for (const entry of [...registry.windows.value]) {
       const probe = entry.kind === 'character-sheet' && entry.subject.characterId

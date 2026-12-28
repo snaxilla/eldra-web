@@ -65,6 +65,49 @@ Protected: names, ids, rows, numbering gaps, revision counters. **Not** protecte
 only (`audience: 'managers'`); Players are invalidated only when `publicProjectionDigest` changes. The audience
 is decided at SSE connect time, so a role change mid-stream is applied on reconnect.
 
+## Player turn strip (presentation only)
+
+Players do not get the floating roster. `EncounterTurnStrip.vue` is a compact strip along
+the top of the map: the authoritative round, the current actor ("Acting now"), and the
+upcoming visible combatants, with a bounded, scrollable upcoming area. Owner/GM (anyone with
+`canManage` from the server, never platform-admin status or the Play/Build toggle) keep the full
+roster window.
+
+- **Model.** `app/lib/encounters/turn-strip.ts` (`buildTurnStripModel`) is a pure function of the
+  per-viewer `EncounterView`. It does not sort, advance or compute a round: `turnOrder` is the
+  server's saved order, `round` is the stored counter, `isCurrentTurn` marks the actor.
+- **Next round.** The wrapped preview is the visible combatants who already acted this round,
+  shown once, after a "Next round" boundary. The boundary is emitted only while a *visible*
+  actor is current and only between visible rows. A hidden current turn shows the neutral
+  `gm-resolving` state: no actor, no sequence, no boundary, nothing that depends on a hidden slot.
+- **One entry point.** `useEncounterTracker.present()` is used by Map actions, the publication
+  notice, Bring Players and `?encounter=`; it returns `roster` for a manager and `strip` for
+  everyone else. Closing the strip is remembered; nothing re-opens it on its own (a reload
+  restores one that was open, never an ended encounter).
+- **Realtime.** The strip adds no stream: it attaches to the tracker, which the map page's one
+  World stream feeds.
+- **Outage vs denial.** A read with no HTTP answer or a 5xx keeps the last state and shows
+  "Reconnecting…". An authoritative 401/403/404 clears the strip and its protected content at
+  once (a list 401/403 resets the tracker; a 404/403 on the encounter drops it). An idle strip is
+  also covered by the existing authorization sweep (`FloatingWindowHost.recheckAccess`: every 15 s,
+  on focus and on tab-visible), which calls `tracker.verifyAccess()` while a strip is open, so a
+  membership removed while the Player is idle clears it without a signal or a reload.
+- **Touch.** Under a coarse pointer every interactive strip target is at least 44 × 44 px
+  (`pointer-coarse:`); the portrait art stays smaller inside its target.
+- **Rolling.** The Roll button appears only when the World's rules package defines an
+  `initiative` role (`rollingAvailable`). The roll is the existing `initiative-roll` route, so
+  authorization, the single roll event and the stale-view guard are unchanged; the Player sees
+  "Rolled N" in the strip and the number joins the order for everyone. Packages without initiative
+  stay manual-entry only.
+- **Announcements.** One polite live region carries a single public sentence ("Round 3.
+  Aria is acting now." / "GM resolving actions."), so consecutive hidden turns say nothing new.
+- **Limits.** Unchanged from the section above: the public round counter still advances during a
+  hidden turn, and timing can still let a determined player infer that something unseen is
+  happening. The strip makes no claim of complete secrecy.
+- **Scope.** The compact replacement applies to the **map workspace** only. The standalone
+  `/worlds/:id/encounters` and `/worlds/:id/encounters/:encounterId` pages are unchanged and still
+  render the roster component for every viewer; moving them is a later pass.
+
 ## Initiative rolls (`server/utils/encounter-initiative.ts`)
 Server-owned roll through `createCustomRollEvent` (`1d20±mod`); the roller is the principal, `encounterId` is
 server-stamped, metadata is `{ purpose, requestId }` only. The modifier comes from the rules package's

@@ -34,6 +34,11 @@ export type PartyContextOption = { key: string, label: string }
 
 type Retryable = { path: string, body: Record<string, unknown>, label: string }
 
+// An HTTP answer that says the viewer may no longer have this (authoritative: clear
+// protected state), versus no answer or a server fault (an outage: keep what is shown).
+const isDenial = (status?: number) => status === 401 || status === 403 || status === 404
+const isOutage = (status?: number) => !status || status >= 500
+
 const SIGNAL_SCOPES = new Set(['encounters', 'tokens', 'map', 'layer-stack'])
 
 export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Ref<string | null> }) {
@@ -54,6 +59,15 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   // The roster's "Bring Players to Map" asks the map page (which owns the dialog)
   // to open it for this encounter's map.
   const bringRequest = ref<null | { mapId: string, encounterId: string }>(null)
+  // The compact Player turn strip (EncounterTurnStrip.vue): the id of the encounter
+  // it is open for, '' when closed. Players get this INSTEAD of the roster window;
+  // managers never do (see `present`). Remembered per tab so a reload restores an
+  // open strip -- but never an ended encounter, and never one that vanished.
+  const stripId = ref('')
+  // The last read failed for lack of a connection (no HTTP answer): what is shown is
+  // the last known state, not necessarily the current one. Cleared by any good read.
+  const stale = ref(false)
+  const listLoaded = ref(false)
 
   let loadSequence = 0
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -69,26 +83,39 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
     } catch { /* not remembered */ }
   }
 
+  const stripKey = () => `${storageKey()}:strip`
+  function rememberStrip(id: string) {
+    if (!import.meta.client) return
+    try {
+      if (id) sessionStorage.setItem(stripKey(), id)
+      else sessionStorage.removeItem(stripKey())
+    } catch { /* not remembered */ }
+  }
+  function setStrip(id: string) {
+    stripId.value = id
+    rememberStrip(id)
+  }
+
   const ackKey = () => `${storageKey()}:ack`
   function acknowledged(): Set<string> {
     if (!import.meta.client) return new Set()
     try { return new Set(JSON.parse(sessionStorage.getItem(ackKey()) ?? '[]') as string[]) } catch { return new Set() }
   }
   function acknowledge(id: string) {
+    if (sharedNotice.value?.id === id) sharedNotice.value = null
     if (!import.meta.client) return
     try {
       const set = acknowledged()
       set.add(id)
       sessionStorage.setItem(ackKey(), JSON.stringify([...set].slice(-50)))
     } catch { /* not remembered */ }
-    if (sharedNotice.value?.id === id) sharedNotice.value = null
   }
-  // Which live, published encounter (if any) this viewer has not yet been told
-  // about. Managers authored it, so they are never prompted.
+  // Which published, not-yet-ended encounter (if any) this viewer has not yet been told
+  // about (a preparing one too: that is when Players enter their initiative). Managers authored it, so they are never prompted.
   function evaluateShared(list: EncounterSummary[]) {
     if (canManage.value) { sharedNotice.value = null; return }
     const seen = acknowledged()
-    const next = list.find((item) => item.published && (item.status === 'running' || item.status === 'paused') && !seen.has(item.id))
+    const next = list.find((item) => item.published && item.status !== 'ended' && !seen.has(item.id))
     sharedNotice.value = next ? { id: next.id, title: next.title } : null
   }
 
@@ -105,27 +132,49 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
     canManage.value = false
     selectedId.value = ''
     view.value = null
+    setStrip('')
+    stale.value = false
     retryable.value = null
     lastRoll.value = null
     notice.value = 'You no longer have access to this encounter.'
   }
 
-  async function loadList() {
+  // Reads the list. `null` means the read FAILED (offline, 5xx): that says nothing
+  // about which encounters exist, so a caller must not treat it as "none".
+  async function readList(): Promise<EncounterSummary[] | null> {
     try {
       const result = await $fetch<{ canManage: boolean, encounters: EncounterSummary[] }>(base())
       canManage.value = result.canManage
       summaries.value = result.encounters
+      stale.value = false
       evaluateShared(result.encounters)
       return result.encounters
     } catch (fetchError) {
       const status = (fetchError as { statusCode?: number, status?: number })?.statusCode ?? (fetchError as { status?: number })?.status
-      if (status === 401 || status === 403) {
+      if (isDenial(status)) {
         reset()
         return []
       }
+      if (isOutage(status)) stale.value = true
       error.value = describe(fetchError, 'Could not load encounters')
-      return []
+      return null
+    } finally {
+      listLoaded.value = true
     }
+  }
+
+  async function loadList() {
+    return (await readList()) ?? []
+  }
+
+  // One shared first read of the list (the map page, `present` and `restoreStrip`
+  // all need it before they can decide a presentation): concurrent callers join the
+  // same request instead of each issuing their own.
+  let listInflight: Promise<unknown> | null = null
+  function ensureList(): Promise<unknown> {
+    if (listLoaded.value) return Promise.resolve()
+    listInflight ??= loadList().finally(() => { listInflight = null })
+    return listInflight
   }
 
   async function loadView() {
@@ -137,6 +186,7 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
     try {
       const result = await $fetch<{ available: true, encounter: EncounterView }>(`${base()}/${selectedId.value}`)
       if (ticket !== loadSequence) return
+      stale.value = false
       // A refresh that changes nothing the viewer can see is dropped, so a
       // hidden-only change never re-renders (or flickers) a Player's roster.
       if (view.value?.id === result.encounter.id && view.value.viewDigest === result.encounter.viewDigest) return
@@ -145,13 +195,16 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
       if (ticket !== loadSequence) return
       const failure = fetchError as FetchFailure | null
       const status = failure?.statusCode ?? failure?.status
-      if (status === 404 || status === 403) {
+      if (isDenial(status)) {
         // No longer available to this viewer (deleted, unpublished, access removed).
         view.value = null
         selectedId.value = ''
         remember('')
+        setStrip('')
+        stale.value = false
         notice.value = 'That encounter is no longer available.'
       } else {
+        if (isOutage(status)) stale.value = true
         error.value = describe(fetchError, 'Could not load this encounter')
       }
     }
@@ -163,7 +216,11 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
     // second even started. (The open view's own 404 handling covers an
     // encounter that vanished from the list.)
     const alreadyOpen = Boolean(selectedId.value)
-    const [list] = await Promise.all([loadList(), alreadyOpen ? loadView() : Promise.resolve()])
+    const [read] = await Promise.all([readList(), alreadyOpen ? loadView() : Promise.resolve()])
+    // A failed read (connection lost) changes nothing: the open encounter, and a
+    // Player's strip, stay as they were until a read actually succeeds.
+    if (read === null) return
+    const list = read
     if (!selectedId.value) {
       let remembered = ''
       if (import.meta.client) {
@@ -175,11 +232,13 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
     } else if (!list.some((item) => item.id === selectedId.value)) {
       selectedId.value = ''
       view.value = null
+      setStrip('')
     }
     if (selectedId.value && (!alreadyOpen || !view.value)) await loadView()
   }
 
   function select(id: string) {
+    if (stripId.value && stripId.value !== id) setStrip('')
     selectedId.value = id
     view.value = null
     error.value = ''
@@ -213,6 +272,61 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   }
   function detach() {
     attached.value = Math.max(0, attached.value - 1)
+  }
+
+  // The ONE entry point for "show this viewer the encounter" (Map actions, the
+  // publication notice, Bring Players, `?encounter=`). The presentation follows the
+  // viewer's actual encounter-management capability as the server reports it:
+  //   'roster' -- a manager: the caller opens the full floating roster window;
+  //   'strip'  -- everyone else: the compact turn strip, never the roster.
+  // Returns null when there is nothing to show (and says so in `notice`).
+  async function present(id?: string): Promise<'roster' | 'strip' | null> {
+    await ensureList()
+    const manager = canManage.value
+    const wanted = id
+      || (manager ? '' : sharedNotice.value?.id)
+      || selectedId.value
+      || summaries.value.find((item) => item.published && (item.status === 'running' || item.status === 'paused'))?.id
+      || summaries.value.find((item) => item.published && item.status === 'preparing')?.id
+      || ''
+    if (manager) {
+      if (wanted) select(wanted)
+      return 'roster'
+    }
+    if (!wanted || !summaries.value.some((item) => item.id === wanted)) {
+      notice.value = 'No encounter is being shown right now.'
+      return null
+    }
+    if (selectedId.value !== wanted) select(wanted)
+    setStrip(wanted)
+    acknowledge(wanted)
+    return 'strip'
+  }
+
+  // The Player closes the strip. Nothing re-opens it on its own (a refresh, a
+  // reload or a later signal never resurfaces it); only `present` does.
+  // The sweep's check (FloatingWindowHost): re-read what the open strip shows, so a
+  // membership removed while idle clears it without a signal or a reload.
+  async function verifyAccess() {
+    if (stripId.value) await refresh()
+  }
+
+  function dismissStrip() {
+    setStrip('')
+  }
+
+  // Reload: bring back a strip that was open, unless that encounter has ended or
+  // is no longer shown to this viewer.
+  async function restoreStrip() {
+    if (!import.meta.client) return
+    await ensureList()
+    if (canManage.value || stripId.value) return
+    let stored = ''
+    try { stored = sessionStorage.getItem(stripKey()) ?? '' } catch { /* none */ }
+    if (!stored) return
+    const item = summaries.value.find((entry) => entry.id === stored)
+    if (!item || item.status === 'ended') { rememberStrip(''); return }
+    await present(stored)
   }
 
   async function post(path: string, body: Record<string, unknown>, label: string) {
@@ -331,6 +445,7 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   onBeforeUnmount(() => { if (refreshTimer) clearTimeout(refreshTimer) })
 
   return {
+    stripId, stale, verifyAccess, listLoaded, ensureList, present, dismissStrip, restoreStrip,
     summaries, canManage, selectedId, view, pending, error, notice, lastRoll, retryable, parties, attached, sharedNotice, acknowledge, bringRequest, requestBring,
     refresh, select, reset, onSignal, addTokenToSelected, attach, detach, command, rollInitiative, retry, create, loadParties, loadList
   }

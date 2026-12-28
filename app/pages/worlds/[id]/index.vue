@@ -7,6 +7,7 @@ import { useBringPlayers } from '~/composables/useBringPlayers'
 import { useWorkInProgressGuard } from '~/composables/useWorkInProgressGuard'
 import MapBringPlayersPanel from '~/components/world/map/MapBringPlayersPanel.vue'
 import FloatingWindowHost from '~/components/world/FloatingWindowHost.vue'
+import EncounterTurnStrip from '~/components/world/encounter/EncounterTurnStrip.vue'
 import EnemyTokenPanel from '~/components/world/enemy/EnemyTokenPanel.vue'
 import {
   usePendingWorldSearchSelection,
@@ -1350,7 +1351,8 @@ const windowHost = ref<InstanceType<typeof FloatingWindowHost> | null>(null)
 // A Player whose roster is closed is still told (never moved) when a live
 // encounter is shown to them: the list is read once on arrival, and again on every
 // 'encounters' signal (see useEncounterTracker.onSignal).
-if (import.meta.client) void encounterTracker.loadList()
+// A Player who had the compact turn strip open gets it back after a reload.
+if (import.meta.client) void encounterTracker.ensureList().then(() => encounterTracker.restoreStrip())
 
 // ---- Bring Players to Map: GM side -------------------------------------------
 const bringPlayers = useBringPlayers(worldId)
@@ -1377,12 +1379,39 @@ useWorkInProgressGuard(() => Boolean(
   || roadDraftVertices.value.length > 0
 ))
 
+// Every way of "opening the Encounter" (Map actions, the publication notice,
+// Bring Players, `?encounter=`) lands here. The presentation follows the viewer's
+// encounter-management capability, never platform-admin status or Play/Build:
+// managers get the floating roster, everyone else the compact turn strip.
+async function openEncounter(id?: string) {
+  const presentation = await encounterTracker.present(id)
+  if (presentation === 'roster') openEncounterRoster()
+  else if (presentation === null && encounterTracker.notice.value) menuNotice(encounterTracker.notice.value)
+}
+
+// The Player's compact turn strip is on screen (never for a manager, who uses the
+// floating roster).
+const turnStripVisible = computed(() => Boolean(encounterTracker.stripId.value) && !encounterTracker.canManage.value && Boolean(mapImageUrl.value))
+
 function openSharedEncounter() {
   const shared = encounterTracker.sharedNotice.value
   if (!shared) return
-  encounterTracker.select(shared.id)
-  encounterTracker.acknowledge(shared.id)
-  openEncounterRoster()
+  void openEncounter(shared.id)
+}
+
+// A strip portrait: select its token with the map's existing selection (the
+// camera never moves); without a token it falls back to the character the viewer
+// is already allowed to open, else the neutral "not available" notice.
+function inspectEncounterCombatant(entry: { tokenId: string, characterId: string, canOpenSheet: boolean }) {
+  if (entry.tokenId && mapTokens.tokens.value.some((token) => token.id === entry.tokenId)) {
+    selectToken(entry.tokenId)
+    return
+  }
+  if (entry.characterId && entry.canOpenSheet) {
+    openRosterCharacter(entry.characterId)
+    return
+  }
+  menuNotice(LOCATE_UNAVAILABLE_MESSAGE)
 }
 
 function openEncounterRoster() {
@@ -1401,9 +1430,7 @@ function openEncounterRoster() {
 function consumeEncounterQuery() {
   const id = typeof route.query.encounter === 'string' ? route.query.encounter : ''
   if (!id) return
-  encounterTracker.select(id)
-  encounterTracker.acknowledge(id)
-  openEncounterRoster()
+  void openEncounter(id)
   const { encounter: _consumed, ...rest } = route.query
   void router.replace({ query: rest })
 }
@@ -2678,7 +2705,7 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
       return
     }
     case 'open-encounter':
-      openEncounterRoster()
+      void openEncounter()
       return
     case 'bring-players':
       openBringPlayers()
@@ -4288,6 +4315,31 @@ watch(pendingSearchSelection, async (selection) => {
 
     <MapBringPlayersPanel :bring="bringPlayers" />
 
+    <!-- Player turn strip: compact, top of the map, right of the breadcrumbs and
+         clear of the sidebar, toolbar row, Party rail and context drawer. On a
+         narrow screen it moves BELOW the toolbar row (and nudges the Party rail
+         down) so nothing is covered. The wrapper never takes pointer events; only
+         the strip itself does. Managers never get this (they use the floating
+         roster). -->
+    <div
+      v-if="turnStripVisible"
+      class="pointer-events-none absolute top-3 z-30 flex justify-end left-[calc(var(--eldra-map-inset-left,0px)+1rem)] max-md:top-[8.25rem] max-md:left-3 max-md:!right-3"
+      :style="{ right: `calc(${rightPanelWidth}px + 0.75rem)` }"
+      data-testid="turn-strip-host"
+    >
+      <EncounterTurnStrip
+        class="max-w-[46rem]"
+        :tracker="encounterTracker"
+        :map-id="currentMapId"
+        :selected-token-id="selectedTokenId"
+        @inspect="inspectEncounterCombatant"
+        @locate-token="locateEncounterToken"
+        @open-sheet="openEncounterSheet"
+        @open-statblock="openEncounterStatblock"
+        @close="encounterTracker.dismissStrip()"
+      />
+    </div>
+
     <!-- GM/Player notices, stacked in one column BELOW the toolbar so they never cover it. -->
     <div class="pointer-events-none absolute top-[8.5rem] z-40 flex max-w-[min(32rem,calc(100vw-2rem))] flex-col gap-2 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] [&>*]:pointer-events-auto">
     <div
@@ -4459,7 +4511,7 @@ watch(pendingSearchSelection, async (selection) => {
       v-if="mapImageUrl && (mapTokens.rail.value.contexts.length || !showManagerMapTools)"
       class="pointer-events-none absolute bottom-24 top-32 z-20 flex flex-col items-end transition-[right] duration-200"
       data-map-occluder
-      :class="rightPanelWidth ? 'max-md:hidden' : ''"
+      :class="[rightPanelWidth ? 'max-md:hidden' : '', turnStripVisible ? 'max-md:top-[16rem]' : '']"
       :style="{ right: `calc(${rightPanelWidth}px + 0.75rem)` }"
     >
       <MapPartyRail

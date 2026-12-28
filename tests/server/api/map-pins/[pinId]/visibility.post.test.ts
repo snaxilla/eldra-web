@@ -50,6 +50,13 @@ vi.mock('../../../../../server/utils/world-memberships', () => ({
   listMembersForWorld: listMembersForWorldMock
 }))
 
+vi.mock('../../../../../server/utils/map-pin-reveal', () => ({
+  // Linked reveal has its own suite (map-pin-linked-content.test.ts); here the pin's setting is off.
+  loadPinRevealContext: vi.fn(async () => ({ revealLinkedContent: false })),
+  applyLinkedReveal: vi.fn(async () => []),
+  linkedRevealComplete: vi.fn(() => true)
+}))
+
 vi.hoisted(() => Object.assign(globalThis as any, {
   defineEventHandler: (handler: any) => handler,
   getRouterParam: (event: any, name: string) => event?.context?.params?.[name],
@@ -148,7 +155,7 @@ describe('POST /api/map-pins/:pinId/visibility', () => {
 
     expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'private', accountIds: null })
     expect(broadcastMapVisibilityChangedMock).toHaveBeenCalledWith(WORLD_ID, 'pins')
-    expect(result).toEqual({ success: true, pinId: PIN_ID, audience: { mode: 'gm-only' } })
+    expect(result).toMatchObject({ success: true, pinId: PIN_ID, audience: { mode: 'gm-only' } })
   })
 
   it('writes \'world\' and reports it back', async () => {
@@ -159,7 +166,7 @@ describe('POST /api/map-pins/:pinId/visibility', () => {
     const result = await handler(event(p, { audience: { mode: 'world' } }))
 
     expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'world', accountIds: null })
-    expect(result).toEqual({ success: true, pinId: PIN_ID, audience: { mode: 'world' } })
+    expect(result).toMatchObject({ success: true, pinId: PIN_ID, audience: { mode: 'world' } })
   })
 
   it('writes \'inherit\' (clears back to map inheritance) and reports it back', async () => {
@@ -170,7 +177,7 @@ describe('POST /api/map-pins/:pinId/visibility', () => {
     const result = await handler(event(p, { audience: { mode: 'inherit' } }))
 
     expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: null, accountIds: null })
-    expect(result).toEqual({ success: true, pinId: PIN_ID, audience: { mode: 'inherit' } })
+    expect(result).toMatchObject({ success: true, pinId: PIN_ID, audience: { mode: 'inherit' } })
   })
 
   describe('specific-players', () => {
@@ -186,7 +193,7 @@ describe('POST /api/map-pins/:pinId/visibility', () => {
 
       expect(listMembersForWorldMock).toHaveBeenCalledWith(WORLD_ID)
       expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'specific', accountIds: ['acct-player-a'] })
-      expect(result).toEqual({
+      expect(result).toMatchObject({
         success: true,
         pinId: PIN_ID,
         audience: { mode: 'specific-players', accountIds: ['acct-player-a'] }
@@ -215,7 +222,7 @@ describe('POST /api/map-pins/:pinId/visibility', () => {
       const result = await handler(event(p, { audience: { mode: 'specific-players', accountIds: [] } }))
 
       expect(setPinAudienceMock).toHaveBeenCalledWith(PIN_ID, { visibility: 'specific', accountIds: [] })
-      expect(result).toEqual({ success: true, pinId: PIN_ID, audience: { mode: 'specific-players', accountIds: [] } })
+      expect(result).toMatchObject({ success: true, pinId: PIN_ID, audience: { mode: 'specific-players', accountIds: [] } })
     })
 
     it('rejects an accountId that is not a member of this World, and writes nothing', async () => {

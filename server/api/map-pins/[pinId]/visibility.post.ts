@@ -31,6 +31,7 @@ import { requireMapVisibilityWriteAccess } from '../../../utils/map-visibility'
 import { setPinAudience } from '../../../utils/map-pins'
 import { broadcastMapVisibilityChanged } from '../../../utils/map-realtime-bridge'
 import { listMembersForWorld } from '../../../utils/world-memberships'
+import { applyLinkedReveal, linkedRevealComplete, loadPinRevealContext } from '../../../utils/map-pin-reveal'
 
 export default defineEventHandler(async (event) => {
   const pinId = String(getRouterParam(event, 'pinId') || '')
@@ -103,9 +104,29 @@ export default defineEventHandler(async (event) => {
 
   broadcastMapVisibilityChanged(worldId, 'pins')
 
+  // "Reveal linked map and article with this pin": only when the pin is being
+  // revealed to the whole World AND its own stored setting is on (the setting is
+  // read from the row, never trusted from the request). Direct associations
+  // only; each target is authorized and verified separately, and a refused or
+  // failed target is reported rather than hidden. Safe to repeat: every write is
+  // an idempotent "set to visible", and a retry reports already-visible targets.
+  let linked: Awaited<ReturnType<typeof applyLinkedReveal>> = []
+  if (audience.mode === 'world') {
+    const ctx = await loadPinRevealContext(pinId)
+    if (ctx.revealLinkedContent) {
+      linked = await applyLinkedReveal(ctx, principal)
+      if (linked.some((target) => target.state === 'revealed')) {
+        broadcastMapVisibilityChanged(worldId, 'map')
+        broadcastMapVisibilityChanged(worldId, 'pins')
+      }
+    }
+  }
+
   return {
     success: true,
     pinId,
-    audience: audienceFromPinRow(result.visibility, result.accountIds)
+    audience: audienceFromPinRow(result.visibility, result.accountIds),
+    linked,
+    linkedComplete: linkedRevealComplete(linked)
   }
 })

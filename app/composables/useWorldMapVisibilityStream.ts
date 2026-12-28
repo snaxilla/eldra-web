@@ -18,6 +18,12 @@
 // -- that decision belongs where the rest of this page's map-loading logic
 // already lives, per this codebase's own convention for this particular
 // page.
+//
+// The EventSource itself is shared and reference-counted per World
+// (lib/eldra/world-stream-registry.ts): this composable and the workspace's
+// useWorldActivation attach as listeners to ONE connection.
+import { subscribeToWorldStream } from '~/lib/eldra/world-stream-registry'
+
 export type MapVisibilityStreamEvent =
   // A real broadcast just arrived for this World. 'pin-settings' (Map Pin
   // Configuration pass) is a sibling to 'pins' -- see
@@ -33,66 +39,35 @@ export type MapVisibilityStreamEvent =
   // The server ended this stream because this viewer no longer has access
   // (membership removed, session revoked). The stream is NOT reopened.
   | { reason: 'access-lost' }
+  // A GM asked this viewer to open a map (and maybe an encounter). Targeted, sent
+  // once, never replayed. `ageMs`/`ttlMs` are relative so clock skew cannot make
+  // an expired command fire.
+  | { reason: 'activation'; activation: MapActivation }
+
+export type MapActivation = {
+  id: string
+  worldId: string
+  mapId: string
+  mapKey: string
+  mapTitle: string
+  encounterId: string | null
+  ttlMs: number
+  ageMs: number
+}
 
 export function useWorldMapVisibilityStream(
   worldId: Ref<string> | string,
   onEvent: (event: MapVisibilityStreamEvent) => void
 ) {
-  let eventSource: EventSource | null = null
+  // The connection itself is shared and ref-counted (lib/eldra/world-stream-registry.ts):
+  // this composable only attaches a listener for its owner's lifetime.
+  let unsubscribe: (() => void) | null = null
 
-  function resolvedWorldId(): string {
-    return typeof worldId === 'string' ? worldId : worldId.value
-  }
-
-  function handleBroadcast(event: MessageEvent) {
-    try {
-      const payload = JSON.parse(event.data)
-      const scope = payload?.scope
-      if (scope === 'map' || scope === 'layer-objects' || scope === 'pins' || scope === 'pin-settings' || scope === 'layer-stack' || scope === 'tokens' || scope === 'area-templates' || scope === 'encounters') {
-        onEvent({ reason: 'broadcast', scope })
-      }
-    } catch {
-      // A malformed broadcast is not this composable's problem to surface
-      // as an error -- the next well-formed event, or the next catch-up,
-      // recovers on its own.
-    }
-  }
-
-  function handleVisibilityChange() {
-    if (document.visibilityState === 'visible') {
-      onEvent({ reason: 'catch-up' })
-    }
-  }
-
-  function subscribe() {
-    if (eventSource) return
-
-    eventSource = new EventSource(`/api/worlds/${resolvedWorldId()}/maps/stream`)
-    eventSource.addEventListener('map-visibility', handleBroadcast)
-    eventSource.addEventListener('access-lost', () => {
-      // Stop: EventSource would otherwise reconnect and be refused again.
-      eventSource?.close()
-      eventSource = null
-      onEvent({ reason: 'access-lost' })
-    })
-    // Fires on the first successful connect AND after every automatic
-    // reconnect EventSource performs on its own following a dropped
-    // connection -- exactly "catch up after reconnect."
-    eventSource.addEventListener('open', () => onEvent({ reason: 'catch-up' }))
-    // No `onerror` handling beyond letting it exist, matching
-    // useWorldRolls.ts's own reasoning: EventSource retries a dropped
-    // connection on its own, and `open` above already covers catching up
-    // once it succeeds.
-
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-  }
-
-  function unsubscribe() {
-    eventSource?.close()
-    eventSource = null
-    document.removeEventListener('visibilitychange', handleVisibilityChange)
-  }
-
-  onMounted(subscribe)
-  onBeforeUnmount(unsubscribe)
+  onMounted(() => {
+    unsubscribe = subscribeToWorldStream(typeof worldId === 'string' ? worldId : worldId.value, onEvent)
+  })
+  onBeforeUnmount(() => {
+    unsubscribe?.()
+    unsubscribe = null
+  })
 }

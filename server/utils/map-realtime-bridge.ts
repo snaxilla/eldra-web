@@ -94,6 +94,9 @@ type BridgeState = {
   deps: MapRealtimeDeps | null
   // Absorbs a burst of deliveries for one account; never longer than this.
   accessCache: Map<string, { at: number, value: Promise<MapRealtimeAccess> }>
+  // `${eventId}:${connectionId}` -> delivered-at, so a targeted event reaches a
+  // connection at most once.
+  deliveredEvents: Map<string, number>
 }
 
 export const MAP_STREAM_MAX_AGE_MS = 10 * 60 * 1000
@@ -111,7 +114,8 @@ function bridgeState(): BridgeState {
       clients: new Map(),
       sequence: 0,
       deps: null,
-      accessCache: new Map()
+      accessCache: new Map(),
+      deliveredEvents: new Map()
     } satisfies BridgeState
   }
 
@@ -258,6 +262,49 @@ async function deliverChecked(client: MapRealtimeClient, payload: MapChangePaylo
   if (audience === 'managers' && !client.manager) return
   if (!bridgeState().clients.has(client.id)) return
   safeSend(client, payload)
+}
+
+// Delivers one NAMED, targeted event (a GM-directed map activation) to the live
+// connections of specific accounts -- the only non-broadcast event on this bus.
+// Per connection, in this order: it is reconciled against CURRENT membership (a
+// removed member gets access-lost, not the event); a manager is skipped (GMs are
+// never moved); `build` re-validates the recipient's access to the target NOW and
+// returns the payload, or null to deliver nothing; and an `eventId` is delivered
+// to a given connection at most once. Nothing is queued or replayed -- a client
+// that is offline or reconnects later simply never receives it.
+export async function deliverToAccounts(
+  worldId: string | number,
+  accountIds: ReadonlySet<string>,
+  eventName: string,
+  eventId: string,
+  build: (accountId: string) => Promise<Record<string, unknown> | null>
+): Promise<number> {
+  const state = bridgeState()
+  const scoped = String(worldId)
+  const reached = new Set<string>()
+  state.deliveredEvents ??= new Map()
+
+  for (const client of [...state.clients.values()]) {
+    if (client.worldId !== scoped || !client.accountId || !accountIds.has(client.accountId)) continue
+    try {
+      if (!(await reconcile(client))) continue
+    } catch {
+      continue // could not be revalidated: not delivered
+    }
+    if (client.manager || !state.clients.has(client.id)) continue
+    const key = `${eventId}:${client.id}`
+    if (state.deliveredEvents.has(key)) continue
+    let payload: Record<string, unknown> | null = null
+    try { payload = await build(client.accountId) } catch { payload = null }
+    if (!payload || !state.clients.has(client.id)) continue
+    state.deliveredEvents.set(key, Date.now())
+    safeNamed(client, eventName, payload)
+    reached.add(client.accountId)
+  }
+
+  const cutoff = Date.now() - 5 * 60_000
+  for (const [key, at] of state.deliveredEvents) if (at < cutoff) state.deliveredEvents.delete(key)
+  return reached.size
 }
 
 // Keep-alive tick for one stream: session validity, maximum age, and access.

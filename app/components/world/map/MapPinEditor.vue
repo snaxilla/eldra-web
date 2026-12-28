@@ -45,6 +45,12 @@ const props = defineProps<{
   // state here, shown as its own button, not silently folded into
   // 'world' the way the old two-button toggle did.
   audience?: Audience
+  // "Reveal linked map and article with this pin."
+  revealLinkedContent?: boolean
+  // Direct targets a pending Reveal would affect (null = no confirmation open).
+  pendingReveal?: { kind: 'map' | 'article', id: string, title: string, state: string, message?: string }[] | null
+  revealBusy?: boolean
+  revealResult?: { ok: boolean, lines: string[] } | null
   // Eligible members of this world for the "Specific Players" picker --
   // the same roster GET /api/worlds/:id/members already returns (see
   // AdminMembersPanel.vue). Owner/GM only, fetched by the parent page.
@@ -87,6 +93,7 @@ const emit = defineEmits<{
   // step here any more (Escape/release own that, in the map renderer).
   (e: 'start-move'): void
   (e: 'set-audience', value: Audience): void
+  (e: 'reveal', action: 'linked-on' | 'linked-off' | 'confirm' | 'cancel'): void
   // Both carry a single string payload, so @typescript-eslint/
   // unified-signatures requires one merged overload -- 'add-pin-type's
   // payload is the trimmed, validated-client-side LABEL (id generation is
@@ -758,6 +765,33 @@ watch(
           </div>
 
           <div
+            v-if="canManageVisibility"
+            class="border-t border-eldra-accent/22 pt-4"
+            data-testid="pin-reveal-linked"
+          >
+            <label class="flex cursor-pointer items-start gap-3 text-sm text-eldra-text">
+              <input
+                type="checkbox"
+                class="mt-1"
+                :checked="revealLinkedContent === true"
+                @change="emit('reveal', ($event.target as HTMLInputElement).checked ? 'linked-on' : 'linked-off')"
+              >
+              <span>
+                Reveal linked map and article with this pin
+                <span
+                  class="ml-2 border px-1.5 py-0.5 text-[10px] uppercase tracking-wider"
+                  :class="revealLinkedContent === true ? 'border-eldra-accent text-eldra-accent' : 'border-eldra-accent/24 text-eldra-text-faint'"
+                  data-testid="pin-reveal-linked-state"
+                >{{ revealLinkedContent === true ? 'On' : 'Off' }}</span>
+                <span class="mt-1 block text-xs leading-5 text-eldra-text-faint">
+                  When on, revealing this pin to Players also reveals its directly linked map and article. Nothing else
+                  changes: GM-only article sections, private map layers and objects, and other pins stay as they are. Hiding the pin never hides them.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div
             v-if="canManageVisibility && editingPin.id"
             class="border-t border-eldra-accent/22 pt-4"
           >
@@ -821,6 +855,39 @@ watch(
                 :load-error="worldMembersError"
                 @update:selected-account-ids="(ids) => emit('set-audience', { mode: 'specific-players', accountIds: ids })"
               />
+            </div>
+
+            <div
+              v-if="pendingReveal"
+              class="mt-3 border border-eldra-accent/40 bg-eldra-panel/60 px-3 py-3 text-sm"
+              role="alertdialog"
+              aria-label="Confirm reveal"
+              data-testid="pin-reveal-confirm"
+            >
+              <p class="font-medium text-eldra-text">Revealing this pin will also change:</p>
+              <ul class="mt-2 list-disc space-y-1 pl-5 text-eldra-text-soft">
+                <li v-for="target in pendingReveal" :key="`${target.kind}-${target.id}`">
+                  {{ target.kind === 'map' ? 'Map' : 'Article' }} "{{ target.title }}" —
+                  <span v-if="target.state === 'will-reveal'">becomes visible to Players</span>
+                  <span v-else-if="target.state === 'already-visible'">already visible (no change)</span>
+                  <span v-else>cannot be changed: {{ target.message }}</span>
+                </li>
+              </ul>
+              <div class="mt-3 flex gap-2">
+                <button type="button" class="eldra-button rounded-none px-3 py-1.5 text-xs" :disabled="revealBusy" data-testid="pin-reveal-confirm-yes" @click="emit('reveal', 'confirm')">Reveal pin and linked content</button>
+                <button type="button" class="rounded-none border border-eldra-accent/24 px-3 py-1.5 text-xs text-eldra-text-faint" @click="emit('reveal', 'cancel')">Cancel</button>
+              </div>
+            </div>
+
+            <div
+              v-if="revealResult"
+              class="mt-3 border px-3 py-2 text-xs leading-5"
+              :class="revealResult.ok ? 'border-eldra-accent/30 text-eldra-text-soft' : 'border-red-400/50 text-red-200'"
+              :role="revealResult.ok ? 'status' : 'alert'"
+              data-testid="pin-reveal-result"
+            >
+              <p v-for="(line, i) in revealResult.lines" :key="i">{{ line }}</p>
+              <p v-if="!revealResult.ok" class="mt-1">Choose Visible to Players again to retry.</p>
             </div>
 
             <p class="mt-2 text-xs leading-5 text-eldra-text-faint">

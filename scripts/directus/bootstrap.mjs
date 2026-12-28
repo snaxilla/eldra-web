@@ -41,6 +41,7 @@ const SCRIPTS = [
   'alter-maps-pin-default-visibility.mjs',
   'alter-maps-scale.mjs',
   'alter-map-pins-audience.mjs',
+  'alter-map-pins-reveal-linked.mjs',
   'add-eldra-accounts-recovery-fields.mjs',
   'create-eldra-local-sessions-schema.mjs',
   'create-password-reset-tokens-schema.mjs',

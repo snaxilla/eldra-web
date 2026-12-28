@@ -28,7 +28,7 @@ const map = { kind: 'map', x: 10, y: 20 } as const
 
 describe('empty map menu', () => {
   it('Owner/GM in Play: add a combatant, place, locate; no Build actions', () => {
-    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player', 'add-quick-overlay', 'measure', 'open-encounter'])
+    expect(ids(mapMenuActions(map, facts({ isManager: true })))).toEqual(['add-combatant', 'place-character', 'locate-player', 'add-quick-overlay', 'measure', 'open-encounter', 'bring-players'])
   })
 
   it('a Player never gets enemy placement or Build actions', () => {

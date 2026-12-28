@@ -3,6 +3,9 @@
 // this file's own pre-existing "imports after definePageMeta" pattern --
 // the same exception precedent established elsewhere this session for
 // new imports.
+import { useBringPlayers } from '~/composables/useBringPlayers'
+import { useWorkInProgressGuard } from '~/composables/useWorkInProgressGuard'
+import MapBringPlayersPanel from '~/components/world/map/MapBringPlayersPanel.vue'
 import FloatingWindowHost from '~/components/world/FloatingWindowHost.vue'
 import EnemyTokenPanel from '~/components/world/enemy/EnemyTokenPanel.vue'
 import {
@@ -226,6 +229,7 @@ async function loadMaps() {
 }
 
 await loadMaps()
+
 
 // Selective pin reveals pass -- the "Specific Players" audience picker
 // needs this World's member list (the exact roster GET
@@ -1342,6 +1346,44 @@ const areaTemplates = useMapAreaTemplates(worldId, currentMapId)
 const mapRolls = useWorldRolls(worldId)
 const windowHost = ref<InstanceType<typeof FloatingWindowHost> | null>(null)
 
+// A Player whose roster is closed is still told (never moved) when a live
+// encounter is shown to them: the list is read once on arrival, and again on every
+// 'encounters' signal (see useEncounterTracker.onSignal).
+if (import.meta.client) void encounterTracker.loadList()
+
+// ---- Bring Players to Map: GM side -------------------------------------------
+const bringPlayers = useBringPlayers(worldId)
+
+function openBringPlayers(encounterId: string | null = null, mapId?: string) {
+  const map = (maps.value || []).find((m) => String(m.id) === String(mapId || currentMapId.value)) || activeMap.value
+  if (!map?.id) return
+  void bringPlayers.openFor({ mapId: String(map.id), mapTitle: String(map.title || 'this map'), encounterId })
+}
+
+watch(() => encounterTracker.bringRequest.value, (request) => {
+  if (!request) return
+  encounterTracker.bringRequest.value = null
+  openBringPlayers(request.encounterId, request.mapId)
+})
+
+// ---- Bring Players to Map: Player side ---------------------------------------
+// The workspace layout (WorldActivationHost / useWorldActivation) receives the GM's
+// activation on any page of this World, asks first when work is unsaved, and
+// navigates here with `?map=` (and `?encounter=` when one is attached). This page
+// contributes only what it alone knows: its open editors and authoring gestures.
+useWorkInProgressGuard(() => Boolean(
+  showPinEditor.value || showImageOverlayEditor.value || selectedRoad.value || editingLabelDraft.value
+  || roadDraftVertices.value.length > 0
+))
+
+function openSharedEncounter() {
+  const shared = encounterTracker.sharedNotice.value
+  if (!shared) return
+  encounterTracker.select(shared.id)
+  encounterTracker.acknowledge(shared.id)
+  openEncounterRoster()
+}
+
 function openEncounterRoster() {
   windowHost.value?.open({
     kind: 'encounter-roster',
@@ -1351,6 +1393,22 @@ function openEncounterRoster() {
     size: { width: 380, height: 560 }
   })
 }
+
+// "Bring Players to Map" can attach an encounter (`?encounter=<id>`). Opening the
+// roster for it is this page's job; the parameter is consumed so a reload or Back
+// never re-opens it.
+function consumeEncounterQuery() {
+  const id = typeof route.query.encounter === 'string' ? route.query.encounter : ''
+  if (!id) return
+  encounterTracker.select(id)
+  encounterTracker.acknowledge(id)
+  openEncounterRoster()
+  const { encounter: _consumed, ...rest } = route.query
+  void router.replace({ query: rest })
+}
+watch(() => route.query.encounter, () => { void nextTick(consumeEncounterQuery) })
+onMounted(() => { void nextTick(consumeEncounterQuery) })
+
 const tokenLayerObjects = computed<LayerObject[]>(() => mapTokens.tokens.value.map((token) => ({
   objectId: token.id,
   objectType: 'token',
@@ -1794,6 +1852,8 @@ watch(
 // `mapImageUrl`, which cannot change for a map whose id didn't change, so
 // the renderer is never remounted by this handler.
 async function handleMapVisibilityStreamEvent(streamEvent: MapVisibilityStreamEvent) {
+  // Activations are handled by the workspace layout (useWorldActivation), not here.
+  if (streamEvent.reason === 'activation') return
   if (streamEvent.reason === 'access-lost') {
     // Membership removed or session ended: clear the roster now and let the
     // floating windows re-check (and close) without waiting for their timer.
@@ -2595,6 +2655,9 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
     case 'open-encounter':
       openEncounterRoster()
       return
+    case 'bring-players':
+      openBringPlayers()
+      return
     case 'add-to-encounter': {
       if (target.kind !== 'token') return
       openEncounterRoster()
@@ -3136,6 +3199,8 @@ function openNewPinEditor(coords: { x: number; y: number }) {
     entityId: null,
     linkedMapId: null,
     linkedMapRestricted: false,
+    // New pins reveal their linked map and article with them by default.
+    revealLinkedContent: true,
     summary: '',
     image: null,
     imageUrl: null,
@@ -3459,6 +3524,7 @@ function editPin(pin: any) {
     // A link this editor's viewer may not read arrives as null + this flag; the
     // save below must then leave the stored link ALONE rather than clear it.
     linkedMapRestricted: pin.linkedMapRestricted === true,
+    revealLinkedContent: pin.revealLinkedContent === true,
     summary: pin.summary || '',
     image: pin.imageFileId || null,
     imageUrl: pin.imageUrl || null,
@@ -3473,6 +3539,8 @@ function editPin(pin: any) {
 }
 
 function closePinEditor() {
+  pendingPinReveal.value = null
+  pinRevealResult.value = null
   showPinEditor.value = false
   editingPin.value = null
   saveError.value = ''
@@ -3498,24 +3566,111 @@ function effectivePinAudience(pin: any): Audience {
   return audienceFromPinRow(pin?.visibility ?? null, pin?.visibilityAccountIds ?? null)
 }
 
+type PinRevealTarget = { kind: 'map' | 'article', id: string, title: string, state: string, message?: string }
+type PinRevealResult = { ok: boolean, lines: string[] }
+
+// "Reveal linked map and article with this pin." Revealing a pin whose setting is
+// on first shows exactly which DIRECT targets would change; nothing is sent until
+// the GM confirms. With the setting off, only the pin is revealed.
+const pendingPinReveal = ref<null | { pinId: string, audience: Audience, targets: PinRevealTarget[] }>(null)
+const pinRevealBusy = ref(false)
+const pinRevealResult = ref<PinRevealResult | null>(null)
+
+async function requestPinAudience(pinId: string, audience: Audience) {
+  if (!pinId || pinRevealBusy.value) return
+  pinRevealResult.value = null
+
+  if (audience.mode === 'world' && editingPin.value?.revealLinkedContent === true) {
+    try {
+      const preview = await $fetch<{ revealLinkedContent: boolean, targets: PinRevealTarget[] }>(`/api/map-pins/${pinId}/reveal-preview`)
+      const changing = preview.targets.filter((target) => target.state !== 'already-visible')
+      if (preview.revealLinkedContent && preview.targets.length > 0 && changing.length > 0) {
+        pendingPinReveal.value = { pinId, audience, targets: preview.targets }
+        return
+      }
+    } catch (error) {
+      pinRevealResult.value = { ok: false, lines: [`Could not check what this pin links to: ${(error as Error)?.message || 'request failed'}. Nothing was changed.`] }
+      return
+    }
+  }
+
+  await setPinAudience(pinId, audience)
+}
+
+async function confirmPinReveal() {
+  const pending = pendingPinReveal.value
+  if (!pending) return
+  pendingPinReveal.value = null
+  await setPinAudience(pending.pinId, pending.audience)
+}
+
+function cancelPinReveal() {
+  pendingPinReveal.value = null
+}
+
+function describeRevealTarget(target: PinRevealTarget): string {
+  const noun = target.kind === 'map' ? 'Map' : 'Article'
+  switch (target.state) {
+    case 'revealed': return `${noun} "${target.title}" is now visible to Players.`
+    case 'already-visible': return `${noun} "${target.title}" was already visible.`
+    case 'will-reveal': return `${noun} "${target.title}" will become visible to Players.`
+    default: return `${noun} "${target.title}" stayed private. ${target.message || ''}`.trim()
+  }
+}
+
 async function setPinAudience(pinId: string, audience: Audience) {
   if (!pinId) return
 
-  const result = await $fetch<{ success: boolean; pinId: string; audience: Audience }>(
-    `/api/map-pins/${pinId}/visibility`,
-    { method: 'POST', body: { audience } }
-  )
+  pinRevealBusy.value = true
+  try {
+    const result = await $fetch<{ success: boolean; pinId: string; audience: Audience; linked?: PinRevealTarget[]; linkedComplete?: boolean }>(
+      `/api/map-pins/${pinId}/visibility`,
+      { method: 'POST', body: { audience } }
+    )
 
-  const stored = audienceToPinRow(result.audience)
+    const stored = audienceToPinRow(result.audience)
 
-  if (editingPin.value && String(editingPin.value.id) === String(pinId)) {
-    editingPin.value.visibility = stored.visibility
-    editingPin.value.visibilityAccountIds = stored.accountIds
+    if (editingPin.value && String(editingPin.value.id) === String(pinId)) {
+      editingPin.value.visibility = stored.visibility
+      editingPin.value.visibilityAccountIds = stored.accountIds
+    }
+
+    const idx = pins.value.findIndex((p: any) => String(p.id) === String(pinId))
+    if (idx !== -1) {
+      pins.value[idx] = { ...pins.value[idx], visibility: stored.visibility, visibilityAccountIds: stored.accountIds }
+    }
+
+    const linked = result.linked ?? []
+    if (linked.length) {
+      pinRevealResult.value = {
+        ok: result.linkedComplete === true,
+        lines: [
+          result.linkedComplete === true ? 'Pin revealed.' : 'Pin revealed, but not everything it links to is visible yet.',
+          ...linked.map(describeRevealTarget)
+        ]
+      }
+      // The authoritative state, not a guess: re-read the maps and the pins.
+      await Promise.all([loadMaps(), fetchPins()])
+    }
+  } catch (error) {
+    pinRevealResult.value = { ok: false, lines: [`The change failed: ${(error as { data?: { statusMessage?: string } })?.data?.statusMessage || (error as Error)?.message || 'request failed'}. Try again.`] }
+  } finally {
+    pinRevealBusy.value = false
   }
+}
 
-  const idx = pins.value.findIndex((p: any) => String(p.id) === String(pinId))
-  if (idx !== -1) {
-    pins.value[idx] = { ...pins.value[idx], visibility: stored.visibility, visibilityAccountIds: stored.accountIds }
+async function setPinRevealLinked(value: boolean) {
+  const pin = editingPin.value
+  if (!pin?.id) { if (pin) pin.revealLinkedContent = value; return }
+  const before = pin.revealLinkedContent === true
+  pin.revealLinkedContent = value
+  try {
+    await $fetch(`/api/map-pins/${pin.id}`, { method: 'PATCH', body: { revealLinkedContent: value } })
+    const idx = pins.value.findIndex((p: any) => String(p.id) === String(pin.id))
+    if (idx !== -1) pins.value[idx] = { ...pins.value[idx], revealLinkedContent: value }
+  } catch (error) {
+    pin.revealLinkedContent = before
+    pinRevealResult.value = { ok: false, lines: [`Could not change the setting: ${(error as { data?: { statusMessage?: string } })?.data?.statusMessage || (error as Error)?.message || 'request failed'}.`] }
   }
 }
 
@@ -3582,6 +3737,7 @@ async function savePin() {
         body: {
           mapId: activeMap.value.id,
           ...payload,
+          revealLinkedContent: editingPin.value.revealLinkedContent !== false,
           ...(layerStack.loaded.value ? { layerId: destinationLayerIdFor('pins') } : {})
         }
       })
@@ -4065,8 +4221,22 @@ watch(pendingSearchSelection, async (selection) => {
       @reorder-object="onReorderObject"
     />
 
-    <!-- Player notice, placed BELOW the toolbar so it never covers it. -->
+    <MapBringPlayersPanel :bring="bringPlayers" />
+
+    <!-- GM/Player notices, stacked in one column BELOW the toolbar so they never cover it. -->
     <div class="pointer-events-none absolute top-[8.5rem] z-40 flex max-w-[min(32rem,calc(100vw-2rem))] flex-col gap-2 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] [&>*]:pointer-events-auto">
+    <div
+      v-if="encounterTracker.sharedNotice.value"
+      data-testid="encounter-shared-notice"
+      class="eldra-ornate-panel eldra-glass-surface flex max-w-[min(32rem,calc(100vw-2rem))] items-start gap-3 rounded-none border px-4 py-3 text-sm text-eldra-text-soft"
+      role="status"
+      aria-live="polite"
+    >
+      <span class="flex-1">The GM showed you an encounter: {{ encounterTracker.sharedNotice.value.title }}</span>
+      <button type="button" class="text-xs uppercase tracking-wider text-eldra-accent hover:underline" data-testid="encounter-shared-open" @click="openSharedEncounter">Open</button>
+      <button type="button" class="text-xs uppercase tracking-wider text-eldra-text-faint hover:text-eldra-text" @click="encounterTracker.acknowledge(encounterTracker.sharedNotice.value.id)">Dismiss</button>
+    </div>
+
     <div
       v-if="requestedMapUnavailable && requestedMapRechecked === selectedMapSlug"
       data-testid="map-unavailable"
@@ -4397,7 +4567,12 @@ watch(pendingSearchSelection, async (selection) => {
       @create-article="createArticleFromPin"
       @upload-image="uploadPinImage"
       @start-move="setActiveBuildTool('move')"
-      @set-audience="(value) => editingPin?.id && setPinAudience(editingPin.id, value)"
+      :reveal-linked-content="editingPin?.revealLinkedContent === true"
+      :pending-reveal="pendingPinReveal?.targets ?? null"
+      :reveal-busy="pinRevealBusy"
+      :reveal-result="pinRevealResult"
+      @set-audience="(value) => editingPin?.id && requestPinAudience(editingPin.id, value)"
+      @reveal="(action) => action === 'confirm' ? confirmPinReveal() : action === 'cancel' ? cancelPinReveal() : setPinRevealLinked(action === 'linked-on')"
       @add-pin-type="addPinType"
       @select-added-pin-type="(id) => { if (editingPin) editingPin.pinType = id }"
       @set-artwork-adjustment="(value) => { if (editingPin) editingPin.artworkAdjustment = value }"

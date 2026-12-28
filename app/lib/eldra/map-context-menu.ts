@@ -32,6 +32,7 @@ export type MapMenuActionId =
   | 'open-character-sheet'
   | 'add-to-encounter'
   | 'open-encounter'
+  | 'bring-players'
   | 'read-more'
   | 'toggle-visibility'
   | 'remove-token'
@@ -182,6 +183,9 @@ function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
   // The encounter roster: every viewer may open it; what it shows is decided
   // per viewer by the encounter routes.
   actions.push({ id: 'open-encounter', label: 'Encounter' })
+  // GM-directed: asks connected Players to open THIS map. Not an authorization
+  // path -- the dialog checks who can open it before anything is sent.
+  if (facts.isManager) actions.push({ id: 'bring-players', label: 'Bring Players to Map…' })
   return actions
 }
 

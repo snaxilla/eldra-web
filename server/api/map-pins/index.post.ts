@@ -5,6 +5,7 @@ import { broadcastMapVisibilityChanged } from '../../utils/map-realtime-bridge'
 import { isDefaultLayerId } from '../../../app/lib/eldra/map-layer-stack'
 import { directusServiceRequest } from '../../utils/directus'
 import { requireCapability } from '../../utils/authorization'
+import { isWorldOwnerOrGM } from '../../utils/record-visibility'
 import type { MapPinArtworkAdjustment } from '../../../app/lib/eldra/map-pin-styles'
 
 function normalizeEntityId(value: any): number | null {
@@ -84,6 +85,8 @@ export default defineEventHandler(async (event) => {
     image: normalizeString(body.image),
     inheritFromEntity: body.inheritFromEntity !== false,
     artworkAdjustment: normalizeArtworkAdjustmentInput(body.artworkAdjustment),
+    // Default ON for new pins; only an Owner/GM may start a pin with it off.
+    revealLinkedContent: isWorldOwnerOrGM(principal, worldId) && body.revealLinkedContent === false ? false : true,
   }, principal, worldId)
 
   // Name the pin in its layer's ordered members. All-or-nothing: if the layer

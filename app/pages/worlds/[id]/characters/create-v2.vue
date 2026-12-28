@@ -253,6 +253,8 @@ const compact = computed(() => {
 
 const draft = reactive(emptyDraft())
 const activeStep = ref<BuilderStepKey>('identity')
+// A half-made character is unsaved work: a GM-directed map change asks instead of moving the viewer.
+useWorkInProgressGuard(() => JSON.stringify(draft) !== JSON.stringify(emptyDraft()))
 
 // The picker speaks in composite (packageId::slug) keys -- never bare slugs,
 // which can collide across packs. See characterBuilderSelection.ts.

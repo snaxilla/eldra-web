@@ -82,6 +82,9 @@ const draft: StoredCharacterNotes = notesState?.draft ?? reactive<StoredCharacte
 // disagrees with a newer saved value is NOT overwritten and NOT silently kept
 // -- it is flagged so the user chooses (see `conflicts` in the template).
 // `undefined` means no conflict for that field (a value, even '', is the newer saved text).
+// Unsaved note text is work a GM-directed map change must not discard.
+useWorkInProgressGuard(() => CHARACTER_NOTE_FIELDS.some((field) => (draft[field] ?? '') !== (props.notes[field] ?? '')))
+
 const conflicts = reactive<Partial<Record<CharacterNoteField, string>>>({})
 const hasConflict = (field: CharacterNoteField) => conflicts[field] !== undefined
 const conflictFields = () => CHARACTER_NOTE_FIELDS.filter(hasConflict)

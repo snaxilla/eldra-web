@@ -48,6 +48,12 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   const retryable = ref<Retryable | null>(null)
   const parties = ref<PartyContextOption[]>([])
   const attached = ref(0)
+  // A Player-facing, NON-navigating prompt: a live encounter was shown to them and
+  // they have not opened it yet. Never moves the Player; it only offers "Open".
+  const sharedNotice = ref<null | { id: string, title: string }>(null)
+  // The roster's "Bring Players to Map" asks the map page (which owns the dialog)
+  // to open it for this encounter's map.
+  const bringRequest = ref<null | { mapId: string, encounterId: string }>(null)
 
   let loadSequence = 0
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -63,6 +69,29 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
     } catch { /* not remembered */ }
   }
 
+  const ackKey = () => `${storageKey()}:ack`
+  function acknowledged(): Set<string> {
+    if (!import.meta.client) return new Set()
+    try { return new Set(JSON.parse(sessionStorage.getItem(ackKey()) ?? '[]') as string[]) } catch { return new Set() }
+  }
+  function acknowledge(id: string) {
+    if (!import.meta.client) return
+    try {
+      const set = acknowledged()
+      set.add(id)
+      sessionStorage.setItem(ackKey(), JSON.stringify([...set].slice(-50)))
+    } catch { /* not remembered */ }
+    if (sharedNotice.value?.id === id) sharedNotice.value = null
+  }
+  // Which live, published encounter (if any) this viewer has not yet been told
+  // about. Managers authored it, so they are never prompted.
+  function evaluateShared(list: EncounterSummary[]) {
+    if (canManage.value) { sharedNotice.value = null; return }
+    const seen = acknowledged()
+    const next = list.find((item) => item.published && (item.status === 'running' || item.status === 'paused') && !seen.has(item.id))
+    sharedNotice.value = next ? { id: next.id, title: next.title } : null
+  }
+
   function describe(fetchError: unknown, fallback: string): string {
     const error = fetchError as FetchFailure | null
     return error?.data?.statusMessage || error?.statusMessage || fallback
@@ -72,6 +101,7 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   // nothing privileged stays on screen.
   function reset() {
     summaries.value = []
+    sharedNotice.value = null
     canManage.value = false
     selectedId.value = ''
     view.value = null
@@ -85,6 +115,7 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
       const result = await $fetch<{ canManage: boolean, encounters: EncounterSummary[] }>(base())
       canManage.value = result.canManage
       summaries.value = result.encounters
+      evaluateShared(result.encounters)
       return result.encounters
     } catch (fetchError) {
       const status = (fetchError as { statusCode?: number, status?: number })?.statusCode ?? (fetchError as { status?: number })?.status
@@ -127,7 +158,12 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   }
 
   async function refresh() {
-    const list = await loadList()
+    // With an encounter already open, the list and the open encounter are read
+    // together: a live update used to wait for one full round trip before the
+    // second even started. (The open view's own 404 handling covers an
+    // encounter that vanished from the list.)
+    const alreadyOpen = Boolean(selectedId.value)
+    const [list] = await Promise.all([loadList(), alreadyOpen ? loadView() : Promise.resolve()])
     if (!selectedId.value) {
       let remembered = ''
       if (import.meta.client) {
@@ -140,7 +176,7 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
       selectedId.value = ''
       view.value = null
     }
-    await loadView()
+    if (selectedId.value && (!alreadyOpen || !view.value)) await loadView()
   }
 
   function select(id: string) {
@@ -156,7 +192,14 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   // The World stream's signals (forwarded by the map page). Debounced so a
   // burst of changes costs one read.
   function onSignal(signalScope: string, reason: 'broadcast' | 'catch-up' = 'broadcast') {
-    if (attached.value === 0) return
+    if (attached.value === 0) {
+      // The roster is closed: only the cheap list is re-read, so a newly shown
+      // encounter can still be offered to the Player (see `sharedNotice`).
+      if (reason !== 'catch-up' && signalScope !== 'encounters') return
+      if (refreshTimer) clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => { refreshTimer = null; void loadList() }, 150)
+      return
+    }
     if (reason !== 'catch-up' && !SIGNAL_SCOPES.has(signalScope)) return
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => { refreshTimer = null; void refresh() }, 150)
@@ -165,6 +208,8 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   function attach() {
     attached.value++
     if (attached.value === 1) void refresh()
+    // Opening the roster counts as having been told about what is live.
+    for (const item of summaries.value) if (item.published) acknowledge(item.id)
   }
   function detach() {
     attached.value = Math.max(0, attached.value - 1)
@@ -213,7 +258,14 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   // Sends one encounter command (see server/utils/encounter-command-parse.ts).
   async function command(op: Record<string, unknown>, label = 'Update') {
     if (!selectedId.value || pending.value) return null
-    return post(`${base()}/${selectedId.value}/actions`, { ...op, requestId: globalThis.crypto.randomUUID(), ...guard() }, label)
+    const result = await post(`${base()}/${selectedId.value}/actions`, { ...op, requestId: globalThis.crypto.randomUUID(), ...guard() }, label)
+    // Say what a publish/unpublish actually did, so "Show to players" is never silent.
+    if (result && op.type === 'publish') {
+      notice.value = 'Shown to players. Players in this World are told, and can open it from Actions → Encounter. It does not open a map for them.'
+    } else if (result && op.type === 'unpublish') {
+      notice.value = 'Hidden from players. It disappears from their roster without a reload.'
+    }
+    return result
   }
 
   // The token context menu's "Add to Encounter": adds to the selected (or the
@@ -256,6 +308,12 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
     }
   }
 
+  function requestBring() {
+    const item = summaries.value.find((entry) => entry.id === selectedId.value)
+    if (item?.mapId) bringRequest.value = { mapId: item.mapId, encounterId: item.id }
+    else notice.value = 'This encounter has no map to bring Players to.'
+  }
+
   async function loadParties() {
     try {
       const rail = await $fetch<{ contexts: Array<{ key: string, campaignName: string, partyName: string | null }> }>(
@@ -273,7 +331,7 @@ export function useEncounterTracker(scope: { worldId: Ref<string>, accountId: Re
   onBeforeUnmount(() => { if (refreshTimer) clearTimeout(refreshTimer) })
 
   return {
-    summaries, canManage, selectedId, view, pending, error, notice, lastRoll, retryable, parties, attached,
+    summaries, canManage, selectedId, view, pending, error, notice, lastRoll, retryable, parties, attached, sharedNotice, acknowledge, bringRequest, requestBring,
     refresh, select, reset, onSignal, addTokenToSelected, attach, detach, command, rollInitiative, retry, create, loadParties, loadList
   }
 }

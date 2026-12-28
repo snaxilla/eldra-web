@@ -1425,6 +1425,9 @@ function confirmDiscardIfDirty(): boolean {
   return window.confirm('Discard unsaved changes?')
 }
 
+// A GM-directed "Bring Players to Map" asks instead of moving someone mid-edit.
+useWorkInProgressGuard(() => headerDirty.value || articleDirty.value)
+
 onBeforeRouteLeave(() => confirmDiscardIfDirty())
 onBeforeRouteUpdate(() => confirmDiscardIfDirty())
 

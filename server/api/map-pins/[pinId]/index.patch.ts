@@ -1,6 +1,7 @@
 import { updatePin } from '../../../utils/map-pins'
 import { directusServiceRequest } from '../../../utils/directus'
 import { requireCapability } from '../../../utils/authorization'
+import { isWorldOwnerOrGM } from '../../../utils/record-visibility'
 import { broadcastMapVisibilityChanged } from '../../../utils/map-realtime-bridge'
 import type { MapPinArtworkAdjustment } from '../../../../app/lib/eldra/map-pin-styles'
 
@@ -61,6 +62,16 @@ export default defineEventHandler(async (event) => {
   }
   requireCapability(principal, 'world.map.edit', { kind: 'world', worldId })
 
+  // The linked-reveal setting controls what a later GM Reveal discloses, so only
+  // an Owner/GM may change it (a Worldbuilder editing the pin may not).
+  let revealLinkedChange: boolean | undefined
+  if (body.revealLinkedContent !== undefined) {
+    if (!isWorldOwnerOrGM(principal, worldId)) {
+      throw createError({ statusCode: 403, statusMessage: 'Only the World Owner or GM can change what a pin reveals' })
+    }
+    revealLinkedChange = body.revealLinkedContent === true
+  }
+
   // READ-VISIBILITY POLICY pass, Round F follow-up correction -- see
   // index.post.ts's own identical comment.
   const updated = await updatePin(pinId, {
@@ -76,6 +87,7 @@ export default defineEventHandler(async (event) => {
     image: normalizeString(body.image),
     inheritFromEntity: body.inheritFromEntity !== undefined ? body.inheritFromEntity === true : undefined,
     artworkAdjustment: normalizeArtworkAdjustmentInput(body.artworkAdjustment),
+    revealLinkedContent: revealLinkedChange,
   }, principal, worldId)
 
   // Universal Move tool -- this route had no realtime broadcast at all

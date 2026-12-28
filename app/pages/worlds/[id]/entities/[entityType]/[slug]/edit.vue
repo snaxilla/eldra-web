@@ -97,6 +97,8 @@ function onDirtyChange(dirty: boolean) {
   isDirty.value = dirty
 }
 
+useWorkInProgressGuard(() => isDirty.value)
+
 function confirmDiscardIfDirty(): boolean {
   if (!isDirty.value) return true
   return window.confirm('Discard unsaved changes?')

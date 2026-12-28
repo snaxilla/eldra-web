@@ -3,6 +3,7 @@
 // here (see that component's own header for why the World layout, not any
 // individual page, is its home).
 import WorldDiceOverlay from '~/components/world/WorldDiceOverlay.vue'
+import WorldActivationHost from '~/components/world/WorldActivationHost.vue'
 import { isCharacterSheetSurface, resolveWorldWorkspacePageKey } from '~/lib/eldra/world-workspace-page-key'
 import { worldDataCacheKey } from '~/lib/eldra/world-cache-keys'
 import { canOfferShowBackground, shouldRestoreOnEscape } from '~/lib/eldra/world-show-background'
@@ -614,5 +615,7 @@ watch(showBackgroundActive, (active) => {
     </div>
 
     <WorldDiceOverlay />
+    <!-- GM-directed "Bring Players to Map": reaches the viewer on any page of this World. -->
+    <WorldActivationHost v-if="worldId" :key="worldId" :world-id="worldId" />
   </div>
 </template>

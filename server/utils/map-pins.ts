@@ -69,6 +69,11 @@ type ResolvedPinRecord = {
   // returned in that case -- only the fact that the link is not available,
   // so the UI can say so instead of silently doing nothing.
   linkedMapRestricted: boolean
+  // "Reveal linked map and article with this pin." Stored `true` = on; NULL
+  // (every pin created before this setting existed) reads as off, so an
+  // existing pin never acquires new disclosure behavior until a GM turns it
+  // on. Reported to Owner/GM only.
+  revealLinkedContent: boolean
 }
 
 function baseUrl() {
@@ -332,6 +337,7 @@ async function resolvePin(item: any, principal: Principal | null, pinWorldId: st
     loadLinkedMapPreview(linkedMapId, principal, pinWorldId),
   ])
   const linkedMap = linkedMapResult.preview
+  const manager = principal && pinWorldId ? isWorldOwnerOrGM(principal, pinWorldId) : false
 
   const pinTitle = item?.title ? String(item.title) : ''
   const pinSummary = item?.summary ? String(item.summary) : null
@@ -375,6 +381,7 @@ async function resolvePin(item: any, principal: Principal | null, pinWorldId: st
     hasLinkedEntity: !!entity,
     hasLinkedMap: !!linkedMap,
     linkedMapRestricted: linkedMapResult.restricted,
+    revealLinkedContent: manager && item?.reveal_linked_content === true,
   }
 }
 
@@ -413,6 +420,10 @@ export async function listPinsForMap(
   params.append('fields[]', 'visibility')
   params.append('fields[]', 'visibility_account_ids')
   params.append('fields[]', 'artwork_adjustment')
+  // Tolerant of a not-yet-provisioned `reveal_linked_content` column (the app may
+  // be deployed before the additive schema script is run): `*` returns whichever
+  // columns exist, where naming a missing one would fail the whole list.
+  params.append('fields[]', '*')
   params.set('sort', 'sort')
   params.set('limit', '500')
 
@@ -479,6 +490,8 @@ export async function createPin(data: {
   image?: string | null
   inheritFromEntity?: boolean
   artworkAdjustment?: MapPinArtworkAdjustment | null
+  // New pins default to "reveal linked map and article with this pin".
+  revealLinkedContent?: boolean
 }, principal: Principal, worldId: string | null = null) {
   const linkEntityId = data.entityId || null
 
@@ -493,9 +506,7 @@ export async function createPin(data: {
     await assertEntityLinkReadable(linkEntityId, principal)
   }
 
-  const json = await dxFetch('/items/map_pins', {
-    method: 'POST',
-    body: JSON.stringify({
+  const createBody: Record<string, unknown> = {
       map_id: data.mapId,
       title: data.title,
       x: data.x,
@@ -511,8 +522,20 @@ export async function createPin(data: {
       // Validated (finite, bounded) before persistence -- never a
       // caller-supplied NaN/Infinity/out-of-range value reaches Directus.
       artwork_adjustment: data.artworkAdjustment ? normalizeArtworkAdjustment(data.artworkAdjustment) : null,
-    })
-  })
+      reveal_linked_content: data.revealLinkedContent ?? true,
+  }
+
+  let json: Awaited<ReturnType<typeof dxFetch>>
+  try {
+    json = await dxFetch('/items/map_pins', { method: 'POST', body: JSON.stringify(createBody) })
+  } catch (error) {
+    // The additive `reveal_linked_content` column may not be provisioned yet
+    // (the app can deploy before the schema script runs). Creating a pin must
+    // keep working; the setting simply does not exist until it is provisioned.
+    if (!/reveal_linked_content/i.test(String((error as Error)?.message || ''))) throw error
+    Reflect.deleteProperty(createBody, 'reveal_linked_content')
+    json = await dxFetch('/items/map_pins', { method: 'POST', body: JSON.stringify(createBody) })
+  }
 
   return await resolvePin(json?.data, principal, worldId)
 }
@@ -530,6 +553,7 @@ export async function updatePin(pinId: string, data: Partial<{
   image: string | null
   inheritFromEntity: boolean
   artworkAdjustment: MapPinArtworkAdjustment | null
+  revealLinkedContent: boolean
 }>, principal: Principal, worldId: string | null = null) {
   const body: any = {}
 
@@ -541,6 +565,7 @@ export async function updatePin(pinId: string, data: Partial<{
   if (data.icon !== undefined) body.icon = data.icon
   if (data.entityId !== undefined) body.entity_id = data.entityId
   if (data.linkedMapId !== undefined) body.linked_map_id = data.linkedMapId
+  if (data.revealLinkedContent !== undefined) body.reveal_linked_content = data.revealLinkedContent
   if (data.linkedMapId && worldId) await assertLinkedMapInWorld(String(data.linkedMapId), worldId)
   if (data.summary !== undefined) body.summary = data.summary
   if (data.image !== undefined) body.image = data.image

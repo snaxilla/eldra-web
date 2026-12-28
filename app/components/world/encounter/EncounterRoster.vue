@@ -367,6 +367,12 @@ function openRow(row: EncounterCombatantView) {
       </p>
 
       <!-- Show to players ----------------------------------------------------- -->
+      <div v-if="manage && view.published" class="border-t border-eldra-accent/24 pt-2">
+        <button type="button" class="min-h-9 rounded-none border border-eldra-accent/24 px-3" data-testid="encounter-bring-players" @click="t.requestBring()">
+          Bring Players to Map…
+        </button>
+      </div>
+
       <details v-if="manage" class="border-t border-eldra-accent/24 pt-2" data-testid="encounter-publish">
         <summary class="cursor-pointer text-eldra-text-muted">
           {{ view.published ? 'Shown to players' : 'Show to players' }}

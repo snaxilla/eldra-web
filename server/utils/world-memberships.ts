@@ -39,6 +39,7 @@
 // createError is imported explicitly (rather than relied on as a Nitro
 // auto-import) for the same reason server/utils/authorization.ts does --
 // this module is meant to be unit-tested directly under plain Vitest.
+import { uncachedReadClause } from './uncached-read'
 import { createError } from 'h3'
 import { directusServiceRequest } from './directus'
 import { formatAccountDisplayName } from './accounts'
@@ -87,7 +88,11 @@ export async function membershipExists(worldId: string | number, accountId: stri
     method: 'GET',
     query: {
       filter: {
-        _and: [{ world_id: { _eq: Number(worldId) } }, { account_id: { _eq: accountId } }]
+        _and: [
+          { world_id: { _eq: Number(worldId) } },
+          { account_id: { _eq: accountId } },
+          uncachedReadClause('role')
+        ]
       },
       limit: 1,
       fields: 'id'
@@ -172,7 +177,7 @@ export async function listMembershipsForAccount(
   const res = await directusServiceRequest('/items/world_memberships', {
     method: 'GET',
     query: {
-      filter: { account_id: { _in: keys } },
+      filter: { _and: [{ account_id: { _in: keys } }, uncachedReadClause('role')] },
       limit: -1,
       fields: MEMBERSHIP_FIELDS
     },

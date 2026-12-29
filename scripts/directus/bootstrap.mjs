@@ -28,6 +28,7 @@ const SCRIPTS = [
   'create-eldra-accounts-schema.mjs',
   'create-eldra-sessions-schema.mjs',
   'create-world-invitations-schema.mjs',
+  'create-world-invite-links-schema.mjs',
   'create-character-ownership-schema.mjs',
   'create-media-world-scope-schema.mjs',
   'create-media-folders-schema.mjs',

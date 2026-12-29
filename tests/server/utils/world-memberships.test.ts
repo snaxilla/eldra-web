@@ -84,7 +84,7 @@ describe('createOwnerMembership', () => {
     const getCall = directusServiceRequestMock.mock.calls.find(([, options]) => options.method === 'GET')
     expect(getCall?.[0]).toBe('/items/world_memberships')
     expect(getCall?.[1].query.filter).toEqual({
-      _and: [{ world_id: { _eq: 5 } }, { account_id: { _eq: 'account-1' } }]
+      _and: [{ world_id: { _eq: 5 } }, { account_id: { _eq: 'account-1' } }, { role: { _neq: expect.stringMatching(/^uncached:/) } }]
     })
   })
 
@@ -124,7 +124,7 @@ describe('listMembershipsForAccount', () => {
     await listMembershipsForAccount(['account-7'])
 
     const [, options] = directusServiceRequestMock.mock.calls[0]
-    expect(options.query.filter).toEqual({ account_id: { _in: ['account-7'] } })
+    expect(options.query.filter).toEqual({ _and: [{ account_id: { _in: ['account-7'] } }, { role: { _neq: expect.stringMatching(/^uncached:/) } }] })
   })
 
   // Phase 1: membership rows written before Eldra Accounts existed are
@@ -144,7 +144,7 @@ describe('listMembershipsForAccount', () => {
 
     const [, options] = directusServiceRequestMock.mock.calls[0]
     expect(options.query.filter).toEqual({
-      account_id: { _in: ['eldra-account-1', 'directus-user-uuid'] }
+      _and: [{ account_id: { _in: ['eldra-account-1', 'directus-user-uuid'] } }, { role: { _neq: expect.stringMatching(/^uncached:/) } }]
     })
     expect(memberships.map((m) => m.worldId).sort()).toEqual(['4', '9'])
   })
@@ -155,7 +155,7 @@ describe('listMembershipsForAccount', () => {
     await listMembershipsForAccount(['account-7', '', '   '])
 
     const [, options] = directusServiceRequestMock.mock.calls[0]
-    expect(options.query.filter).toEqual({ account_id: { _in: ['account-7'] } })
+    expect(options.query.filter).toEqual({ _and: [{ account_id: { _in: ['account-7'] } }, { role: { _neq: expect.stringMatching(/^uncached:/) } }] })
   })
 
   it('never queries at all when there are no usable keys -- fails closed with no memberships', async () => {

@@ -20,6 +20,24 @@
 //   GRANT USAGE ON SCHEMA public TO eldra_invitations_writer;
 //   GRANT SELECT, UPDATE ON world_invitations TO eldra_invitations_writer;
 //   GRANT SELECT, INSERT ON world_memberships TO eldra_invitations_writer;
+//   -- Invite links (link / QR joining), world-invite-link-atomic.ts:
+//   GRANT SELECT, UPDATE ON world_invite_links TO eldra_invitations_writer;
+//   GRANT SELECT, INSERT ON world_invite_link_acceptances TO eldra_invitations_writer;
+//   GRANT SELECT, INSERT ON campaign_memberships TO eldra_invitations_writer;
+//   GRANT SELECT ON campaigns, parties, eldra_accounts TO eldra_invitations_writer;
+//
+// INVITE-LINK GRANTS, AND WHY. Acceptance must grant World membership,
+// optional Campaign membership and its own acceptance bookkeeping in ONE
+// transaction, so this role needs to write those rows directly. It gets
+// INSERT only on campaign_memberships (never UPDATE/DELETE: it can add a
+// roster row, never alter or remove one -- the ordinary Campaign roster
+// services keep owning every other write), and read-only access to
+// campaigns/parties/eldra_accounts so the transaction can re-validate, at
+// acceptance time, the same rules addCampaignMember applies (Campaign in
+// this World and not archived, Party in that Campaign and not archived,
+// Account active). world_invite_links gets UPDATE (accepted_count only, by
+// code); links are created and revoked through Directus's REST API like
+// world_invitations rows.
 //
 // No DELETE, no INSERT on world_invitations (every row there is created
 // through Directus's own REST API by server/utils/world-invitations.ts's
@@ -80,12 +98,25 @@ const ADMIN_DATABASE_URL =
 const args = process.argv.slice(2)
 const confirmed = args.includes('--confirm')
 
+// Invite-link grants. Idempotent. Each target table must already exist
+// (create-world-invite-links-schema.mjs, create-campaigns-schema.mjs) --
+// run bootstrap.mjs first, then this script.
+const INVITE_LINK_GRANTS = [
+  `GRANT SELECT, UPDATE ON world_invite_links TO ${ROLE_NAME}`,
+  `GRANT SELECT, INSERT ON world_invite_link_acceptances TO ${ROLE_NAME}`,
+  `GRANT SELECT, INSERT ON campaign_memberships TO ${ROLE_NAME}`,
+  `GRANT SELECT ON campaigns TO ${ROLE_NAME}`,
+  `GRANT SELECT ON parties TO ${ROLE_NAME}`,
+  `GRANT SELECT ON eldra_accounts TO ${ROLE_NAME}`
+]
+
 const DRY_RUN_STATEMENTS = [
   `CREATE ROLE ${ROLE_NAME} LOGIN PASSWORD '<taken from ${DEFAULT_PASSWORD_ENV}, only if the role does not already exist>';`,
   `GRANT CONNECT ON DATABASE <database> TO ${ROLE_NAME};`,
   `GRANT USAGE ON SCHEMA public TO ${ROLE_NAME};`,
   `GRANT SELECT, UPDATE ON world_invitations TO ${ROLE_NAME};`,
-  `GRANT SELECT, INSERT ON world_memberships TO ${ROLE_NAME};`
+  `GRANT SELECT, INSERT ON world_memberships TO ${ROLE_NAME};`,
+  ...INVITE_LINK_GRANTS.map((grant) => `${grant};`)
 ]
 
 console.log(`Provisioning: least-privilege role '${ROLE_NAME}' for world-invitation-atomic.ts`)
@@ -141,6 +172,7 @@ try {
   await client.query(`GRANT USAGE ON SCHEMA public TO ${ROLE_NAME}`)
   await client.query(`GRANT SELECT, UPDATE ON world_invitations TO ${ROLE_NAME}`)
   await client.query(`GRANT SELECT, INSERT ON world_memberships TO ${ROLE_NAME}`)
+  for (const grant of INVITE_LINK_GRANTS) await client.query(grant)
 
   console.log('Grants applied (idempotent -- safe to re-run).')
   console.log('')

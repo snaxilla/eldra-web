@@ -6,6 +6,8 @@
 // token and an already-accepted token are all ordinary, distinguishable
 // outcomes, not errors. Player Onboarding Pass 2 (Email Invite Flow).
 import { createError, defineEventHandler, getRouterParam } from 'h3'
+import { resolveAuthenticatedAccount } from '../../utils/authorization'
+import { getInviteLinkPreview } from '../../utils/world-invite-links'
 import { getInvitationPreview, isInvitationsEnabled } from '../../utils/world-invitations'
 
 export default defineEventHandler(async (event) => {
@@ -18,5 +20,14 @@ export default defineEventHandler(async (event) => {
     return { valid: false, reason: 'not-found' }
   }
 
-  return await getInvitationPreview(token)
+  const emailPreview = await getInvitationPreview(token)
+  if (emailPreview.valid || emailPreview.reason !== 'not-found') {
+    return emailPreview
+  }
+
+  // Not an email invitation: it may be a shareable invite link (link / QR
+  // joining). Read-only, like everything on this route. The viewer's session
+  // (if any) is only used to tell them "you already joined".
+  const viewer = await resolveAuthenticatedAccount(event).catch(() => null)
+  return (await getInviteLinkPreview(token, viewer?.id ?? null)) ?? emailPreview
 })

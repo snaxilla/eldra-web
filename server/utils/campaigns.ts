@@ -18,6 +18,7 @@
 // membership, etc. -- the same split character-ownership.ts and
 // world-memberships.ts already draw between "who may call this" (the
 // route) and "is this request internally consistent" (the util).
+import { uncachedReadClause } from './uncached-read'
 import { createError } from 'h3'
 import { directusServiceRequest } from './directus'
 import { absentOrThrow, asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
@@ -146,7 +147,8 @@ export async function listActiveCampaignMembershipsForAccount(
         _and: [
           { world_id: { _eq: Number(worldId) } },
           { account_id: { _eq: accountId } },
-          { status: { _eq: 'active' } }
+          { status: { _eq: 'active' } },
+          uncachedReadClause('status')
         ]
       },
       limit: -1,
@@ -182,7 +184,8 @@ export async function getActiveCampaignMembership(
         _and: [
           { campaign_id: { _eq: campaignId } },
           { account_id: { _eq: accountId } },
-          { status: { _eq: 'active' } }
+          { status: { _eq: 'active' } },
+          uncachedReadClause('status')
         ]
       },
       limit: 1,

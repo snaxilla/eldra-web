@@ -45,17 +45,17 @@ const INVITATION_FIELDS =
 
 // 7 days -- matches eldra-sessions.ts's own refresh-cookie lifetime.
 const INVITATION_TTL_SECONDS = 60 * 60 * 24 * 7
-const MIN_PASSWORD_LENGTH = 8
+export const MIN_PASSWORD_LENGTH = 8
 
 export function isInvitationsEnabled(): boolean {
   return process.env.INVITATIONS_ENABLED === 'true'
 }
 
-function hashToken(rawToken: string): string {
+export function hashToken(rawToken: string): string {
   return createHash('sha256').update(rawToken).digest('hex')
 }
 
-function generateRawToken(): string {
+export function generateRawToken(): string {
   return randomBytes(32).toString('base64url')
 }
 
@@ -63,7 +63,7 @@ export function normalizeInvitationEmail(raw: string): string {
   return String(raw ?? '').trim().toLowerCase()
 }
 
-function isValidEmail(email: string): boolean {
+export function isValidEmail(email: string): boolean {
   // Deliberately permissive -- the real validation that matters is
   // Directus's own /users email-format check at account-creation time
   // (players.ts's own header documents this same division). This is only
@@ -221,7 +221,7 @@ export type CreateInvitationResult = {
 // `useRuntimeConfig` as a bare Nitro auto-import global, matching
 // server/utils/directus.ts's own convention -- see mailer.ts's
 // readSmtpEnv for the identical reasoning.
-function buildAcceptUrl(rawToken: string): string {
+export function buildAcceptUrl(rawToken: string): string {
   const config: any = useRuntimeConfig()
   const base = String(process.env.APP_BASE_URL || config?.public?.appBaseUrl || '').replace(/\/$/, '')
   return `${base}/invitations/${rawToken}`

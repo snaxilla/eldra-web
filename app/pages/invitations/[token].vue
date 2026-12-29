@@ -10,6 +10,8 @@
 // read). Submitting the form is the only thing that calls the
 // state-changing accept endpoint.
 import { useAuth } from '~/composables/useAuth'
+import InviteLinkJoin from '~/components/invitations/InviteLinkJoin.vue'
+import type { InviteLinkPreview } from '~/composables/useInviteLinkJoin'
 
 definePageMeta({
   layout: false
@@ -29,7 +31,16 @@ if (!state.value.ready) {
   await fetchMe()
 }
 
-const { data: preview, pending: previewPending, error: previewError } = await useFetch<Preview>(`/api/invitations/${token.value}`)
+const { data: rawPreview, pending: previewPending, error: previewError, refresh: refreshPreview } = await useFetch<Preview | InviteLinkPreview>(`/api/invitations/${token.value}`)
+
+// A shareable invite link (link / QR joining) shares this URL space with
+// email invitations; its preview carries `kind: 'link'`. Email previews
+// never do, so the email flow below is unchanged.
+const linkPreview = computed(() => {
+  const value = rawPreview.value as InviteLinkPreview | null
+  return value && value.kind === 'link' ? value : null
+})
+const preview = computed(() => (linkPreview.value ? null : (rawPreview.value as Preview | null)))
 
 const displayName = ref('')
 const password = ref('')
@@ -124,6 +135,13 @@ async function submit() {
         >
           This invitation link could not be checked. Please try again later.
         </div>
+
+        <InviteLinkJoin
+          v-else-if="linkPreview"
+          :token="token"
+          :preview="linkPreview"
+          @refresh="refreshPreview"
+        />
 
         <!-- Already signed in -- a hard block, never an offer to create a
              second account. Checked ahead of the preview result on

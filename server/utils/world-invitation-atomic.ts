@@ -746,3 +746,12 @@ export async function __closePoolForTesting(): Promise<void> {
     pool = null
   }
 }
+
+// Shared with world-invite-link-atomic.ts so invite links use this module's
+// pool, env var and test seam instead of a second connection path. Named
+// uniquely on purpose: Nitro auto-imports every server/utils export by name,
+// and the generic names (getPool, ConfigurationError, PersistenceFailure,
+// withPersistenceFailureHandling) already collide with recovery-pool.ts.
+export const getInvitationsPool = getPool
+export const withInvitationsPersistenceFailureHandling = withPersistenceFailureHandling
+export type InvitationsPersistenceFailure = PersistenceFailure

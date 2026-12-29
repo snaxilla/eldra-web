@@ -3,6 +3,7 @@
 // pre-existing, unrelated violation on all 49 of them -- not fixed here).
 // These imports stay ahead of it instead of adding to that count.
 import AdminContentStudioPanel from '~/components/admin/studio/AdminContentStudioPanel.vue'
+import AdminInviteLinksPanel from '~/components/admin/members/AdminInviteLinksPanel.vue'
 import AdminWorldPropertiesPanel from '~/components/admin/AdminWorldPropertiesPanel.vue'
 import AdminMapPinSettingsPanel from '~/components/admin/AdminMapPinSettingsPanel.vue'
 import {
@@ -877,6 +878,10 @@ async function refreshAdmin() {
       <template v-else-if="activePanel === 'accounts'">
         <AdminMembersPanel :world-id="worldId" />
         <AdminInvitationsPanel :world-id="worldId" />
+        <AdminInviteLinksPanel
+          :world-id="worldId"
+          class="mt-6"
+        />
       </template>
 
       <section

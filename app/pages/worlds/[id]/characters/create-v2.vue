@@ -114,6 +114,7 @@
 // is proficient, and nothing computes a bonus from it: that is the bridge's
 // and the evaluator's work, on the next read of the character.
 
+import { safeRedirectTarget } from '~/utils/safeRedirect'
 import ContentPresentationPanel from '~/components/characters/ContentPresentationPanel.vue'
 import CharacterAbilityScoresPanel from '~/components/characters/CharacterAbilityScoresPanel.vue'
 import CharacterAbilityScoreEditor from '~/components/characters/builder/CharacterAbilityScoreEditor.vue'
@@ -178,6 +179,13 @@ definePageMeta({
 
 const route = useRoute()
 const worldId = computed(() => String(route.params.id || ''))
+// Invite-link onboarding hands the Player here and wants them back at the
+// invitation afterwards (to place the new character). Same-site paths only,
+// and only the invitation page is a valid return target.
+const inviteReturnPath = computed(() => {
+  const target = safeRedirectTarget(route.query.returnTo)
+  return target && target.startsWith('/invitations/') ? target : null
+})
 
 type WorldCatalogue = {
   worldId: string
@@ -641,7 +649,9 @@ async function createCharacter() {
       { method: 'POST', body: payload }
     )
 
-    if (created?.id) {
+    if (inviteReturnPath.value) {
+      await navigateTo(inviteReturnPath.value)
+    } else if (created?.id) {
       await navigateTo(`/worlds/${worldId.value}/characters/${created.id}/sheet`)
     } else {
       await navigateTo(`/worlds/${worldId.value}/characters`)

@@ -4,6 +4,10 @@
 // the same exception precedent established elsewhere this session for
 // new imports.
 import { useBringPlayers } from '~/composables/useBringPlayers'
+import MapToolRibbon, { type MapRibbonControl } from '~/components/world/map/MapToolRibbon.vue'
+import MapMyCharacterPicker, { type MyCharacterOption } from '~/components/world/map/MapMyCharacterPicker.vue'
+import { ribbonControls, splitRibbonForNarrow, toolPanelTransition, type MapRibbonControlId, type MapRibbonFacts, type MapToolPanel } from '~/lib/eldra/map-tool-panels'
+import { OWNABLE_CHARACTER_ENTITY_TYPES, isOwnableCharacterEntityType } from '~/lib/characters/ownable-entity-types'
 import { useWorkInProgressGuard } from '~/composables/useWorkInProgressGuard'
 import MapBringPlayersPanel from '~/components/world/map/MapBringPlayersPanel.vue'
 import FloatingWindowHost from '~/components/world/FloatingWindowHost.vue'
@@ -2214,27 +2218,6 @@ function onMapContextMenu(payload: {
   }
 }
 
-// The visible Actions button: the same empty-map menu, at the centre of the
-// part of the map that is not covered by panels.
-function openActionsAt(clientX: number, clientY: number) {
-  const centre = mapRenderer.value?.workspaceCenter()
-  if (!centre) return
-  openContextMenu({ kind: 'map', x: centre.x, y: centre.y }, clientX, clientY, { title: 'Map · centre of view', chooseSpot: true })
-}
-
-function openActionsButton(event: MouseEvent) {
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  openActionsAt(rect.left, rect.bottom + 4)
-}
-
-// Build's Add…: the same creation actions as a right-click on the map, but with
-// no coordinate -- picking one activates its placement tool and the viewer
-// chooses the spot (never the toolbar position or the centre of the view).
-function openAddMenu(event: MouseEvent | KeyboardEvent) {
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  openContextMenu({ kind: 'map', x: 0, y: 0 }, rect.left, rect.bottom + 4, { title: 'Add', invocation: 'toolbar' })
-}
-
 function onRailMenu(payload: { entityId: string; clientX: number; clientY: number }) {
   const member = mapTokens.rail.value.members.find((item) => item.entityId === payload.entityId)
   if (!member) return
@@ -2476,7 +2459,7 @@ const menuFacts = computed<MapMenuFacts>(() => {
   const menu = contextMenu.value
   const facts: MapMenuFacts = {
     mode: mode.value,
-    isManager: rail.isManager,
+    isManager: isWorldManager.value,
     placeableCharacters: rail.members.filter((member) => member.canPlace).length,
     needsPartyChoice: rail.contexts.length > 1 && !rail.selectedKey,
     locatableCharacters: menuLocatableMembers.value.length,
@@ -2622,15 +2605,23 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
 
   switch (id) {
     case 'add-combatant':
-      if (!point) return
+      // The token picker is the Add tool panel. From a right-click it places at
+      // the clicked point; from the ribbon the viewer picks the spot afterwards.
+      claimToolPanel('add', { toggle: false })
       placing.value = null
       combatantAnchor.value = point
       showAddToken.value = true
       return
     case 'place-character': {
       const member = mapTokens.rail.value.members.find((item) => item.entityId === itemId && item.canPlace)
-      if (!point || !member) return menuNotice('That character can no longer be placed.')
-      void placeToken({ sourceType: 'character', sourceRef: member.entityId, name: member.name }, point)
+      if (!member) return menuNotice('That character can no longer be placed.')
+      if (point) {
+        void placeToken({ sourceType: 'character', sourceRef: member.entityId, name: member.name }, point)
+        return
+      }
+      // Ribbon Add…: choose the spot with the existing placement tool.
+      placing.value = { sourceType: 'character', sourceRef: member.entityId, name: member.name }
+      if (window.matchMedia('(max-width: 767px)').matches) clearTokenSelection()
       return
     }
     case 'locate-player':
@@ -2638,12 +2629,15 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
       void locateCharacter(id === 'locate' && 'id' in target ? target.id : itemId)
       return
     case 'measure':
-      measure.openTool(point)
+      guardToolSwitch({ tool: 'select', endsAreaFlow: true }, () => {
+        claimToolPanel('measure', { toggle: false })
+        measure.openTool(point)
+      })
       return
     case 'add-quick-overlay': {
       const shape = itemId === 'circle' || itemId === 'rectangle' ? itemId : null
       if (!shape) return
-      startQuickOverlay(shape, menu.chooseSpot ? null : point)
+      guardToolSwitch({ tool: 'select', endsAreaFlow: true, endsMeasure: true }, () => startQuickOverlay(shape, menu.chooseSpot ? null : point))
       return
     }
     case 'edit-area':
@@ -2671,7 +2665,7 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
     case 'add-label':
     case 'add-overlay':
     case 'road':
-      startCreation(id, point, menu.snap)
+      guardToolSwitch({ tool: planCreation(id, point).tool, endsAreaFlow: true, endsMeasure: true }, () => startCreation(id, point, menu.snap))
       return
     case 'inspect':
       if (target.kind === 'token') selectToken(target.id)
@@ -2920,12 +2914,249 @@ const createEntitySuccess = ref('')
 const editingPin = ref<any | null>(null)
 
 const showLayerPanel = ref(false)
-// Layers and Actions are manager tools. A Player's map controls are Measure and the
-// Party rail; the rest of what a Player can do from the map (Place Character, Locate,
-// Quick Overlays, Encounter) stays in the right-click menu, reachable by the Menu
-// key / Shift+F10 on the focused map and by touch long-press. This only hides
-// controls -- the endpoints still decide what anyone may do.
-const showManagerMapTools = computed(() => canManageMaps.value || mapTokens.rail.value.isManager)
+
+// ---- Map tool ribbon and the one-tool-panel rule -----------------------------
+// Which controls a viewer gets comes from lib/eldra/map-tool-panels.ts, decided by
+// the World's own capabilities -- never platform-admin status, and never by
+// whether the Party roster happened to load (a failed roster read used to demote
+// the GM to Player controls). This only shows and hides controls; the endpoints
+// still decide what anyone may do.
+//
+// Owner/GM = `world.character.edit_any`, the same capability the server's
+// isWorldOwnerOrGM checks.
+const isWorldManager = computed(() => canManageVisibility.value || mapTokens.rail.value.isManager)
+const ribbonFacts = computed<MapRibbonFacts>(() => ({ mode: mode.value, isManager: isWorldManager.value, canAuthor: canManageMaps.value }))
+const ribbonIds = computed(() => ribbonControls(ribbonFacts.value))
+const ribbonSplit = computed(() => splitRibbonForNarrow(ribbonIds.value, ribbonFacts.value))
+const toolsMenuOpen = ref(false)
+const myCharacterAnchor = ref<{ x: number; y: number } | null>(null)
+
+// The tool panels open right now, read from the state each tool already owns
+// (no parallel flags). Normally zero or one.
+function openToolPanels(): MapToolPanel[] {
+  const open: MapToolPanel[] = []
+  const invocation = contextMenu.value?.invocation
+  if (showLayerPanel.value) open.push('layers')
+  if (measure.open) open.push('measure')
+  if (invocation === 'toolbar' || invocation === 'area' || showAddToken.value) open.push('add')
+  if (invocation === 'session') open.push('session')
+  if (myCharacterAnchor.value) open.push('my-character')
+  if (toolsMenuOpen.value) open.push('tools')
+  return open
+}
+
+// Closing a panel also ends whatever it owned: Measure releases the map's clicks
+// (closeTool), the token picker drops a pending enemy placement (closeAddToken).
+function closeToolPanel(panel: MapToolPanel) {
+  const invocation = contextMenu.value?.invocation
+  switch (panel) {
+    case 'layers': showLayerPanel.value = false; return
+    case 'measure': if (measure.open) measure.closeTool(); return
+    case 'add':
+      if (invocation === 'toolbar' || invocation === 'area') closeContextMenu()
+      if (showAddToken.value) closeAddToken()
+      return
+    case 'session': if (invocation === 'session') closeContextMenu(); return
+    case 'my-character': myCharacterAnchor.value = null; return
+    case 'tools': toolsMenuOpen.value = false
+  }
+}
+
+// Every way of opening a tool panel comes through here. With `toggle` (a ribbon
+// button) asking for the panel that is already open closes it and returns false.
+function claimToolPanel(panel: MapToolPanel, options: { toggle?: boolean } = {}): boolean {
+  const open = openToolPanels()
+  const toggle = options.toggle !== false
+  const plan = toggle ? toolPanelTransition(open, panel) : { close: open.filter((item) => item !== panel), open: panel }
+  for (const item of plan.close) closeToolPanel(item)
+  return plan.open === panel
+}
+
+// ---- Unsaved work on a tool switch --------------------------------------------
+// Switching tools discards an in-progress authoring draft (setActiveBuildTool and
+// cancelAreaFlow already do that, by design, so nothing is orphaned). When there
+// is real unsaved work, the switch asks first; Cancel leaves the tool, the draft
+// and the open UI exactly as they were. Harmless panel switches never ask.
+const switchPrompt = ref<{ message: string; proceed: () => void } | null>(null)
+
+function draftAtRisk(next: { tool?: BuildTool; endsAreaFlow?: boolean; endsMeasure?: boolean }): string {
+  const tool = activeBuildTool.value
+  if (mode.value === 'build' && next.tool && next.tool !== tool) {
+    if (tool === 'road' && roadDraftVertices.value.length > 0) return 'your unsaved road'
+    if (tool === 'pin' && showPinEditor.value && !editingPin.value?.id && (String(editingPin.value?.title || '').trim() || editingPin.value?.entityId)) return 'your new pin'
+    if (tool === 'text' && isNewLabelDraft.value && String(editingLabelDraft.value?.text || '').trim()) return 'your new label'
+    if (tool === 'image-overlay' && showImageOverlayEditor.value && !editingImageOverlay.value?.objectId && editingImageOverlay.value?.imageFileId) return 'your new image overlay'
+  }
+  if (next.endsAreaFlow && areaEditor.value) return areaEditor.value.mode === 'edit' ? 'your area effect changes' : 'your new area effect'
+  if (next.endsMeasure && measure.open && (measure.calibration.phase === 'picking-b' || measure.calibration.phase === 'entering')) return 'the map scale you are setting'
+  return ''
+}
+
+function guardToolSwitch(next: { tool?: BuildTool; endsAreaFlow?: boolean; endsMeasure?: boolean }, proceed: () => void) {
+  const risk = draftAtRisk(next)
+  if (!risk) return proceed()
+  switchPrompt.value = { message: `Discard ${risk}?`, proceed }
+}
+
+function confirmSwitch() {
+  const prompt = switchPrompt.value
+  switchPrompt.value = null
+  prompt?.proceed()
+}
+
+function cancelSwitch() {
+  switchPrompt.value = null
+}
+
+// The safe choice has focus, so Enter/Escape never discard by accident.
+watch(switchPrompt, async (prompt) => {
+  if (!prompt || !import.meta.client) return
+  await nextTick()
+  document.querySelector<HTMLElement>('[data-switch-keep]')?.focus()
+})
+
+// ---- My Character --------------------------------------------------------------
+// The viewer's OWN characters in this World: the World's existing character list
+// (which already applies World read access and record visibility), narrowed to
+// ownable character types whose owner is this signed-in account. Being a GM never
+// widens it. Needs no Party, Campaign placement or token; the sheet opens in the
+// floating-window system, keyed by character, so the shortcut, a token and the
+// Party rail all raise the same window.
+const myCharacters = ref<MyCharacterOption[]>([])
+const myCharactersStatus = ref<'loading' | 'ready' | 'error'>('loading')
+let myCharactersRead = 0
+
+async function loadMyCharacters(): Promise<MyCharacterOption[] | null> {
+  const read = ++myCharactersRead
+  myCharactersStatus.value = 'loading'
+  const accountId = encounterAuth.state.value.accountId ? String(encounterAuth.state.value.accountId) : ''
+  try {
+    type CharacterRow = { id: string | number; title?: string; entity_type?: string; entityType?: string; owner_account_id?: string | null; ownerAccountId?: string | null; imageUrl?: string | null; image_url?: string | null }
+    const rows = await $fetch<CharacterRow[]>(`/api/worlds/${worldId.value}/entities`, {
+      query: { summary: 1, type: OWNABLE_CHARACTER_ENTITY_TYPES.join(',') },
+    })
+    if (read !== myCharactersRead) return null
+    const mine = (Array.isArray(rows) ? rows : [])
+      .filter((row) => accountId
+        && isOwnableCharacterEntityType(row?.entity_type ?? row?.entityType)
+        && String(row?.owner_account_id ?? row?.ownerAccountId ?? '') === accountId)
+      .map((row) => ({ id: String(row.id), name: String(row.title || 'Character'), imageUrl: (row.imageUrl || row.image_url || null) as string | null }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+    myCharacters.value = mine
+    myCharactersStatus.value = 'ready'
+    return mine
+  } catch {
+    if (read === myCharactersRead) myCharactersStatus.value = 'error'
+    return null
+  }
+}
+
+async function openMyCharacter(rect: DOMRect) {
+  if (!claimToolPanel('my-character')) return
+  myCharacterAnchor.value = { x: rect.left, y: rect.bottom + 4 }
+  const mine = await loadMyCharacters()
+  // Exactly one: straight to its sheet. Otherwise the picker stays open with the
+  // list, the empty state or the failure.
+  if (mine?.length === 1 && myCharacterAnchor.value) {
+    myCharacterAnchor.value = null
+    openEncounterSheet(mine[0]!.id, mine[0]!.name)
+  }
+}
+
+function chooseMyCharacter(character: MyCharacterOption) {
+  myCharacterAnchor.value = null
+  openEncounterSheet(character.id, character.name)
+}
+
+// ---- Ribbon controls -----------------------------------------------------------
+// The floating-window registry's own shared state (useFloatingWindows).
+const floatingWindows = useState<Array<{ kind: string }>>('eldra-floating-windows', () => [])
+const managerRosterOpen = computed(() => floatingWindows.value.some((entry) => entry.kind === 'encounter-roster'))
+
+const ribbonControlList = computed<MapRibbonControl[]>(() => {
+  const invocation = contextMenu.value?.invocation
+  return ribbonIds.value.map((id): MapRibbonControl => {
+    switch (id) {
+      case 'layers': return { id, label: 'Layers', icon: 'i-lucide-layers-3', pressed: showLayerPanel.value }
+      case 'measure': return { id, label: 'Measure', icon: 'i-lucide-ruler', pressed: measure.open, attrs: { 'data-map-measure-button': '' } }
+      case 'select': return { id, label: 'Select', icon: 'i-lucide-mouse-pointer-2', pressed: activeBuildTool.value === 'select' }
+      case 'move': return { id, label: 'Move', icon: 'i-lucide-move', pressed: activeBuildTool.value === 'move' }
+      case 'add': return { id, label: 'Add…', icon: 'i-lucide-plus', menu: true, expanded: invocation === 'toolbar' || showAddToken.value, attrs: { 'data-map-add-button': '' } }
+      case 'area-effect': return {
+        id,
+        label: 'Area Effect',
+        icon: 'i-lucide-circle-dashed',
+        menu: true,
+        expanded: invocation === 'area',
+        pressed: Boolean(areaPicking.value || areaEditor.value),
+        unavailableReason: areaScale.value ? '' : areaScaleReason.value,
+      }
+      case 'encounter': return { id, label: 'Encounter', icon: 'i-lucide-swords', pressed: isWorldManager.value ? managerRosterOpen.value : turnStripVisible.value }
+      case 'my-character': return { id, label: 'My Character', icon: 'i-lucide-user-round', menu: true, expanded: Boolean(myCharacterAnchor.value) }
+      case 'session': return { id, label: 'Session…', icon: 'i-lucide-radio-tower', menu: true, expanded: invocation === 'session' }
+    }
+  })
+})
+
+function openRibbonMenu(invocation: 'toolbar' | 'session' | 'area', rect: DOMRect) {
+  const title = invocation === 'session' ? 'Session' : invocation === 'area' ? 'Area Effect' : 'Add'
+  openContextMenu({ kind: 'map', x: 0, y: 0 }, rect.left, rect.bottom + 4, { title, invocation })
+}
+
+function onRibbonActivate({ id, rect }: { id: MapRibbonControlId; rect: DOMRect }) {
+  // A right-click menu is not a tool panel, but using the ribbon dismisses it.
+  if (contextMenu.value?.invocation === 'point') closeContextMenu()
+  // Choosing anything (a Tools item included) ends the Tools menu first, so it
+  // never covers what comes next (a panel, or the unsaved-work prompt).
+  closeToolPanel('tools')
+  switch (id) {
+    case 'layers':
+      if (claimToolPanel('layers')) showLayerPanel.value = true
+      return
+    case 'measure':
+      if (measure.open) return void claimToolPanel('measure')
+      // Opening Measure leaves the active Build tool for Select and ends an area
+      // effect being placed (prepareMeasureTool).
+      return guardToolSwitch({ tool: 'select', endsAreaFlow: true }, () => {
+        if (claimToolPanel('measure')) measure.openTool(null)
+      })
+    case 'select':
+    case 'move':
+      return guardToolSwitch({ tool: id, endsMeasure: true }, () => setActiveBuildTool(id))
+    case 'add':
+      if (claimToolPanel('add')) openRibbonMenu('toolbar', rect)
+      return
+    case 'session':
+      if (claimToolPanel('session')) openRibbonMenu('session', rect)
+      return
+    case 'area-effect':
+      if (!areaScale.value) {
+        return menuNotice(areaScaleReason.value)
+      }
+      if (claimToolPanel('add')) openRibbonMenu('area', rect)
+      return
+    case 'my-character':
+      void openMyCharacter(rect)
+      return
+    case 'encounter':
+      // A gameplay window (manager roster) or the Player strip -- not a tool panel,
+      // so open tool panels stay as they are.
+      void openEncounter()
+  }
+}
+
+function toggleToolsMenu() {
+  if (claimToolPanel('tools')) toolsMenuOpen.value = true
+}
+
+// A different signed-in account never sees the previous one's roster or picker.
+watch(() => encounterAuth.state.value.accountId, (next, previous) => {
+  if (next === previous || previous === undefined) return
+  myCharacterAnchor.value = null
+  myCharacters.value = []
+  mapTokens.resetRail()
+  void mapTokens.loadRail()
+})
 
 // ---- Layers panel actions -----------------------------------------------
 async function refreshAfterStackChange() {
@@ -4394,105 +4625,61 @@ watch(pendingSearchSelection, async (selection) => {
       </button>
     </div>
 
+    <!-- The map tool ribbon: Players get Measure / Encounter / My Character / Area
+         Effect; anyone who authors or runs the session gets Layers / Measure /
+         (Select / Move) / Add… / Encounter / Session…, by capability. One tool
+         panel or menu at a time (claimToolPanel). -->
     <div
       v-if="mapImageUrl"
-      class="absolute top-20 z-20 flex max-w-[calc(100vw-var(--eldra-map-inset-left,0px)-2rem)] flex-wrap items-center gap-2 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] transition-[left] duration-200"
-      role="toolbar"
-      aria-label="Map tools"
+      :class="toolsMenuOpen ? 'z-50' : 'z-20'"
+      class="pointer-events-none absolute top-20 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] transition-[left] duration-200 max-md:left-3 max-md:!right-3"
+      :style="{ right: `calc(${rightPanelWidth}px + 1rem)` }"
     >
-      <button
-        v-if="showManagerMapTools"
-        type="button"
-        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="showLayerPanel"
-        @click="showLayerPanel = !showLayerPanel"
-      >
-        <UIcon
-          name="i-lucide-layers-3"
-          class="eldra-map-control-icon h-4 w-4"
-        />
-        <span>Layers</span>
-      </button>
+      <MapToolRibbon
+        :controls="ribbonControlList"
+        :overflow="ribbonSplit.overflow"
+        :tools-open="toolsMenuOpen"
+        @activate="onRibbonActivate"
+        @toggle-tools="toggleToolsMenu"
+      />
+    </div>
 
-      <button
-        v-if="mapImageUrl"
-        type="button"
-        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="measure.open"
-        data-map-measure-button
-        @click="measure.toggleTool"
-      >
-        <UIcon
-          name="i-lucide-ruler"
-          class="eldra-map-control-icon h-4 w-4"
-        />
-        <span>Measure</span>
-      </button>
+    <MapMyCharacterPicker
+      v-if="myCharacterAnchor"
+      :x="myCharacterAnchor.x"
+      :y="myCharacterAnchor.y"
+      :status="myCharactersStatus"
+      :characters="myCharacters"
+      pass-through="[data-map-ribbon]"
+      @choose="chooseMyCharacter"
+      @retry="loadMyCharacters"
+      @close="myCharacterAnchor = null"
+    />
 
+    <div
+      v-if="switchPrompt"
+      class="eldra-ornate-panel eldra-glass-surface absolute top-32 z-[45] flex max-w-[min(28rem,calc(100vw-1.5rem))] flex-wrap items-center gap-3 rounded-none border px-4 py-3 text-sm text-eldra-text-soft left-[calc(var(--eldra-map-inset-left,0px)+1rem)] max-md:left-3"
+      role="alertdialog"
+      aria-label="Unsaved work"
+      data-switch-prompt
+      @keydown.escape.prevent.stop="cancelSwitch"
+    >
+      <span class="flex-1">{{ switchPrompt.message }}</span>
       <button
-        v-if="mode !== 'build' && showManagerMapTools"
         type="button"
-        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        aria-haspopup="menu"
-        :aria-expanded="Boolean(contextMenu)"
-        @click="openActionsButton"
+        class="eldra-button min-h-9 rounded-none px-3 text-xs [@media(pointer:coarse)]:min-h-11"
+        data-switch-keep
+        @click="cancelSwitch"
       >
-        <UIcon
-          name="i-lucide-menu"
-          class="eldra-map-control-icon h-4 w-4"
-        />
-        <span>Actions</span>
+        Keep editing
       </button>
-
       <button
-        v-if="mapTokens.rail.value.isManager"
         type="button"
-        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="showAddToken"
-        @click="showAddToken ? closeAddToken() : (showAddToken = true)"
+        class="min-h-9 rounded-none border border-red-400/40 px-3 text-xs text-red-200 hover:text-red-100 [@media(pointer:coarse)]:min-h-11"
+        data-switch-discard
+        @click="confirmSwitch"
       >
-        <UIcon
-          name="i-lucide-user-plus"
-          class="eldra-map-control-icon h-4 w-4"
-        />
-        <span>Add Token</span>
-      </button>
-
-      <button
-        v-if="mode === 'build'"
-        type="button"
-        class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="activeBuildTool === 'select'"
-        @click="setActiveBuildTool('select')"
-      >
-        Select
-      </button>
-
-      <button
-        v-if="mode === 'build'"
-        type="button"
-        class="eldra-map-control eldra-map-control-touch rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        :aria-pressed="activeBuildTool === 'move'"
-        @click="setActiveBuildTool('move')"
-      >
-        Move
-      </button>
-
-      <button
-        v-if="mode === 'build'"
-        type="button"
-        class="eldra-map-control eldra-map-control-touch inline-flex items-center gap-2 rounded-none px-3 py-2 text-xs font-semibold uppercase tracking-[0.2em]"
-        aria-haspopup="menu"
-        :aria-expanded="contextMenu?.invocation === 'toolbar'"
-        :aria-pressed="isPlacementTool(activeBuildTool)"
-        data-map-add-button
-        @click="openAddMenu"
-      >
-        <UIcon
-          name="i-lucide-plus"
-          class="eldra-map-control-icon h-4 w-4"
-        />
-        <span>Add…</span>
+        Discard and switch
       </button>
     </div>
 
@@ -4507,8 +4694,11 @@ watch(pendingSearchSelection, async (selection) => {
       @close="closeAddToken"
     />
 
+    <!-- The Party rail: whenever there is a Campaign/Party context, and also while
+         the roster is loading or its last read failed -- so an outage or a slow
+         read never looks like "no Party". -->
     <div
-      v-if="mapImageUrl && (mapTokens.rail.value.contexts.length || !showManagerMapTools)"
+      v-if="mapImageUrl && (mapTokens.rail.value.contexts.length || mapTokens.railStatus.value !== 'ready')"
       class="pointer-events-none absolute bottom-24 top-32 z-20 flex flex-col items-end transition-[right] duration-200"
       data-map-occluder
       :class="[rightPanelWidth ? 'max-md:hidden' : '', turnStripVisible ? 'max-md:top-[16rem]' : '']"
@@ -4521,8 +4711,8 @@ watch(pendingSearchSelection, async (selection) => {
         :members="mapTokens.rail.value.members"
         :placed-ids="placedCharacterIds"
         :active-id="inspectedCharacterId"
-        :map-actions="!showManagerMapTools"
-        @map-menu="(point) => openActionsAt(point.clientX, point.clientY)"
+        :status="mapTokens.railStatus.value"
+        @retry="mapTokens.loadRail()"
         @select-context="mapTokens.selectContext"
         @open="openRosterCharacter"
         @drop="onRosterDrop"
@@ -4743,6 +4933,8 @@ watch(pendingSearchSelection, async (selection) => {
       :actions="menuState.actions"
       :pickers="menuPickers"
       :unavailable="menuState.stale ? 'This is no longer available.' : ''"
+      :start-picker="menuState.menu.invocation === 'area' ? 'add-quick-overlay' : undefined"
+      pass-through="[data-map-ribbon]"
       @action="runMenuAction"
       @pick="(payload) => runMenuAction(payload.actionId, payload.itemId)"
       @close="closeContextMenu"

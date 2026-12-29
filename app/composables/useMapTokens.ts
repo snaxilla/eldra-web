@@ -8,6 +8,24 @@ type PartyRail = { isManager: boolean, contexts: PartyContext[], selectedKey: st
 
 const emptyRail = (): PartyRail => ({ isManager: false, contexts: [], selectedKey: '', members: [] })
 
+// 'loading': no answer yet. 'ready': the last read succeeded (an empty list then
+// genuinely means "no Party"). 'error': the last read failed for a reason that is
+// not a refusal (offline, a 5xx such as Directus "under pressure"); the previous
+// roster is kept, so an outage never looks like the Party was removed.
+export type PartyRailStatus = 'loading' | 'ready' | 'error'
+
+function statusOf(error: unknown): number {
+  const e = error as { statusCode?: number, status?: number, response?: { status?: number } }
+  return Number(e?.statusCode ?? e?.status ?? e?.response?.status ?? 0)
+}
+
+// A refusal (signed out, no longer a member, World gone) clears what was shown.
+// Anything else is an outage and keeps it.
+export function isRailDenial(error: unknown): boolean {
+  const status = statusOf(error)
+  return status === 401 || status === 403 || status === 404
+}
+
 function errorMessage(error: unknown, fallback: string): string {
   // Refusals explain themselves; anything else gets the plain fallback.
   const e = error as { statusCode?: number, statusMessage?: string, data?: { statusMessage?: string } }
@@ -18,6 +36,7 @@ function errorMessage(error: unknown, fallback: string): string {
 export function useMapTokens(worldId: Ref<string>, mapId: Ref<string>) {
   const tokens = ref<MapTokenView[]>([])
   const rail = ref<PartyRail>(emptyRail())
+  const railStatus = ref<PartyRailStatus>('loading')
   const notice = ref('')
   // Only the newest read is applied, so a slow one cannot undo a later change.
   let tokenRead = 0
@@ -51,14 +70,44 @@ export function useMapTokens(worldId: Ref<string>, mapId: Ref<string>) {
     }
   }
 
+  // Runs only after a read resolved (always in the browser); storage errors are ignored.
+  function forgetStoredContext(key: string) {
+    if (!key) return
+    try {
+      if (localStorage.getItem(storageKey()) === key) localStorage.removeItem(storageKey())
+    } catch {
+      // Nothing stored to forget.
+    }
+  }
+
   async function loadRail(context = rail.value.selectedKey || storedContext()) {
     const read = ++railRead
     try {
       const response = await $fetch<PartyRail>(`/api/worlds/${worldId.value}/party-rail`, { query: { context } })
-      if (read === railRead) rail.value = response
-    } catch {
-      if (read === railRead) rail.value = emptyRail()
+      if (read !== railRead) return
+      rail.value = response
+      railStatus.value = 'ready'
+      // A saved choice the server no longer offers (Party archived, Campaign
+      // left, another World's key) is dropped, so the selector asks again
+      // instead of silently re-sending it forever.
+      if (context && !response.contexts.some(item => item.key === context)) forgetStoredContext(context)
+    } catch (error) {
+      if (read !== railRead) return
+      if (isRailDenial(error)) {
+        rail.value = emptyRail()
+        railStatus.value = 'ready'
+      } else {
+        railStatus.value = 'error'
+      }
     }
+  }
+
+  // A different signed-in account must never see the previous one's roster,
+  // even if the next read fails.
+  function resetRail() {
+    railRead++
+    rail.value = emptyRail()
+    railStatus.value = 'loading'
   }
 
   async function selectContext(key: string) {
@@ -68,6 +117,7 @@ export function useMapTokens(worldId: Ref<string>, mapId: Ref<string>) {
       // The choice still holds for this visit.
     }
     rail.value = { ...rail.value, selectedKey: key, members: [] }
+    railStatus.value = 'loading'
     await loadRail(key)
   }
 
@@ -99,5 +149,5 @@ export function useMapTokens(worldId: Ref<string>, mapId: Ref<string>) {
     return write(() => $fetch(`${base()}/${tokenId}`, { method: 'DELETE' }), 'The token could not be removed.')
   }
 
-  return { tokens, rail, notice, load, loadRail, selectContext, place, update, remove }
+  return { tokens, rail, railStatus, notice, load, loadRail, resetRail, selectContext, place, update, remove }
 }

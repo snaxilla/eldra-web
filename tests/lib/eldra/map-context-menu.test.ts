@@ -36,8 +36,11 @@ describe('empty map menu', () => {
     expect(actions).toEqual(['place-character', 'locate-player', 'add-quick-overlay', 'measure', 'open-encounter'])
   })
 
-  it('Build mode offers the four authoring actions plus the personal ruler', () => {
-    expect(ids(mapMenuActions(map, facts({ mode: 'build', isManager: true })))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'add-quick-overlay', 'measure'])
+  it('Build mode offers the four authoring actions, the Owner/GM token, Quick Overlay and the personal ruler', () => {
+    expect(ids(mapMenuActions(map, facts({ mode: 'build', isManager: true })))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'add-combatant', 'add-quick-overlay', 'measure'])
+    // A Worldbuilder authors but never places GM combatant tokens.
+    expect(ids(mapMenuActions(map, facts({ mode: 'build', isManager: false })))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'add-quick-overlay', 'measure'])
+    expect(mapMenuActions(map, facts({ mode: 'build', isManager: true })).find(a => a.id === 'add-combatant')!.label).toBe('Add Token…')
   })
 
   it('Measure is offered in Play and Build to every viewer (a personal ruler, not an edit)', () => {
@@ -208,9 +211,14 @@ describe('Quick Overlay availability', () => {
       expect(ids(mapMenuActions({ ...map }, facts({ isManager }), 'point'))).toContain('add-quick-overlay')
     }
   })
-  it('only the Build toolbar Add… list is Build-restricted', () => {
-    expect(ids(mapMenuActions(map, facts(), 'toolbar'))).not.toContain('add-quick-overlay')
+  it('is in the ribbon Add… list in both modes, and is the whole Area Effect list', () => {
+    expect(ids(mapMenuActions(map, facts(), 'toolbar'))).toContain('add-quick-overlay')
     expect(ids(mapMenuActions(map, facts({ mode: 'build' }), 'toolbar'))).toContain('add-quick-overlay')
+    expect(ids(mapMenuActions(map, facts(), 'area'))).toEqual(['add-quick-overlay'])
+  })
+  it('explains itself instead of acting before the map has a scale', () => {
+    const [action] = mapMenuActions(map, facts({ quickOverlay: { available: false, reason: 'The GM hasn\'t set this map\'s scale.' } }), 'area')
+    expect(action!.disabledReason).toBe('The GM hasn\'t set this map\'s scale.')
   })
 })
 
@@ -224,16 +232,36 @@ describe('creation actions shared by right-click and toolbar Add…', () => {
     expect(ids(toolbar)).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'add-quick-overlay'])
   })
 
-  it('offers nothing to create outside Build, from either entry point', () => {
+  it('offers no authoring actions outside Build, from either entry point', () => {
     expect(mapCreationActions(facts(), 'toolbar')).toEqual([])
-    expect(mapMenuActions(map, facts({ isManager: true }), 'toolbar')).toEqual([])
+    expect(ids(mapMenuActions(map, facts({ isManager: true }), 'toolbar'))).not.toContain('add-pin')
   })
 
-  it('the toolbar never offers gameplay actions (combatants, place, locate)', () => {
-    const all = ids(mapMenuActions(map, build({ isManager: true }), 'toolbar'))
-    expect(all).not.toContain('add-combatant')
-    expect(all).not.toContain('place-character')
-    expect(all).not.toContain('locate-player')
+  it('Play Add… reuses the existing gameplay creation actions; combatants stay Owner/GM only', () => {
+    expect(ids(mapMenuActions(map, facts({ isManager: true }), 'toolbar'))).toEqual(['add-combatant', 'place-character', 'add-quick-overlay'])
+    expect(ids(mapMenuActions(map, facts({ isManager: false }), 'toolbar'))).toEqual(['place-character', 'add-quick-overlay'])
+    // The same definition as the right-click menu, including why it is unavailable.
+    const ribbon = mapMenuActions(map, facts({ placeableCharacters: 0, needsPartyChoice: true }), 'toolbar').find(a => a.id === 'place-character')
+    const point = mapMenuActions(map, facts({ placeableCharacters: 0, needsPartyChoice: true }), 'point').find(a => a.id === 'place-character')
+    expect(ribbon).toEqual(point)
+  })
+
+  it('Add… never offers point-only actions (Locate, Measure from here)', () => {
+    for (const mode of ['play', 'build'] as const) {
+      const all = ids(mapMenuActions(map, facts({ mode, isManager: true }), 'toolbar'))
+      expect(all).not.toContain('locate-player')
+      expect(all).not.toContain('measure')
+    }
+  })
+
+  it('Build Add… lists the authoring actions, then the Owner/GM token, then Quick Overlay', () => {
+    expect(ids(mapMenuActions(map, build({ isManager: true }), 'toolbar'))).toEqual(['add-pin', 'add-label', 'add-overlay', 'road', 'add-combatant', 'add-quick-overlay'])
+  })
+
+  it('Session… is Bring Players for the Owner/GM, and nothing for anyone else', () => {
+    expect(ids(mapMenuActions(map, facts({ isManager: true }), 'session'))).toEqual(['bring-players'])
+    expect(mapMenuActions(map, facts({ isManager: false }), 'session')).toEqual([])
+    expect(mapMenuActions(map, build({ isManager: false }), 'session')).toEqual([])
   })
 
   it('only the contextual road label differs between the entry points', () => {

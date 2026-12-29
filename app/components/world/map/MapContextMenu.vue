@@ -22,6 +22,12 @@ const props = defineProps<{
   pickers?: Record<string, MapMenuPicker>
   // Why this menu cannot act right now (stale target); replaces the list.
   unavailable?: string
+  // Open straight on this action's picker (a ribbon control that IS the
+  // picker, e.g. Area Effect). There is no action list to go back to.
+  startPicker?: MapMenuAction['id']
+  // A CSS selector whose controls stay usable while the menu is open (see
+  // passThroughTarget).
+  passThrough?: string
 }>()
 
 const emit = defineEmits<{
@@ -32,7 +38,8 @@ const emit = defineEmits<{
 
 const root = ref<HTMLElement | null>(null)
 const position = ref<{ left: number, top: number } | null>(null)
-const stage = ref<{ kind: 'actions' } | { kind: 'picker', action: MapMenuAction } | { kind: 'confirm', action: MapMenuAction }>({ kind: 'actions' })
+const initialPicker = props.startPicker ? props.actions.find(action => action.id === props.startPicker && action.picker && !action.disabledReason) : undefined
+const stage = ref<{ kind: 'actions' } | { kind: 'picker', action: MapMenuAction } | { kind: 'confirm', action: MapMenuAction }>(initialPicker ? { kind: 'picker', action: initialPicker } : { kind: 'actions' })
 
 // Focus returns to whatever had it, if it is still on the page.
 const opener = import.meta.client ? (document.activeElement as HTMLElement | null) : null
@@ -44,12 +51,43 @@ const heading = computed(() => {
   return props.title
 })
 
+// Presses over `passThrough` (the map tool ribbon) are not click-aways: the
+// press does nothing and the click is handed to the control underneath, which
+// then switches tools or closes this menu itself -- one press, one activation,
+// and nothing reaches the map.
+function passThroughTarget(event: MouseEvent): HTMLElement | null {
+  if (!props.passThrough) return null
+  const backdrop = event.currentTarget as HTMLElement
+  for (const element of document.elementsFromPoint(event.clientX, event.clientY)) {
+    if (backdrop.contains(element)) continue
+    if (!(element as HTMLElement).closest?.(props.passThrough)) return null
+    return (element as HTMLElement).closest<HTMLElement>('button, [role="menuitem"], a')
+  }
+  return null
+}
+
+function onBackdropPointerdown(event: PointerEvent) {
+  if (passThroughTarget(event)) {
+    event.preventDefault()
+    return
+  }
+  emit('close')
+}
+
+function onBackdropClick(event: MouseEvent) {
+  passThroughTarget(event)?.click()
+}
+
 function items(): HTMLElement[] {
   return Array.from(root.value?.querySelectorAll<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"]), [data-menu-confirm]') ?? [])
 }
 
+// With every item disabled (e.g. nothing placeable on an unscaled map) the menu
+// itself takes focus, so Escape and Tab still reach its keydown handler.
 function focusFirst() {
-  items()[0]?.focus()
+  const first = items()[0]
+  if (first) first.focus()
+  else root.value?.focus({ preventScroll: true })
 }
 
 async function place() {
@@ -117,7 +155,7 @@ function onKeydown(event: KeyboardEvent) {
   } else if (event.key === 'End') {
     event.preventDefault()
     list[list.length - 1]?.focus()
-  } else if ((event.key === 'ArrowLeft' || event.key === 'Backspace') && stage.value.kind !== 'actions') {
+  } else if ((event.key === 'ArrowLeft' || event.key === 'Backspace') && stage.value.kind !== 'actions' && !initialPicker) {
     event.preventDefault()
     back()
   } else if (event.key === 'Tab') {
@@ -134,15 +172,17 @@ const itemClass = 'flex min-h-8 w-full items-center justify-between gap-2 rounde
     <div
       class="fixed inset-0 z-[60]"
       data-map-context-menu-backdrop
-      @pointerdown.self="emit('close')"
+      @pointerdown.self="onBackdropPointerdown"
+      @click.self="onBackdropClick"
       @contextmenu.prevent.self="emit('close')"
     >
       <div
         ref="root"
-        class="eldra-ornate-panel eldra-glass-surface absolute w-60 max-w-[calc(100vw-1rem)] rounded-none border p-2"
+        class="eldra-ornate-panel eldra-glass-surface absolute w-60 max-w-[calc(100vw-1rem)] rounded-none border p-2 focus:outline-none"
         :style="position ? { left: `${position.left}px`, top: `${position.top}px` } : { left: `${x}px`, top: `${y}px`, visibility: 'hidden' }"
         role="menu"
         :aria-label="heading"
+        tabindex="-1"
         data-map-context-menu
         @keydown="onKeydown"
         @contextmenu.prevent
@@ -207,6 +247,7 @@ const itemClass = 'flex min-h-8 w-full items-center justify-between gap-2 rounde
             >{{ item.hint }}</span>
           </button>
           <button
+            v-if="!initialPicker"
             type="button"
             role="menuitem"
             :class="[itemClass, 'mt-1 border-t border-eldra-accent/18 text-eldra-text-faint']"

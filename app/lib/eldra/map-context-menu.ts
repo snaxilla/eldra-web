@@ -101,7 +101,11 @@ export function isMapObjectKind(value: unknown): value is MapObjectKind {
 // activated and the viewer chooses the spot.
 
 export type MapCreationActionId = 'add-pin' | 'add-label' | 'add-overlay' | 'road'
-export type MapCreationInvocation = 'point' | 'toolbar'
+// 'point': a right-click (or keyboard menu) at a map coordinate. 'toolbar': the
+// ribbon's Add… menu, which carries no coordinate. 'session': the ribbon's
+// Session… menu (Owner/GM session actions only). 'area': a Player's Area Effect
+// control (the Quick Overlay shapes, picked straight away).
+export type MapCreationInvocation = 'point' | 'toolbar' | 'session' | 'area'
 export type MapBuildToolId = 'pin' | 'text' | 'image-overlay' | 'road'
 
 const CREATION_DEFINITIONS: ReadonlyArray<{ id: MapCreationActionId, tool: MapBuildToolId, label: string, toolbarLabel?: string }> = [
@@ -163,19 +167,29 @@ function quickOverlayAction(facts: MapMenuFacts): MapMenuAction {
   }
 }
 
-function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
-  if (facts.mode === 'build') return [...mapCreationActions(facts, 'point'), quickOverlayAction(facts), ...measureActions(facts)]
+// Owner/GM only: an enemy token (Play calls it a combatant). The endpoint
+// still decides.
+function addTokenAction(facts: MapMenuFacts): MapMenuAction[] {
+  if (!facts.isManager) return []
+  return [{ id: 'add-combatant', label: facts.mode === 'build' ? 'Add Token…' : 'Add Combatant…' }]
+}
 
-  const actions: MapMenuAction[] = []
-  if (facts.isManager) actions.push({ id: 'add-combatant', label: 'Add Combatant…' })
-  actions.push({
+function placeCharacterAction(facts: MapMenuFacts): MapMenuAction {
+  return {
     id: 'place-character',
     label: 'Place Character…',
     picker: true,
     ...(facts.placeableCharacters > 0
       ? {}
       : { disabledReason: facts.needsPartyChoice ? 'Choose a Party first' : 'No character can be placed' })
-  })
+  }
+}
+
+function emptyMapActions(facts: MapMenuFacts): MapMenuAction[] {
+  if (facts.mode === 'build') return [...mapCreationActions(facts, 'point'), ...addTokenAction(facts), quickOverlayAction(facts), ...measureActions(facts)]
+
+  const actions: MapMenuAction[] = [...addTokenAction(facts)]
+  actions.push(placeCharacterAction(facts))
   actions.push({
     id: 'locate-player',
     label: 'Locate Player…',
@@ -250,11 +264,21 @@ function portraitActions(facts: MapMenuFacts): MapMenuAction[] {
 }
 
 export function mapMenuActions(target: MapMenuTarget, facts: MapMenuFacts, invocation: MapCreationInvocation = 'point'): MapMenuAction[] {
-  // The toolbar's Add… list: creation actions only, none at a coordinate.
-  if (invocation === 'toolbar') return target.kind === 'map' && facts.mode === 'build' ? [...mapCreationActions(facts, 'toolbar'), quickOverlayAction(facts)] : []
+  if (invocation !== 'point') return target.kind === 'map' ? ribbonMenuActions(invocation, facts) : []
   if (target.kind === 'map') return emptyMapActions(facts)
   if (target.kind === 'portrait') return portraitActions(facts)
   return objectActions(target, facts)
+}
+
+// The ribbon's Add… and Session… menus: the SAME action definitions as the
+// right-click menu, minus anything tied to a clicked point (Locate, Measure from
+// here). Add… never carries a coordinate, so every placement asks the viewer to
+// pick the spot.
+function ribbonMenuActions(invocation: Exclude<MapCreationInvocation, 'point'>, facts: MapMenuFacts): MapMenuAction[] {
+  if (invocation === 'session') return facts.isManager ? [{ id: 'bring-players', label: 'Bring Players to Map…' }] : []
+  if (invocation === 'area') return [quickOverlayAction(facts)]
+  if (facts.mode === 'build') return [...mapCreationActions(facts, 'toolbar'), ...addTokenAction(facts), quickOverlayAction(facts)]
+  return [...addTokenAction(facts), placeCharacterAction(facts), quickOverlayAction(facts)]
 }
 
 export function mapMenuTitle(target: MapMenuTarget): string {

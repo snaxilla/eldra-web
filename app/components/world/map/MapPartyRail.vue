@@ -10,9 +10,10 @@ const props = defineProps<{
   // entity ids with a token on the current map that this viewer can see.
   placedIds: string[]
   activeId: string
-  // Show the "Map actions" button: the empty-map menu for a viewer without the
-  // toolbar's Actions button (a Player). Reuses the same menu; no separate list.
-  mapActions?: boolean
+  // 'loading' before the first answer, 'error' when the last read failed (the
+  // roster shown, if any, is the last one that loaded). Never mistaken for
+  // "no Party".
+  status?: 'loading' | 'ready' | 'error'
 }>()
 
 const emit = defineEmits<{
@@ -21,7 +22,7 @@ const emit = defineEmits<{
   'drop': [payload: { entityId: string, clientX: number, clientY: number }]
   // Right-click, the Menu key, or the Actions button on a portrait.
   'menu': [payload: { entityId: string, clientX: number, clientY: number }]
-  'map-menu': [payload: { clientX: number, clientY: number }]
+  'retry': []
 }>()
 
 const DRAG_THRESHOLD_PX = 8
@@ -135,24 +136,35 @@ onBeforeUnmount(() => {
     class="flex w-16 flex-col items-center gap-2"
     aria-label="Party roster"
   >
-    <button
-      v-if="props.mapActions"
-      type="button"
-      class="flex size-10 shrink-0 items-center justify-center rounded-full border border-eldra-accent/55 bg-eldra-panel/95 text-eldra-text-soft shadow-[0_6px_14px_rgba(0,0,0,0.45)] hover:text-eldra-text-strong focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent-bright [@media(pointer:coarse)]:size-12"
-      aria-label="Map actions"
-      title="Map actions"
-      aria-haspopup="menu"
-      data-map-actions-button
-      @click="(event) => { const rect = (event.currentTarget as HTMLElement).getBoundingClientRect(); emit('map-menu', { clientX: rect.left, clientY: rect.bottom + 4 }) }"
+    <p
+      v-if="props.status === 'loading' && !props.contexts.length"
+      class="w-16 shrink-0 rounded-full border border-eldra-accent/32 bg-eldra-panel/90 px-1 py-1 text-center text-[0.6rem] uppercase tracking-wider text-eldra-text-muted"
+      role="status"
+      data-rail-status="loading"
     >
-      <UIcon
-        name="i-lucide-ellipsis"
-        class="size-5"
-      />
-    </button>
+      Party…
+    </p>
+    <div
+      v-else-if="props.status === 'error'"
+      class="flex w-16 shrink-0 flex-col items-center gap-1 border border-amber-300/40 bg-eldra-panel/95 px-1 py-1 text-center text-[0.6rem] leading-tight text-amber-100"
+      role="status"
+      data-rail-status="error"
+    >
+      <span>{{ props.members.length ? 'Party not refreshed' : 'Party unavailable' }}</span>
+      <button
+        type="button"
+        class="min-h-7 w-full border border-eldra-accent/40 text-[0.6rem] uppercase tracking-wider text-eldra-text hover:text-eldra-text-strong focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent-bright [@media(pointer:coarse)]:min-h-11"
+        data-rail-retry
+        @click="emit('retry')"
+      >
+        Retry
+      </button>
+    </div>
     <select
       v-if="props.contexts.length > 1"
-      class="w-16 shrink-0 border border-eldra-accent/32 bg-eldra-panel/95 px-1 py-1.5 text-[0.65rem] text-eldra-text"
+      class="w-16 shrink-0 border bg-eldra-panel/95 px-1 py-1.5 text-[0.65rem] text-eldra-text [@media(pointer:coarse)]:min-h-11"
+      :class="props.selectedKey ? 'border-eldra-accent/32' : 'border-eldra-accent-bright'"
+      data-rail-context-select
       aria-label="Campaign and Party"
       :title="props.contexts.find(item => item.key === props.selectedKey) ? label(props.contexts.find(item => item.key === props.selectedKey)!) : 'Choose a Party'"
       :value="props.selectedKey"

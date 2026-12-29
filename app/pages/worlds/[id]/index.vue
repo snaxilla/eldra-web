@@ -3,6 +3,7 @@
 // this file's own pre-existing "imports after definePageMeta" pattern --
 // the same exception precedent established elsewhere this session for
 // new imports.
+import MapCharacterSummary from '~/components/world/map/MapCharacterSummary.vue'
 import { useBringPlayers } from '~/composables/useBringPlayers'
 import MapToolRibbon, { type MapRibbonControl } from '~/components/world/map/MapToolRibbon.vue'
 import MapMyCharacterPicker, { type MyCharacterOption } from '~/components/world/map/MapMyCharacterPicker.vue'
@@ -2031,6 +2032,27 @@ const inspectedCharacterId = computed(() => railCharacterId.value
   || (selectedToken.value?.sourceType === 'character' ? selectedToken.value.source?.ref || '' : ''))
 const inspectedMember = computed(() => mapTokens.rail.value.members.find((member) => member.entityId === inspectedCharacterId.value) || null)
 
+// The read-only character summary in the inspector (MapCharacterSummary). The
+// SERVER decides who may see mechanics (the sheet read policy); this only
+// chooses which character to ask about. Enemies keep their own panel.
+const summaryCharacterId = computed(() => (selectedToken.value?.sourceType === 'enemy' ? '' : inspectedCharacterId.value))
+const summaryStatus = ref('loading')
+watch(summaryCharacterId, () => { summaryStatus.value = 'loading' })
+// Conditions come from the encounter view the table already has open; there is
+// no separate fetch for them.
+const summaryConditions = computed(() => {
+  const id = summaryCharacterId.value
+  if (!id) return null
+  const combatant = encounterTracker.view.value?.combatants?.find((item) => item.kind === 'character' && String(item.characterId) === id)
+  return combatant ? combatant.conditions : null
+})
+
+function openInspectedCharacterSheet() {
+  const id = inspectedCharacterId.value
+  if (!id) return
+  openEncounterSheet(id, selectedToken.value?.name || inspectedMember.value?.name || '')
+}
+
 // An Owner/GM looking at an enemy placement sees its full stat block, health
 // and rolls (EnemyTokenPanel). Everyone else keeps the redacted token view.
 const inspectedEnemyToken = computed(() => {
@@ -2061,7 +2083,8 @@ const tokenContextEntity = computed(() => {
     title: token?.name || member!.name,
     displayType: (token?.sourceType ?? 'character') === 'enemy' ? 'Enemy' : 'Character',
     summary: fullEnemy ? '' : source?.summary || member?.summary || '',
-    imageUrl: fullEnemy ? '' : token?.artUrl || member?.imageUrl || '',
+    // The summary shows its own portrait once it has loaded.
+    imageUrl: fullEnemy || summaryStatus.value === 'ready' ? '' : token?.artUrl || member?.imageUrl || '',
     detailLines: fullEnemy ? [] : source?.detailLines || [],
     tags: token?.visibility === 'private' ? ['Hidden from players'] : [],
   }
@@ -4763,10 +4786,19 @@ watch(pendingSearchSelection, async (selection) => {
       @close="clearTokenSelection"
     >
       <template
-        v-if="inspectedEnemyToken"
+        v-if="inspectedEnemyToken || summaryCharacterId"
         #lead
       >
+        <MapCharacterSummary
+          v-if="!inspectedEnemyToken && summaryCharacterId"
+          :key="summaryCharacterId"
+          :world-id="worldId"
+          :character-id="summaryCharacterId"
+          :conditions="summaryConditions"
+          @status="(value) => (summaryStatus = value)"
+        />
         <button
+          v-if="inspectedEnemyToken"
           type="button"
           class="eldra-button mb-3 h-9 px-3 text-sm"
           data-open-statblock-window
@@ -4775,6 +4807,7 @@ watch(pendingSearchSelection, async (selection) => {
           Open in floating window
         </button>
         <EnemyTokenPanel
+          v-if="inspectedEnemyToken"
           :key="inspectedEnemyToken.id"
           class="-mx-4"
           :world-id="worldId"
@@ -4797,6 +4830,7 @@ watch(pendingSearchSelection, async (selection) => {
           @rename="(name) => selectedToken && mapTokens.update(selectedToken.id, { name })"
           @visibility="(visibility) => selectedToken && mapTokens.update(selectedToken.id, { visibility })"
           @remove="removeSelectedToken"
+          @open-sheet="openInspectedCharacterSheet"
         />
       </template>
     </WorldEntityContextDrawer>

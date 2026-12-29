@@ -21,12 +21,15 @@
 // nothing here yet" is an answer, not a transport failure, and a client
 // that must branch on `available` anyway gains nothing from a 4xx.
 //
-// No requireCapability -- matching GET .../assembly, GET /catalogue, and
-// GET /rules/summary's shared precedent: reading is not gated the way
-// writing is.
+// READ GATE: the same per-character read policy assembly.get.ts and the other
+// sheet routes apply (requireCharacterReadById -- world.read plus the
+// visibility/ownership rule), run BEFORE any derivation. This route used to
+// have no check at all, so any signed-in account that knew a character id could
+// read its computed mechanics. A denied character answers the same 404.
 
 import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { getDerivedCharacter } from '../../../../../utils/character-derived'
+import { requireCharacterReadById } from '../../../../../utils/character-authorization'
 
 export default defineEventHandler(async (event) => {
   const worldId = String(getRouterParam(event, 'id') || '')
@@ -35,6 +38,8 @@ export default defineEventHandler(async (event) => {
   if (!worldId || !characterId) {
     throw createError({ statusCode: 400, statusMessage: 'Missing world or character id' })
   }
+
+  await requireCharacterReadById(event.context.principal ?? null, worldId, characterId)
 
   const result = await getDerivedCharacter(worldId, characterId)
 

@@ -17,6 +17,7 @@ const emit = defineEmits<{
   rename: [name: string]
   visibility: [value: 'world' | 'private']
   remove: []
+  'open-sheet': []
 }>()
 
 const base = computed(() => defaultTokenSizeForExtent(props.extent))
@@ -35,13 +36,16 @@ const button = 'border border-eldra-accent/32 px-3 py-2 text-xs font-semibold up
       v-if="props.sheetUrl || props.articleUrl"
       class="flex flex-wrap gap-2"
     >
-      <NuxtLink
+      <!-- The floating character sheet (the same window the roster opens). -->
+      <button
         v-if="props.sheetUrl"
-        :to="props.sheetUrl"
+        type="button"
+        data-inspector-open-sheet
         :class="button"
+        @click="emit('open-sheet')"
       >
         Open Sheet
-      </NuxtLink>
+      </button>
       <NuxtLink
         v-if="props.articleUrl"
         :to="props.articleUrl"

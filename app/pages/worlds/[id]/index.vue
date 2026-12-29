@@ -4808,7 +4808,7 @@ watch(pendingSearchSelection, async (selection) => {
       :world-id="worldId"
       :mode="mode"
       :allow-build-actions="false"
-      :hide-read-more="Boolean(searchSelectedEntity?.hideReadMore)"
+      :hide-read-more="searchSelectedEntity ? Boolean(searchSelectedEntity.hideReadMore) : !selectedPinReadMoreUrl"
       @close="closeSelectedPinContext"
       @open-map="openSelectedPinContextMap"
     />

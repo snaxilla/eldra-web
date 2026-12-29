@@ -362,6 +362,13 @@ function openNestedMention(mention: any) {
   emit('openMention', mention)
 }
 
+// Whether the entity footer has anything to show. With no Read More (hidden by
+// the host), no map and no sheet, the footer collapses instead of leaving an
+// empty bordered strip.
+const hasFooterActions = computed(() =>
+  Boolean(entityUrl.value || !props.hideReadMore || destinationMapUrl.value || destinationMapTitle.value || entitySheetUrl.value)
+)
+
 function readMore() {
   if (entityUrl.value) return
   emit('readMore', activeEntity.value)
@@ -594,7 +601,7 @@ function readMore() {
         </div>
 
         <div
-          v-else-if="isEntityContent && isResolved"
+          v-else-if="isEntityContent && isResolved && hasFooterActions"
           class="border-t border-eldra-accent/22 p-5"
         >
           <div class="flex gap-3">

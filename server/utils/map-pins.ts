@@ -113,12 +113,12 @@ async function dxFetch(path: string, options: RequestInit = {}) {
   }
 
   if (!res.ok) {
-    throw new Error(
+    throw Object.assign(new Error(
       json?.errors?.[0]?.message ||
       json?.message ||
       text ||
       `Directus error (${res.status}) at ${url}`
-    )
+    ), { status: res.status })
   }
 
   return json
@@ -201,7 +201,13 @@ function extractLocationCore(blocks: any[] = []) {
 async function loadEntityPreview(entityId: number | null, principal: Principal | null) {
   if (!entityId) return null
 
-  const entityJson = await dxFetch(`/items/entities/${entityId}?fields=*`)
+  // A deleted (or, for the service token, unreadable) article is "no linked
+  // article", never a failure of the whole pin list. Withholding is the safe
+  // direction; any other failure still surfaces.
+  const entityJson = await dxFetch(`/items/entities/${entityId}?fields=*`).catch((error: { status?: number }) => {
+    if (error?.status === 403 || error?.status === 404) return null
+    throw error
+  })
   const entity = entityJson?.data
 
   if (!entity) return null

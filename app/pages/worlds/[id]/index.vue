@@ -4695,10 +4695,11 @@ watch(pendingSearchSelection, async (selection) => {
     />
 
     <!-- The Party rail: whenever there is a Campaign/Party context, and also while
-         the roster is loading or its last read failed -- so an outage or a slow
-         read never looks like "no Party". -->
+         the roster is loading or its last read failed, and for a manager with no
+         Party (an explicit "No Party") -- so an outage, a refusal or a slow read
+         never looks like "no Party". -->
     <div
-      v-if="mapImageUrl && (mapTokens.rail.value.contexts.length || mapTokens.railStatus.value !== 'ready')"
+      v-if="mapImageUrl && (mapTokens.rail.value.contexts.length || mapTokens.railStatus.value !== 'ready' || isWorldManager)"
       class="pointer-events-none absolute bottom-24 top-32 z-20 flex flex-col items-end transition-[right] duration-200"
       data-map-occluder
       :class="[rightPanelWidth ? 'max-md:hidden' : '', turnStripVisible ? 'max-md:top-[16rem]' : '']"
@@ -4712,6 +4713,8 @@ watch(pendingSearchSelection, async (selection) => {
         :placed-ids="placedCharacterIds"
         :active-id="inspectedCharacterId"
         :status="mapTokens.railStatus.value"
+        :is-manager="isWorldManager"
+        :campaigns-href="`/worlds/${worldId}/campaigns`"
         @retry="mapTokens.loadRail()"
         @select-context="mapTokens.selectContext"
         @open="openRosterCharacter"

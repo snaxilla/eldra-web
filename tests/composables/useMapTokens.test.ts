@@ -74,9 +74,16 @@ describe('Party rail read state', () => {
     await tokens.loadRail()
     fetchMock.mockRejectedValueOnce(failure(403))
     await tokens.loadRail()
-    expect(tokens.railStatus.value).toBe('ready')
+    expect(tokens.railStatus.value).toBe('error')
     expect(tokens.rail.value.members).toEqual([])
     expect(tokens.rail.value.contexts).toEqual([])
+  })
+
+  it('a refused FIRST read is a failure, never a ready empty rail (the rail stayed hidden)', async () => {
+    fetchMock.mockRejectedValueOnce(failure(403))
+    const tokens = setup()
+    await tokens.loadRail()
+    expect(tokens.railStatus.value).toBe('error')
   })
 
   it('a stale saved choice is forgotten so the selector asks again', async () => {

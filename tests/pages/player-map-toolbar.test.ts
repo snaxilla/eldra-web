@@ -59,7 +59,9 @@ describe('map tool ribbon layout and focus', () => {
   it('collapses into a labelled Tools menu by measured width, so the ribbon stays one row', () => {
     expect(ribbon).toContain('new ResizeObserver(measure)')
     expect(ribbon).toMatch(/collapsed\.value = measurer\.value\.scrollWidth > ribbon\.value\.clientWidth/)
-    expect(ribbon).toContain('v-show="!inTools(control.id)"')
+    expect(ribbon).toContain("controls.filter(control => !props.overflow.includes(control.id))")
+    expect(ribbon).toContain('class="eldra-map-dock')
+    expect(ribbon).toContain('data-ribbon-tools')
     expect(ribbon).toContain('<span>Tools</span>')
     expect(ribbon.slice(ribbon.indexOf('<template>'))).not.toContain('⋯')
     // The ribbon stops short of the right-hand drawer instead of running under it.
@@ -77,5 +79,19 @@ describe('map tool ribbon layout and focus', () => {
       expect(source).toContain('tabindex="-1"')
       expect(source).toContain('root.value?.focus({ preventScroll: true })')
     }
+  })
+})
+
+describe('Party rail first-read defects', () => {
+  const rail = readFileSync('app/components/world/map/MapPartyRail.vue', 'utf8')
+
+  it('keeps the rail present for a manager with no Party, with an explicit empty state', () => {
+    expect(page).toMatch(/railStatus\.value !== 'ready' \|\| isWorldManager\)/)
+    expect(rail).toContain('data-rail-status="empty"')
+  })
+
+  it('opens every ribbon surface at the dock, not at the pressed button', () => {
+    const ribbon = readFileSync('app/components/world/map/MapToolRibbon.vue', 'utf8')
+    expect(ribbon).toContain('const anchor = dock.value ??')
   })
 })

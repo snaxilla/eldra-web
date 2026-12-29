@@ -14,6 +14,10 @@ const props = defineProps<{
   // roster shown, if any, is the last one that loaded). Never mistaken for
   // "no Party".
   status?: 'loading' | 'ready' | 'error'
+  // A manager with no active Campaign Party is told so (and where to make one)
+  // instead of the rail silently not existing.
+  isManager?: boolean
+  campaignsHref?: string
 }>()
 
 const emit = defineEmits<{
@@ -160,6 +164,16 @@ onBeforeUnmount(() => {
         Retry
       </button>
     </div>
+    <component
+      :is="props.campaignsHref ? 'a' : 'p'"
+      v-else-if="props.status === 'ready' && !props.contexts.length && props.isManager"
+      :href="props.campaignsHref"
+      class="w-16 shrink-0 border border-eldra-accent/32 bg-eldra-panel/90 px-1 py-1 text-center text-[0.6rem] leading-tight text-eldra-text-muted hover:text-eldra-text-strong"
+      title="No active Party in this World. Create one under Campaigns."
+      data-rail-status="empty"
+    >
+      No Party
+    </component>
     <select
       v-if="props.contexts.length > 1"
       class="w-16 shrink-0 border bg-eldra-panel/95 px-1 py-1.5 text-[0.65rem] text-eldra-text [@media(pointer:coarse)]:min-h-11"

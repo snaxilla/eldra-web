@@ -20,7 +20,7 @@ function statusOf(error: unknown): number {
 }
 
 // A refusal (signed out, no longer a member, World gone) clears what was shown.
-// Anything else is an outage and keeps it.
+// Anything else is an outage and keeps it. Either way the read is reported failed.
 export function isRailDenial(error: unknown): boolean {
   const status = statusOf(error)
   return status === 401 || status === 403 || status === 404
@@ -93,12 +93,12 @@ export function useMapTokens(worldId: Ref<string>, mapId: Ref<string>) {
       if (context && !response.contexts.some(item => item.key === context)) forgetStoredContext(context)
     } catch (error) {
       if (read !== railRead) return
-      if (isRailDenial(error)) {
-        rail.value = emptyRail()
-        railStatus.value = 'ready'
-      } else {
-        railStatus.value = 'error'
-      }
+      // A refusal clears what was shown (access is gone), but is still a FAILED
+      // read: the rail says "Party unavailable" with Retry. Reporting it as a
+      // ready, empty roster made a refused first read look like "no Party" and
+      // hid the selector entirely.
+      if (isRailDenial(error)) rail.value = emptyRail()
+      railStatus.value = 'error'
     }
   }
 

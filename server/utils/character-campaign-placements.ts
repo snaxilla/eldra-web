@@ -14,6 +14,10 @@
 // character provably impossible at the database level, not just unlikely
 // under an application-level check-then-write.
 //
+// A FAILED lookup is not a negative answer: revalidation ends or edits a row
+// only on a definite "not found" (absentOrThrow); a Directus outage makes the
+// read fail without touching stored state.
+//
 // READ-SIDE REVALIDATION, ALWAYS. A stored `status: 'active'` row is a
 // claim, not a guarantee, that the character's live owner still holds a
 // current Campaign membership -- the owner can be reassigned/unassigned
@@ -44,7 +48,7 @@ import {
   readPartyHistoryForEntityAtomic,
   readPlacementHistoryForEntityAtomic
 } from './character-campaign-placement-atomic'
-import { asStringOrNull, type DirectusItemResponse, type DirectusRow } from './directus-row'
+import { absentOrThrow, asStringOrNull, type DirectusItemResponse, type DirectusRow } from './directus-row'
 
 export type PlacementStatus = 'active' | 'ended'
 
@@ -137,7 +141,7 @@ async function loadCharacterForPlacement(worldId: string | number, entityId: str
   const res = (await directusServiceRequest(`/items/entities/${entityId}`, {
     method: 'GET',
     query: { fields: ENTITY_FIELDS }
-  }).catch(() => null)) as DirectusItemResponse | null
+  }).catch(absentOrThrow)) as DirectusItemResponse | null
 
   const row = res?.data ?? null
   if (!row || String(row.world_id) !== String(worldId)) {
@@ -260,16 +264,18 @@ export async function getEffectiveCharacterPlacement(
   const placement = await getActivePlacementForEntity(entityId)
   if (!placement) return null
 
-  const character = await loadCharacterForPlacement(worldId, entityId).catch(() => null)
+  // 400 = the entity is no longer an ownable character type: a definite answer too.
+  const character = await loadCharacterForPlacement(worldId, entityId)
+    .catch((error: { statusCode?: number }) => (error?.statusCode === 400 ? null : absentOrThrow(error)))
   const ownerAccountId = character?.ownerAccountId ?? null
 
-  const campaign = await getCampaignById(worldId, placement.campaignId).catch(() => null)
+  const campaign = await getCampaignById(worldId, placement.campaignId).catch(absentOrThrow)
   const ownerIsCurrentMember =
     Boolean(ownerAccountId) && campaign !== null && (await isActiveCampaignMember(placement.campaignId, ownerAccountId as string))
 
   if (ownerIsCurrentMember && campaign?.status === 'active') {
     if (placement.partyId) {
-      const party = await getPartyById(worldId, placement.campaignId, placement.partyId).catch(() => null)
+      const party = await getPartyById(worldId, placement.campaignId, placement.partyId).catch(absentOrThrow)
       if (!party || party.status === 'archived') {
         // Conditional on the row's party_id still being the SAME stale
         // reference we just read -- if another request already moved this

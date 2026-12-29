@@ -20,7 +20,7 @@
 // route) and "is this request internally consistent" (the util).
 import { createError } from 'h3'
 import { directusServiceRequest } from './directus'
-import { asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
+import { absentOrThrow, asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
 import { getAccountById } from './eldra-accounts'
 import { membershipExists, resolveDisplayNames } from './world-memberships'
 
@@ -161,7 +161,7 @@ export async function getCampaignById(worldId: string | number, campaignId: stri
   const res = (await directusServiceRequest(`/items/${CAMPAIGNS_COLLECTION}/${campaignId}`, {
     method: 'GET',
     query: { fields: CAMPAIGN_FIELDS }
-  }).catch(() => null)) as DirectusItemResponse | null
+  }).catch(absentOrThrow)) as DirectusItemResponse | null
 
   const row = res?.data ?? null
   if (!row || String(row.world_id) !== String(worldId)) {

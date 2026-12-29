@@ -8,7 +8,7 @@
 // already called requireCampaignManager.
 import { createError } from 'h3'
 import { directusServiceRequest } from './directus'
-import { asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
+import { absentOrThrow, asStringOrNull, type DirectusItemResponse, type DirectusListResponse, type DirectusRow } from './directus-row'
 import { getCampaignById } from './campaigns'
 
 export type PartyStatus = 'active' | 'archived'
@@ -98,7 +98,7 @@ export async function getPartyById(worldId: string | number, campaignId: string,
   const res = (await directusServiceRequest(`/items/${PARTIES_COLLECTION}/${partyId}`, {
     method: 'GET',
     query: { fields: PARTY_FIELDS }
-  }).catch(() => null)) as DirectusItemResponse | null
+  }).catch(absentOrThrow)) as DirectusItemResponse | null
 
   const row = res?.data ?? null
   if (!row || String(row.campaign_id) !== String(campaign.id)) {

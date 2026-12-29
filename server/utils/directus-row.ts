@@ -27,3 +27,20 @@ export function asStringOrNull(value: unknown): string | null {
   if (value instanceof Date) return value.toISOString()
   return null
 }
+
+// Read-time revalidation asks Directus for ONE record by id. Only a 404 on
+// that by-id read is an authoritative "no such record". Everything else is a
+// failed lookup, not an answer: a 5xx, a timeout, a dropped connection, and a
+// 403 (the lookup was REFUSED -- that says nothing about whether the record
+// exists). Treating a failed lookup as "absent" ended valid Campaign placements
+// during a Directus outage. Callers `.catch(absentOrThrow)`: a 404 becomes null,
+// anything else propagates so the read fails loudly without changing any stored
+// placement or Party history. Business-rule invalidation (owner not a member,
+// Campaign archived, wrong World, no longer an ownable type) stays separate, in
+// the callers.
+export function absentOrThrow(error: unknown): null {
+  const e = error as { statusCode?: unknown, status?: unknown, response?: { status?: unknown } } | null
+  const status = Number(e?.statusCode ?? e?.status ?? e?.response?.status)
+  if (status === 404) return null
+  throw error
+}

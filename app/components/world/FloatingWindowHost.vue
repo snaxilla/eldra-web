@@ -121,6 +121,7 @@ function onRect(id: string, rect: WindowRect) {
       :rect="entry.rect"
       :minimized="entry.minimized"
       :order="order"
+      :glass="entry.kind === 'character-sheet'"
       @update:rect="onRect(entry.id, $event)"
       @gesture-end="registry.persist(entry.id)"
       @minimize="registry.setMinimized(entry.id, $event)"

@@ -12,6 +12,9 @@ const props = defineProps<{
   minimized: boolean
   // Position in the stack, 0 = bottom.
   order: number
+  // Themed translucent glass (the character sheet, whose own surfaces are glass
+  // over the map) instead of the opaque ink slab.
+  glass?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -85,7 +88,8 @@ function onWindowKeydown(event: KeyboardEvent) {
 
 <template>
   <section
-    class="eldra-floating-window fixed flex flex-col overflow-hidden border border-eldra-accent/32 bg-eldra-ink shadow-[0_16px_48px_rgba(0,0,0,0.55)]"
+    class="eldra-floating-window fixed flex flex-col overflow-hidden border border-eldra-accent/32 shadow-[0_16px_48px_rgba(0,0,0,0.55)]"
+    :class="props.glass ? 'eldra-glass-surface eldra-floating-window-glass' : 'bg-eldra-ink'"
     :style="style"
     role="dialog"
     aria-modal="false"
@@ -95,7 +99,8 @@ function onWindowKeydown(event: KeyboardEvent) {
     @keydown="onWindowKeydown"
   >
     <header
-      class="flex h-10 shrink-0 cursor-move touch-none select-none items-center gap-2 border-b border-eldra-accent/20 bg-eldra-panel px-3 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent"
+      class="flex h-10 shrink-0 cursor-move touch-none select-none items-center gap-2 border-b border-eldra-accent/20 px-3 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent"
+      :class="props.glass ? 'eldra-floating-window-title' : 'bg-eldra-panel'"
       tabindex="0"
       aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Shift+ArrowLeft Shift+ArrowRight Shift+ArrowUp Shift+ArrowDown"
       :title="'Drag to move. With this bar focused, arrow keys move and Shift+arrow keys resize.'"

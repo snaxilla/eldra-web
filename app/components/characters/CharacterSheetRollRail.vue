@@ -156,7 +156,7 @@ function openChat() {
   >
     <nav
       aria-label="Roll Tray"
-      class="absolute inset-y-0 left-0 flex h-full flex-col border-r border-eldra-accent/20 bg-eldra-ink/80 backdrop-blur-md transition-[width] duration-200 motion-reduce:transition-none"
+      class="eldra-roll-rail absolute inset-y-0 left-0 flex h-full flex-col border-r border-eldra-accent/20 bg-eldra-ink/80 backdrop-blur-md transition-[width] duration-200 motion-reduce:transition-none"
       :class="collapsed ? 'w-14' : 'w-80'"
     >
       <button

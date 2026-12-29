@@ -336,6 +336,23 @@
   }
 }
 
+/* Floating character sheet window: the shell is the standard darkglass surface
+   (.eldra-glass-surface); its title bar is the card-level tint of the same
+   panel colour, so theme opacity and the accessibility overrides apply as they
+   do everywhere else. */
+/* The roll rail is its own dark slab on the full page. Inside the floating
+   window the shell already is the glass surface, so the rail adds no second
+   fill (that stacked into a solid black column). */
+.eldra-floating-window-glass .eldra-roll-rail {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.eldra-floating-window-title {
+  background: rgb(var(--eldra-panel-rgb) / var(--eldra-surface-card-alpha));
+}
+
 /* Touch: comfortable targets on a coarse pointer (toolbar, tool HUD). */
 @media (pointer: coarse) {
   .eldra-map-control-touch {

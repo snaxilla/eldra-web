@@ -17,6 +17,9 @@ const chat = useWorldChat()
 const { state, unread } = chat
 // Set by the sheet rail while it can host Chat.
 const embedded = useState<boolean>('eldra-chat-embedded', () => false)
+// Set by the World workspace's phone navigation, which has its own Chat tab:
+// on a phone the floating launcher would be a second Chat button beside it.
+const mobileNavPresent = useState<boolean>('eldra-mobile-nav-present', () => false)
 
 const worldId = computed(() => route.path.match(/^\/worlds\/(\d+)(?:\/|$)/)?.[1] ?? '')
 
@@ -131,6 +134,31 @@ function clickLauncher(event: MouseEvent) {
   chat.setOpen(true)
 }
 
+// Phone: Chat is a full-screen panel, so it behaves like one -- focus moves
+// in when it opens, Escape closes it (listened for on the window, since a
+// disabled Send button after sending leaves focus on the page body), and focus
+// returns to whatever opened it (the mobile nav's Chat tab, usually).
+const panel = ref<HTMLElement | null>(null)
+let panelOpener: HTMLElement | null = null
+function onPanelKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented) return
+  event.preventDefault()
+  chat.setOpen(false)
+}
+watch(() => showPanel.value && narrow.value, async (shownOnPhone) => {
+  if (shownOnPhone) {
+    panelOpener = document.activeElement as HTMLElement | null
+    window.addEventListener('keydown', onPanelKeydown)
+    await nextTick()
+    panel.value?.querySelector<HTMLElement>('button, [href], input, select, textarea')?.focus({ preventScroll: true })
+    return
+  }
+  window.removeEventListener('keydown', onPanelKeydown)
+  if (panelOpener && document.contains(panelOpener)) panelOpener.focus({ preventScroll: true })
+  panelOpener = null
+}, { immediate: true })
+onBeforeUnmount(() => window.removeEventListener('keydown', onPanelKeydown))
+
 // Header drag moves, the corner grip resizes.
 function startDrag(event: PointerEvent, mode: 'move' | 'resize') {
   if (narrow.value || event.button !== 0 || (mode === 'move' && (event.target as HTMLElement).closest('button'))) return
@@ -157,7 +185,7 @@ function startDrag(event: PointerEvent, mode: 'move' | 'resize') {
 </script>
 
 <template>
-  <template v-if="active && !embedded">
+  <template v-if="active && !embedded && !(narrow && mobileNavPresent)">
     <button
       v-if="!state.open || (state.minimized && !narrow)"
       ref="launcher"
@@ -185,6 +213,7 @@ function startDrag(event: PointerEvent, mode: 'move' | 'resize') {
 
   <section
     v-if="showPanel"
+    ref="panel"
     class="fixed flex flex-col border-eldra-accent/32 bg-eldra-ink shadow-[0_16px_48px_rgba(0,0,0,0.55)]"
     :class="narrow ? 'z-[110] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]' : 'z-[60] border'"
     :style="windowStyle"

@@ -103,10 +103,14 @@ async function submit() {
     // link, just never as an automatic login destination).
     await navigateTo(resolvePostLoginDestination(route.query.redirect))
   } catch (error: any) {
-    errorMessage.value =
-      error?.data?.statusMessage ||
-      error?.statusMessage ||
-      'Login failed'
+    // A bare 401 says only "Unauthorized"; say what to fix instead. Other
+    // failures (rate limiting, an unavailable server) keep their own message.
+    const status = error?.statusCode ?? error?.status ?? error?.data?.statusCode
+    errorMessage.value = status === 401
+      ? 'That username, email or password is not right. Check it and try again.'
+      : error?.data?.statusMessage ||
+        error?.statusMessage ||
+        'Login failed'
   } finally {
     loading.value = false
   }
@@ -115,8 +119,8 @@ async function submit() {
 
 <template>
   <div class="min-h-screen bg-slate-950 text-slate-100">
-    <div class="mx-auto flex min-h-screen max-w-md items-center px-6">
-      <div class="w-full rounded-2xl border border-slate-800 bg-slate-900/90 p-8 shadow-2xl">
+    <div class="mx-auto flex min-h-dvh max-w-md items-center px-4 py-6 sm:px-6">
+      <div class="w-full rounded-2xl border border-slate-800 bg-slate-900/90 p-6 shadow-2xl sm:p-8">
         <div class="mb-6">
           <div class="text-xs uppercase tracking-[0.3em] text-slate-400">
             Worldbuilding Hub
@@ -129,42 +133,57 @@ async function submit() {
           </p>
         </div>
 
-        <form class="space-y-4" @submit.prevent="submit">
+        <form class="space-y-4" :aria-busy="loading ? 'true' : undefined" @submit.prevent="submit">
           <div>
             <!-- "Username or Email": existing administrators still sign in
                  with a real email (Username Login's own REGRESSION section
                  permits this label specifically to avoid stranding them);
                  a Player created through Eldra only ever has a username. -->
-            <label class="mb-2 block text-sm text-slate-300">Username or Email</label>
+            <label for="login-username" class="mb-2 block text-sm text-slate-300">Username or Email</label>
             <input
+              id="login-username"
               v-model="username"
+              name="username"
               type="text"
               autocomplete="username"
-              class="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-slate-100 outline-none ring-0 placeholder:text-slate-500 focus:border-slate-500"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
+              enterkeyhint="next"
+              :aria-invalid="errorMessage ? 'true' : undefined"
+              aria-describedby="login-error"
+              class="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-base text-slate-100 outline-none ring-0 placeholder:text-slate-500 focus:border-slate-400 focus-visible:ring-2 focus-visible:ring-slate-400/50"
               placeholder="Username"
               required
             />
           </div>
 
           <div>
-            <label class="mb-2 block text-sm text-slate-300">Password</label>
+            <label for="login-password" class="mb-2 block text-sm text-slate-300">Password</label>
             <input
+              id="login-password"
               v-model="password"
+              name="password"
               type="password"
               autocomplete="current-password"
-              class="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-slate-100 outline-none ring-0 placeholder:text-slate-500 focus:border-slate-500"
+              enterkeyhint="go"
+              :aria-invalid="errorMessage ? 'true' : undefined"
+              aria-describedby="login-error"
+              class="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-base text-slate-100 outline-none ring-0 placeholder:text-slate-500 focus:border-slate-400 focus-visible:ring-2 focus-visible:ring-slate-400/50"
               placeholder="••••••••"
               required
             />
           </div>
 
-          <p v-if="errorMessage" class="rounded-xl border border-red-900 bg-red-950/60 px-4 py-3 text-sm text-red-300">
+          <!-- Always present so the inputs' aria-describedby resolves; the
+               message is announced when it appears. -->
+          <p id="login-error" role="alert" :class="errorMessage ? 'rounded-xl border border-red-900 bg-red-950/60 px-4 py-3 text-sm text-red-300' : 'sr-only'">
             {{ errorMessage }}
           </p>
 
           <button
             type="submit"
-            class="w-full rounded-xl bg-emerald-500 px-4 py-3 font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-70"
+            class="min-h-12 w-full rounded-xl bg-emerald-500 px-4 py-3 font-semibold text-slate-950 transition hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-300 disabled:cursor-not-allowed disabled:opacity-70"
             :disabled="loading"
           >
             {{ loading ? 'Signing in...' : 'Sign In' }}

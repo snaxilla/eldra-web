@@ -79,11 +79,18 @@ const contextRailClass = computed(() => isInline.value
       // corner, exactly where this panel's action row (Read More / Open Map) sits, so
       // a lower value made Open Map unclickable (the click landed on Chat). Floating
       // windows (z-70+) still stack above this.
-      'eldra-ornate-panel eldra-glass-surface isolate fixed right-0 top-0 z-[61] h-full border-l',
+      'eldra-ornate-panel eldra-glass-surface eldra-context-overlay isolate fixed right-0 top-0 z-[61] h-full border-l',
       contextRailVariant.value === 'sheet'
         ? 'w-full max-w-[440px]'
-        : 'w-[380px] max-w-[calc(100vw-1rem)]'
+        : 'w-[380px] max-w-[calc(100vw-1rem)]',
+      phoneExpanded.value ? 'is-expanded' : ''
     ])
+
+// Mobile pass: below `md` the overlay drawer is a bottom sheet (see the
+// scoped style below) that opens at a peek height, leaving the map or page
+// above it usable, and expands to the full height on request. The state is
+// per opening: a new subject or closing returns it to the peek height.
+const phoneExpanded = ref(false)
 
 const emit = defineEmits<{
   close: []
@@ -105,6 +112,7 @@ watch(
   () => {
     nestedContextEntity.value = null
     contextHistory.value = []
+    phoneExpanded.value = false
   }
 )
 
@@ -114,6 +122,7 @@ watch(
     if (!open) {
       nestedContextEntity.value = null
       contextHistory.value = []
+      phoneExpanded.value = false
     }
   }
 )
@@ -395,9 +404,23 @@ function readMore() {
       <span class="eldra-ornament-frame" aria-hidden="true" />
 
       <div class="flex h-full flex-col">
+        <!-- Phone only: the sheet's grip, a real button (never a drag-only
+             gesture) that switches between the peek and full heights. -->
+        <button
+          v-if="!isInline"
+          type="button"
+          class="eldra-context-grip relative z-[1] hidden h-11 w-full shrink-0 items-center justify-center gap-2 text-[0.65rem] font-semibold uppercase tracking-[0.18em] text-eldra-text-faint focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright max-md:flex"
+          :aria-expanded="phoneExpanded"
+          :aria-label="phoneExpanded ? 'Show less of these details' : 'Show all of these details'"
+          data-context-grip
+          @click="phoneExpanded = !phoneExpanded"
+        >
+          <span class="h-1 w-10 rounded-full bg-eldra-accent/45" aria-hidden="true" />
+          <UIcon :name="phoneExpanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-up'" class="size-4" aria-hidden="true" />
+        </button>
         <div
           class="relative flex items-start justify-between gap-3"
-          :class="isInline ? 'px-5 pb-4 pt-5' : 'px-6 pb-5 pt-6'"
+          :class="isInline ? 'px-5 pb-4 pt-5' : 'px-6 pb-5 pt-6 max-md:px-4 max-md:pb-3 max-md:pt-0'"
         >
           <div class="min-w-0">
             <button
@@ -672,6 +695,7 @@ function readMore() {
         <button
           type="button"
           class="absolute right-5 top-5 rounded-none border border-eldra-accent/34 bg-eldra-panel/82 p-3 text-eldra-accent transition hover:bg-eldra-accent/16 hover:text-eldra-text-strong"
+          aria-label="Close image"
           @click="closeImageLightbox"
         >
           <UIcon name="i-lucide-x" class="h-6 w-6" />
@@ -692,3 +716,41 @@ function readMore() {
     </Transition>
   </Teleport>
 </template>
+
+<style scoped>
+/* Mobile pass: below `md` the overlay drawer (every caller that does not ask
+   for `inline`) becomes a bottom sheet above the phone navigation instead of a
+   full-height right rail -- on a phone that rail covered the whole map. It
+   opens at a peek height and the grip button expands it. Unlayered, so these
+   win over the rail's own utility classes; desktop is untouched. */
+@media (max-width: 767px) {
+  .eldra-context-overlay {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: var(--eldra-mobile-nav-h, 0px);
+    width: 100%;
+    max-width: none;
+    height: min(58dvh, 34rem);
+    border-left-width: 0;
+    border-top-width: 1px;
+    padding-bottom: max(0px, calc(env(safe-area-inset-bottom) - var(--eldra-mobile-nav-h, 0px)));
+    transition-property: translate, opacity, height;
+  }
+
+  .eldra-context-overlay.is-expanded {
+    height: calc(100dvh - var(--eldra-mobile-nav-h, 0px) - env(safe-area-inset-top));
+  }
+
+  /* The slide-in comes up from the bottom instead of in from the right. */
+  .eldra-context-overlay.translate-x-full {
+    translate: 0 100%;
+  }
+}
+
+@media (max-width: 767px) and (prefers-reduced-motion: reduce) {
+  .eldra-context-overlay {
+    transition: none;
+  }
+}
+</style>

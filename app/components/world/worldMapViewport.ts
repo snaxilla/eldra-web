@@ -124,3 +124,40 @@ export function computeCoverZoom(input: {
 export function shouldRefitOnResize(hasUserInteracted: boolean): boolean {
   return !hasUserInteracted
 }
+
+// ---------------------------------------------------------------------------
+// Remembered camera (mobile pass) -- "preserve the map camera on return".
+// Leaving the World Map for an article or a sheet unmounts the renderer;
+// coming back used to start over at the automatic cover-fit. The renderer now
+// remembers the last view the USER chose (never a programmatic fit or focus
+// move) in sessionStorage, per World map, and restores it instead of the fit
+// on the next mount. Tab-scoped by sessionStorage itself, and cleared on sign
+// out with the other per-session view state (see useAuth's logout).
+// ---------------------------------------------------------------------------
+
+export const MAP_VIEW_MEMORY_PREFIX = 'eldra:map-view:'
+
+export type RememberedMapView = { lat: number; lng: number; zoom: number }
+
+// One key per World and map (the root map has no slug).
+export function mapViewMemoryKey(worldId: string, mapSlug: string): string {
+  return `${MAP_VIEW_MEMORY_PREFIX}${worldId}:${mapSlug || '~root'}`
+}
+
+export function parseRememberedMapView(raw: string | null): RememberedMapView | null {
+  if (!raw) return null
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>
+    const { lat, lng, zoom } = value
+    if (![lat, lng, zoom].every((item) => typeof item === 'number' && Number.isFinite(item))) return null
+    return { lat: lat as number, lng: lng as number, zoom: zoom as number }
+  } catch {
+    return null
+  }
+}
+
+// A remembered zoom is honoured only inside the map's own range.
+export function clampRememberedZoom(zoom: number, minZoom: number, maxZoom: number): number {
+  if (!Number.isFinite(minZoom) || !Number.isFinite(maxZoom) || maxZoom < minZoom) return zoom
+  return Math.min(maxZoom, Math.max(minZoom, zoom))
+}

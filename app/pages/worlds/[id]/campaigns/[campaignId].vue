@@ -651,6 +651,17 @@ async function unassignCharacter(entityId: string, title: string) {
               </button>
             </div>
           </div>
+          <!-- Campaign/Party assignment is GM-only (world.campaign.manage, enforced by
+               placement.put). A Player is told who does it instead of being offered an
+               action the server will refuse. Placing an eligible token on a map is a
+               separate, Player-allowed action and is not affected. -->
+          <p
+            v-else
+            class="mt-6 border-t border-[rgba(201,164,90,0.12)] pt-4 text-xs text-[#9f9278]"
+            data-campaign-assignment-note
+          >
+            Your GM assigns characters to this Campaign and its Parties. Ask them to add yours.
+          </p>
         </section>
       </template>
     </div>

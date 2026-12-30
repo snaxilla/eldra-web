@@ -1351,7 +1351,7 @@ function scrollToArticleBuildSection(id: string) {
 
 
 const pageContentClass = computed(() => [
-  'min-w-0 p-6 transition-[margin,max-width] duration-200 ease-out',
+  'min-w-0 p-6 transition-[margin,max-width] duration-200 ease-out max-md:px-3 max-md:pb-6 max-md:pt-2',
   articleRightRailOpen.value
     ? 'mx-0 max-w-none xl:mr-[404px]'
     : 'mx-auto max-w-[1500px]'
@@ -1474,6 +1474,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
 <template>
   <div class="h-full overflow-y-auto bg-transparent">
     <div :class="pageContentClass">
+      <WorldBackLink :world-id="worldId" class="mb-1" />
       <nav
         v-if="authoringActive"
         data-article-build-nav
@@ -1498,8 +1499,8 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
         </div>
       </nav>
       <section class="eldra-ornate-panel eldra-frame-corners eldra-corner-runes overflow-hidden rounded-none border backdrop-blur-xl">
-        <div class="grid gap-0 lg:grid-cols-[460px_minmax(0,1fr)]">
-          <div class="border-b border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.42)] p-5 lg:border-b-0 lg:border-r">
+        <div class="grid grid-cols-1 gap-0 lg:grid-cols-[460px_minmax(0,1fr)]">
+          <div class="border-b border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.42)] p-5 max-md:p-3 lg:border-b-0 lg:border-r">
             <button
               v-if="entityImageUrl"
               type="button"
@@ -1509,7 +1510,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
               <img
                 :src="entityImageUrl"
                 :alt="entity?.title || 'Entity image'"
-                class="aspect-[3/4] w-full object-cover object-[center_15%] transition duration-200 group-hover:scale-[1.02]"
+                class="aspect-[3/4] w-full object-cover object-[center_15%] transition duration-200 group-hover:scale-[1.02] max-md:aspect-[4/3] max-md:object-[center_20%]"
               >
               <div class="border-t border-[rgba(201,164,90,0.22)] px-4 py-3 text-xs uppercase tracking-[0.25em] text-[#9f9278]">
                 Click to view image
@@ -1518,7 +1519,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
 
             <div
               v-else
-              class="flex aspect-[3/4] items-center justify-center rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] text-6xl font-semibold text-[#d8ceb8]"
+              class="flex aspect-[3/4] items-center justify-center rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] text-6xl font-semibold text-[#d8ceb8] max-md:aspect-[5/2] max-md:text-4xl"
             >
               {{ (entity?.title || 'E').slice(0, 2).toUpperCase() }}
             </div>
@@ -1574,7 +1575,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
             </div>
           </div>
 
-          <div class="p-7">
+          <div class="p-7 max-md:p-4">
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div class="text-xs uppercase tracking-[0.35em] text-[#9f9278]">
                 {{ world?.name || 'World' }}
@@ -1724,7 +1725,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
               </div>
             </div>
 
-            <h1 class="mt-4 text-6xl font-semibold tracking-tight text-white">
+            <h1 class="mt-4 text-6xl font-semibold tracking-tight text-white [overflow-wrap:anywhere] max-md:text-4xl">
               {{ entity?.title || 'Entity' }}
             </h1>
 
@@ -1733,7 +1734,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
                 {{ entity?.entity_type || 'entity' }}
               </div>
 
-              <div class="rounded-none border border-stone-500/20 bg-[#171717]/70 px-3 py-1.5 text-sm text-zinc-300">
+              <div class="max-w-full rounded-none border border-stone-500/20 bg-[#171717]/70 px-3 py-1.5 text-sm text-zinc-300 [overflow-wrap:anywhere]">
                 {{ entity?.slug || 'no-slug' }}
               </div>
 

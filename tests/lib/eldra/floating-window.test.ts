@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  clampFoldedWindowRect,
   clampWindowRect,
   defaultWindowRect,
   nudgeWindowRect,
@@ -72,5 +73,19 @@ describe('placement storage', () => {
   })
   it('builds a stable identity', () => {
     expect(windowIdentity('enemy-statblock', 't1')).toBe('enemy-statblock:t1')
+  })
+})
+
+describe('clampFoldedWindowRect', () => {
+  const shortLandscape = { width: 844, height: 390 }
+  it('lets a minimized window move down a screen shorter than the window', () => {
+    const rect = clampFoldedWindowRect({ x: 400, y: 250, width: 420, height: 560 }, shortLandscape)
+    expect(rect.y).toBe(250)
+    // The restored size is kept (only clamped to the viewport as usual).
+    expect(rect.height).toBe(clampWindowRect({ x: 400, y: 250, width: 420, height: 560 }, shortLandscape).height)
+  })
+  it('still keeps the title bar on screen', () => {
+    expect(clampFoldedWindowRect({ x: 400, y: 9999, width: 420, height: 560 }, shortLandscape).y).toBe(390 - 40 - 8)
+    expect(clampFoldedWindowRect({ x: 400, y: -50, width: 420, height: 560 }, shortLandscape).y).toBe(8)
   })
 })

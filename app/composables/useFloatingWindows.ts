@@ -6,6 +6,7 @@
 //
 // Order in `windows` is z-order: the last entry is on top.
 import {
+  clampFoldedWindowRect,
   clampWindowRect,
   defaultWindowRect,
   parseStoredPlacement,
@@ -79,13 +80,14 @@ export function useFloatingWindows(scope: { accountId: Ref<string | null>, world
     const existing = windows.value.find(item => item.id === id)
     if (existing) {
       existing.minimized = false
+      existing.rect = clampWindowRect(existing.rect, viewportSize())
       raise(id)
       return id
     }
     const viewport = viewportSize()
     const stored = readPlacement(id)
     const rect = stored
-      ? clampWindowRect(stored, viewport)
+      ? (stored.minimized ? clampFoldedWindowRect : clampWindowRect)(stored, viewport)
       : defaultWindowRect(windows.value.length, viewport, input.size)
     windows.value.push({ id, kind: input.kind, subject: input.subject, title: input.title, rect, minimized: stored?.minimized ?? false })
     return id
@@ -101,13 +103,15 @@ export function useFloatingWindows(scope: { accountId: Ref<string | null>, world
 
   function setRect(id: string, rect: WindowRect) {
     const entry = windows.value.find(item => item.id === id)
-    if (entry) entry.rect = clampWindowRect(rect, viewportSize())
+    if (entry) entry.rect = (entry.minimized ? clampFoldedWindowRect : clampWindowRect)(rect, viewportSize())
   }
 
   function setMinimized(id: string, minimized: boolean) {
     const entry = windows.value.find(item => item.id === id)
     if (!entry) return
     entry.minimized = minimized
+    // Restored where it was folded, but never partly off-screen.
+    if (!minimized) entry.rect = clampWindowRect(entry.rect, viewportSize())
     persist(id)
   }
 
@@ -119,7 +123,7 @@ export function useFloatingWindows(scope: { accountId: Ref<string | null>, world
   // Keeps every window on screen after the viewport changes.
   function reclamp() {
     const viewport = viewportSize()
-    for (const entry of windows.value) entry.rect = clampWindowRect(entry.rect, viewport)
+    for (const entry of windows.value) entry.rect = (entry.minimized ? clampFoldedWindowRect : clampWindowRect)(entry.rect, viewport)
   }
 
   return { windows, open, close, closeAll, raise, setRect, setMinimized, setTitle, persist, reclamp, minimizedHeight: MINIMIZED_WINDOW_HEIGHT }

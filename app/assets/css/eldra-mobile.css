@@ -1,0 +1,100 @@
+/* Phone layout support (below `md`, 768px). Theme-agnostic: nothing here sets
+   a colour or surface -- those stay with the theme tokens.
+
+   --eldra-mobile-nav-h is the height the World workspace's phone navigation
+   (WorldMobileNav.vue) occupies at the bottom of the screen, safe area
+   included. It is 0 everywhere the bar is not shown (desktop, and pages outside
+   the World workspace, which never set `data-eldra-mobile-nav`). Fixed
+   surfaces -- bottom sheets, the context inspector, docked floating windows --
+   end above the bar by reading it, so no two of them cover each other. */
+:root {
+  --eldra-mobile-nav-h: 0px;
+}
+
+@media (max-width: 767px) {
+  html[data-eldra-mobile-nav] {
+    --eldra-mobile-nav-h: calc(3.5rem + env(safe-area-inset-bottom));
+  }
+}
+
+/* Landscape phones must not inflate text on their own. */
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* iOS Safari zooms the whole page into any focused field whose text is
+   smaller than 16px, and does not zoom back out. On touch phones every text
+   field is at least 16px, so focusing one keeps the layout where it is.
+   Unlayered on purpose: it must win over a component's own `text-sm`. */
+@media (max-width: 767px) and (pointer: coarse) {
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"], [type="button"], [type="submit"], [type="reset"], [type="image"]),
+  select,
+  textarea,
+  [contenteditable="true"] {
+    font-size: max(16px, 1em);
+  }
+}
+
+/* Rendered article and rules prose (.eldra-rich-content, .prose) on phones:
+   wide content scrolls inside its own box instead of widening the page, images
+   never exceed the column, and long unbroken words (names, URLs) wrap. Desktop
+   rendering is left exactly as it was. */
+@media (max-width: 767px) {
+  .eldra-rich-content,
+  .prose {
+    overflow-wrap: anywhere;
+  }
+
+  .eldra-rich-content table,
+  .prose table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .eldra-rich-content img,
+  .prose img {
+    max-width: 100%;
+    height: auto;
+  }
+
+  .eldra-rich-content pre,
+  .prose pre {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
+/* The workspace context drawer is a full-width bottom sheet on phones
+   (WorldEntityContextDrawer.vue's scoped styles); eldra-shell.css pins its
+   desktop rail width with !important and loads after this file, so the phone
+   width matches its !important with a more specific selector. */
+@media (max-width: 767px) {
+  html [data-world-context-rail] {
+    width: 100% !important;
+    max-width: none !important;
+  }
+}
+
+/* A phone held sideways uses the desktop map layout, where the Player turn
+   strip sits between the breadcrumbs and the 380px inspector -- about 350px.
+   There the strip takes the phone's compact sizes (shorter name, smaller
+   portrait, tighter gaps) so its close button stays on screen and nothing
+   slides under the breadcrumbs. Same query as SHORT_TOUCH_LANDSCAPE_QUERY. */
+@media (min-width: 768px) and (max-height: 500px) and (pointer: coarse) {
+  [data-testid="turn-strip"] {
+    column-gap: 0.375rem;
+    max-width: 100%;
+  }
+  [data-testid="turn-strip-current"] {
+    flex-shrink: 1;
+  }
+  [data-testid="turn-strip-current-name"] {
+    max-width: 6rem;
+  }
+  [data-testid="turn-strip-current"] > button:first-child {
+    width: 3.5rem;
+    height: 3.5rem;
+  }
+}

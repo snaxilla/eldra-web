@@ -114,6 +114,7 @@
 // is proficient, and nothing computes a bonus from it: that is the bridge's
 // and the evaluator's work, on the next read of the character.
 
+import { onBeforeRouteLeave } from 'vue-router'
 import { safeRedirectTarget } from '~/utils/safeRedirect'
 import ContentPresentationPanel from '~/components/characters/ContentPresentationPanel.vue'
 import CharacterAbilityScoresPanel from '~/components/characters/CharacterAbilityScoresPanel.vue'
@@ -262,7 +263,22 @@ const compact = computed(() => {
 const draft = reactive(emptyDraft())
 const activeStep = ref<BuilderStepKey>('identity')
 // A half-made character is unsaved work: a GM-directed map change asks instead of moving the viewer.
-useWorkInProgressGuard(() => JSON.stringify(draft) !== JSON.stringify(emptyDraft()))
+const draftHasWork = () => JSON.stringify(draft) !== JSON.stringify(emptyDraft())
+useWorkInProgressGuard(draftHasWork)
+
+// Leaving the creator by any route (the phone nav's Map tab, browser Back, a
+// sidebar link) asks before a half-made character is thrown away -- the same
+// confirm-on-leave the article editor uses. A finished create sets
+// `leavingAfterCreate` so its own redirect to the new sheet never asks.
+let leavingAfterCreate = false
+onBeforeRouteLeave(() => leavingAfterCreate || !draftHasWork() || window.confirm('Leave character creation? Your choices so far will be lost.'))
+function onBeforeUnload(event: BeforeUnloadEvent) {
+  if (leavingAfterCreate || !draftHasWork()) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+onMounted(() => window.addEventListener('beforeunload', onBeforeUnload))
+onBeforeUnmount(() => window.removeEventListener('beforeunload', onBeforeUnload))
 
 // The picker speaks in composite (packageId::slug) keys -- never bare slugs,
 // which can collide across packs. See characterBuilderSelection.ts.
@@ -615,6 +631,15 @@ const STAGE_BLURBS: Partial<Record<BuilderStepKey, string>> = {
 
 const stageNav = computed(() => steps.value.map((step) => ({ ...step, icon: STAGE_ICONS[step.key] })))
 
+// Each stage starts at its top: the stage pane is one scroller shared by every
+// stage, so without this a stage opened from far down the previous one (a
+// long species or background list, on a phone especially) opens mid-way or at
+// its bottom. Selections live in `draft`, so nothing chosen is lost.
+const stageScroller = ref<HTMLElement | null>(null)
+watch(activeStep, () => {
+  if (stageScroller.value) stageScroller.value.scrollTop = 0
+})
+
 function goTo(step: BuilderStepKey) {
   activeStep.value = step
 }
@@ -648,6 +673,7 @@ async function createCharacter() {
       `/api/worlds/${worldId.value}/characters/create-v2`,
       { method: 'POST', body: payload }
     )
+    leavingAfterCreate = true
 
     if (inviteReturnPath.value) {
       await navigateTo(inviteReturnPath.value)
@@ -703,7 +729,7 @@ async function createCharacter() {
       <div class="flex min-h-0 min-w-0 flex-1 flex-col">
         <!-- ================= toolbar: title / progress / Back-Next ================ -->
         <header
-          class="relative z-30 shrink-0 px-3 pb-2 pt-3 max-md:pl-14 sm:px-6"
+          class="relative z-30 shrink-0 px-3 pb-2 pt-3 sm:px-6"
         >
           <div class="flex items-center gap-3">
             <div class="hidden min-w-0 flex-1 xl:block">
@@ -806,6 +832,7 @@ async function createCharacter() {
 
         <!-- ============================= stage content ============================= -->
         <div
+          ref="stageScroller"
           class="min-h-0 flex-1 overflow-y-auto px-3 pb-10 sm:px-6"
           :class="compact ? 'pt-2' : 'pt-4'"
         >
@@ -846,7 +873,7 @@ async function createCharacter() {
                 <div
                   v-if="compact && ['identity', 'class', 'background'].includes(activeStep)"
                   aria-hidden="true"
-                  class="h-[16vh] shrink-0"
+                  class="-order-2 h-[16vh] shrink-0"
                 />
 
                 <!-- ============ IDENTITY: name + species roster | species hero ============ -->
@@ -1201,8 +1228,14 @@ async function createCharacter() {
                   </div>
                 </div>
 
-                <!-- Below xl the side panel is hidden: keep "who am I building" as a slim strip. -->
-                <div class="mt-5 xl:hidden">
+                <!-- Below xl the side panel is hidden: keep "who am I building" as a slim strip.
+                     On a phone's Identity stage it leads (under the artwork spacer), so the name
+                     field is found before the species list rather than after all of it. -->
+                <div
+                  class="xl:hidden"
+                  :class="compact && activeStep === 'identity' ? '-order-1 mb-5' : 'mt-5'"
+                  data-creator-summary-strip
+                >
                   <CharacterPreviewPanel
                     :name="draft.name"
                     :rows="previewRows"

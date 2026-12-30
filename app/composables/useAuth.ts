@@ -1,4 +1,5 @@
 import { resolveAccessFlag } from '~/utils/directusAccess'
+import { MAP_VIEW_MEMORY_PREFIX } from '~/components/world/worldMapViewport'
 
 type EldraUserRole = {
   id?: string
@@ -179,6 +180,18 @@ export function useAuth() {
     }
   }
 
+  function clearSessionViewMemory() {
+    useState<string | null>('world-last-map-route', () => null).value = null
+    if (!import.meta.client) return
+    try {
+      for (const key of Object.keys(sessionStorage)) {
+        if (key.startsWith(MAP_VIEW_MEMORY_PREFIX)) sessionStorage.removeItem(key)
+      }
+    } catch {
+      // Storage unavailable: nothing was remembered either.
+    }
+  }
+
   async function logout() {
     await $fetch<unknown, '/api/auth/logout'>('/api/auth/logout', {
       method: 'POST',
@@ -189,6 +202,11 @@ export function useAuth() {
     // signed-out state is visible: nothing from this session may keep
     // receiving (or displaying) character activity.
     closeCharacterLiveSync()
+
+    // Mobile pass: per-session navigation memory -- the last map route the
+    // phone navigation returns to, and each map's remembered camera -- belongs
+    // to this session and never carries over to the next account in this tab.
+    clearSessionViewMemory()
 
     state.value.ready = true
     state.value.authenticated = false

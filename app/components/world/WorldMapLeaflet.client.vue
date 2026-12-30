@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import 'leaflet/dist/leaflet.css'
 import type { LayerObject, SceneLayer, SceneModel } from '~/lib/eldra/scene'
-import { computeCoverZoom, computeZoomFraction, pinReferenceZoom, shouldRefitOnResize } from './worldMapViewport'
+import { clampRememberedZoom, computeCoverZoom, computeZoomFraction, parseRememberedMapView, pinReferenceZoom, shouldRefitOnResize } from './worldMapViewport'
 import {
   extentFocusZoom,
   focusBoundsPaddingPx,
@@ -306,6 +306,11 @@ const props = defineProps<{
   // a panel, and (b) center the initial view in the visible area. Never
   // affects map coordinates, emitted coords, or scene data.
   viewportInsets?: { left?: number; right?: number } | null
+  // Mobile pass: sessionStorage key under which the last view the USER chose
+  // is remembered and restored on the next mount instead of the automatic fit
+  // (worldMapViewport.ts's mapViewMemoryKey). Absent = no memory, exactly as
+  // before. View-only; never affects map coordinates or scene data.
+  viewMemoryKey?: string | null
   // "Bring this object into view" -- set by the page when a Layers panel
   // object row is clicked. A NEW object (fresh `nonce`) per click, so
   // clicking the already-selected row refocuses it. View-only: never
@@ -947,6 +952,7 @@ async function ensureMap() {
   map.on('zoomend moveend', () => {
     if (programmaticViewDepth > 0) return
     hasUserInteracted = true
+    rememberView()
   })
 
   markerLayer = L.layerGroup().addTo(map)
@@ -2722,8 +2728,44 @@ function applyFit(zoom: number) {
 // from renderMap()'s own synchronous attempt, or from the ResizeObserver
 // below once the container's real size is observed. No bogus zoom is
 // ever applied in the meantime.
+// ---- remembered view (mobile pass) ---------------------------------------------
+function rememberView() {
+  if (!map || !props.viewMemoryKey) return
+  try {
+    const center = map.getCenter()
+    sessionStorage.setItem(props.viewMemoryKey, JSON.stringify({ lat: center.lat, lng: center.lng, zoom: map.getZoom() }))
+  } catch {
+    // Storage unavailable: the view simply is not remembered.
+  }
+}
+
+// Restores the remembered view once per mount, in place of the cover-fit. It
+// counts as the user's own choice (they made it), so later resizes keep it.
+let restoredView = false
+function restoreRememberedView(): boolean {
+  if (restoredView || !map || !props.viewMemoryKey) return false
+  let stored: string | null = null
+  try {
+    stored = sessionStorage.getItem(props.viewMemoryKey)
+  } catch {
+    return false
+  }
+  const view = parseRememberedMapView(stored)
+  if (!view || getCoverZoom(currentBounds) === null) return false
+  const zoom = clampRememberedZoom(view.zoom, map.getMinZoom(), map.getMaxZoom())
+  withProgrammaticViewChange(() => {
+    map.setMaxBounds(insetMaxBounds(zoom))
+    map.options.maxBoundsViscosity = 1.0
+    map.setView([view.lat, view.lng], zoom, { animate: false })
+  })
+  restoredView = true
+  hasUserInteracted = true
+  return true
+}
+
 function attemptInitialFit() {
   if (!map || !currentBounds || !shouldRefitOnResize(hasUserInteracted)) return
+  if (restoreRememberedView()) return
   const zoom = getCoverZoom(currentBounds)
   if (zoom === null) return
   applyFit(zoom)

@@ -67,6 +67,8 @@
 import ChatPanel from '~/components/chat/ChatPanel.vue'
 import CharacterSheetRollRailEntry from '~/components/characters/CharacterSheetRollRailEntry.vue'
 import WorldManualDiceRack from '~/components/world/WorldManualDiceRack.vue'
+import { isShortTouchLandscape } from '~/composables/usePhoneLayout'
+import CharacterSheetBottomSheet from '~/components/characters/CharacterSheetBottomSheet.vue'
 import type { ManualDieOption } from '~/lib/rolls/requests'
 import type { RollEventRecord } from '~/lib/rolls/types'
 
@@ -119,6 +121,9 @@ const chatTab = computed(() => mounted.value && chat.state.value.open && !chat.s
 let narrowQuery: MediaQueryList | null = null
 function onNarrowChange() {
   narrow.value = Boolean(narrowQuery?.matches)
+  // Mobile pass: on a phone the tray is a bar under the sheet that opens as a
+  // bottom sheet, so it always starts closed rather than covering the sheet.
+  if (narrow.value) collapsed.value = true
 }
 
 onMounted(() => {
@@ -127,6 +132,9 @@ onMounted(() => {
   narrowQuery = window.matchMedia('(max-width: 767px)')
   narrowQuery.addEventListener('change', onNarrowChange)
   onNarrowChange()
+  // A phone held sideways shows this rail as the desktop column: it starts
+  // collapsed there so the sheet keeps the short screen's width.
+  if (isShortTouchLandscape()) collapsed.value = true
 })
 onBeforeUnmount(() => {
   embedded.value = false
@@ -134,13 +142,36 @@ onBeforeUnmount(() => {
 })
 
 watch(chatTab, (isChat) => {
-  if (isChat) collapsed.value = false
+  // On a phone Chat has its own full-height panel; opening it never opens the tray.
+  if (isChat && !narrow.value) collapsed.value = false
 }, { immediate: true })
 
 function toggleCollapsed() {
   collapsed.value = !collapsed.value
   // A collapsed rail is not showing Chat.
-  if (collapsed.value && chatTab.value) chat.setOpen(false)
+  if (collapsed.value && chatTab.value && !narrow.value) chat.setOpen(false)
+}
+
+// Phone tray: focus moves into it on open and back to the bar on close --
+// only after the tray was actually shown, so the initial "start closed" on a
+// phone never pulls focus to the bar on page load.
+const rollBar = ref<HTMLButtonElement | null>(null)
+const trayNav = ref<HTMLElement | null>(null)
+let trayShown = false
+watch(collapsed, async (isCollapsed, wasCollapsed) => {
+  if (!narrow.value || isCollapsed === wasCollapsed) return
+  if (isCollapsed && !trayShown) return
+  trayShown = !isCollapsed
+  await nextTick()
+  if (isCollapsed) rollBar.value?.focus({ preventScroll: true })
+  else trayNav.value?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true })
+})
+
+function onTrayKeydown(event: KeyboardEvent) {
+  if (!narrow.value || event.key !== 'Escape' || collapsed.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  collapsed.value = true
 }
 
 function openChat() {
@@ -150,14 +181,71 @@ function openChat() {
 </script>
 
 <template>
+  <!-- Phone (mobile pass): a bar beneath the sheet (CharacterSheetView reverses
+       its row into a column below `md`) showing the latest result; the full tray
+       -- the same nav below, unchanged -- opens in a bottom sheet. Before the
+       breakpoint is known the rail is hidden on phones, so the desktop column
+       never flashes there. Wider screens render exactly what they did. -->
   <div
-    class="relative z-40 h-full shrink-0 transition-[width] duration-200 motion-reduce:transition-none"
-    :class="collapsed ? 'w-14' : 'w-80'"
+    :class="narrow
+      ? 'w-full shrink-0'
+      : ['relative z-40 h-full shrink-0 transition-[width] duration-200 motion-reduce:transition-none max-md:hidden', collapsed ? 'w-14' : 'w-80']"
   >
+    <button
+      v-if="narrow"
+      ref="rollBar"
+      type="button"
+      class="flex h-12 w-full items-center gap-3 border-t border-eldra-accent/20 bg-eldra-ink/80 px-3 text-left text-eldra-text-soft backdrop-blur-md focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright"
+      :aria-expanded="!collapsed"
+      :aria-label="latestRoll ? `Open Roll Tray. Latest roll: ${latestRoll.label}, ${latestRoll.total}` : 'Open Roll Tray'"
+      data-roll-bar
+      @click="collapsed = false"
+    >
+      <UIcon
+        name="i-lucide-dices"
+        class="size-5 shrink-0"
+      />
+      <span class="shrink-0 text-xs font-semibold uppercase tracking-[0.16em]">Rolls</span>
+      <span
+        v-if="pending"
+        class="min-w-0 flex-1 truncate text-sm text-eldra-text-faint"
+      >Rolling…</span>
+      <span
+        v-else-if="error"
+        class="min-w-0 flex-1 truncate text-sm text-red-200"
+      >Roll failed</span>
+      <span
+        v-else-if="latestRoll"
+        class="min-w-0 flex-1 truncate text-sm text-eldra-text-strong"
+      >{{ latestRoll.label }}</span>
+      <span
+        v-else
+        class="min-w-0 flex-1 truncate text-sm text-eldra-text-faint"
+      >No rolls yet</span>
+      <span
+        v-if="latestRoll && !pending"
+        class="shrink-0 font-mono text-lg font-semibold tabular-nums text-eldra-text-strong"
+        data-roll-bar-total
+      >{{ latestRoll.total }}</span>
+      <UIcon
+        name="i-lucide-chevron-up"
+        class="size-4 shrink-0"
+      />
+    </button>
+
+    <component
+      :is="narrow ? CharacterSheetBottomSheet : 'div'"
+      v-bind="narrow ? { open: !collapsed, label: 'Roll Tray' } : { class: 'contents' }"
+      @close="collapsed = true"
+    >
     <nav
+      ref="trayNav"
       aria-label="Roll Tray"
-      class="eldra-roll-rail absolute inset-y-0 left-0 flex h-full flex-col border-r border-eldra-accent/20 bg-eldra-ink/80 backdrop-blur-md transition-[width] duration-200 motion-reduce:transition-none"
-      :class="collapsed ? 'w-14' : 'w-80'"
+      class="eldra-roll-rail flex flex-col border-eldra-accent/20 bg-eldra-ink/80 backdrop-blur-md"
+      :class="narrow
+        ? 'relative h-full w-full bg-eldra-ink/95'
+        : ['absolute inset-y-0 left-0 h-full border-r transition-[width] duration-200 motion-reduce:transition-none', collapsed ? 'w-14' : 'w-80']"
+      @keydown="onTrayKeydown"
     >
       <button
         type="button"
@@ -365,5 +453,6 @@ function openChat() {
         </div>
       </template>
     </nav>
+    </component>
   </div>
 </template>

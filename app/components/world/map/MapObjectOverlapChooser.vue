@@ -42,11 +42,19 @@ const style = computed(() => ({
   left: `${Math.min(props.clientX, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 240)}px`,
   top: `${Math.min(props.clientY, (typeof window !== 'undefined' ? window.innerHeight : 800) - 200)}px`,
 }))
+
+// Mobile pass: the chooser takes focus when it opens, so Escape (handled on the
+// backdrop) works without a click first and keyboard users land on a choice.
+const menu = ref<HTMLElement | null>(null)
+onMounted(() => {
+  menu.value?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true })
+})
 </script>
 
 <template>
   <div class="fixed inset-0 z-50" @click.self="emit('close')" @keydown.escape="emit('close')">
     <div
+      ref="menu"
       class="eldra-ornate-panel eldra-glass-surface absolute w-56 rounded-none border p-2"
       :style="style"
       role="menu"
@@ -60,7 +68,7 @@ const style = computed(() => ({
         :key="`${candidate.kind}-${candidate.objectId}`"
         type="button"
         role="menuitem"
-        class="flex w-full items-center justify-between gap-2 rounded-none px-2 py-1.5 text-left text-xs text-eldra-text-soft transition hover:bg-eldra-accent/14 hover:text-eldra-text-strong"
+        class="flex w-full items-center justify-between gap-2 rounded-none px-2 py-1.5 text-left text-xs text-eldra-text-soft transition hover:bg-eldra-accent/14 hover:text-eldra-text-strong focus-visible:bg-eldra-accent/14 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright pointer-coarse:min-h-11"
         @click="emit('choose', candidate)"
       >
         <span class="truncate">{{ candidate.label }}</span>
@@ -68,7 +76,7 @@ const style = computed(() => ({
       </button>
       <button
         type="button"
-        class="mt-1 w-full rounded-none border-t border-eldra-accent/18 px-2 py-1.5 text-left text-[11px] text-eldra-text-faint transition hover:text-eldra-text-strong"
+        class="mt-1 w-full rounded-none border-t border-eldra-accent/18 px-2 py-1.5 text-left text-[11px] text-eldra-text-faint transition hover:text-eldra-text-strong focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright pointer-coarse:min-h-11"
         @click="emit('close')"
       >
         Cancel

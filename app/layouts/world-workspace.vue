@@ -4,6 +4,9 @@
 // individual page, is its home).
 import WorldDiceOverlay from '~/components/world/WorldDiceOverlay.vue'
 import WorldActivationHost from '~/components/world/WorldActivationHost.vue'
+import WorldMobileNav from '~/components/world/WorldMobileNav.vue'
+import { isShortTouchLandscape } from '~/composables/usePhoneLayout'
+import { worldNavItems } from '~/lib/eldra/world-nav'
 import { isCharacterSheetSurface, resolveWorldWorkspacePageKey } from '~/lib/eldra/world-workspace-page-key'
 import { worldDataCacheKey } from '~/lib/eldra/world-cache-keys'
 import { canOfferShowBackground, shouldRestoreOnEscape } from '~/lib/eldra/world-show-background'
@@ -73,6 +76,13 @@ watch(
   { immediate: true }
 )
 
+// Mobile pass: a phone in landscape gets the desktop layout, where the
+// expanded rail would take a third of a ~390px-tall screen -- it starts
+// collapsed there, once per load; the toggle still opens it.
+onMounted(() => {
+  if (isShortTouchLandscape() && !leftCollapsed.value) leftCollapsed.value = true
+})
+
 function toggleWorkspaceSidebar() {
   leftCollapsed.value = !leftCollapsed.value
   preSheetCollapsed.value = null
@@ -87,17 +97,23 @@ function toggleWorkspaceSidebar() {
 // mobile app behaves. `leftCollapsed` itself is untouched and still governs
 // desktop's collapsed-vs-expanded width exactly as before.
 const mobileDrawerOpen = ref(false)
-const hamburgerButtonRef = ref<HTMLButtonElement | null>(null)
 const mobileDrawerRef = ref<HTMLElement | null>(null)
 
-function openMobileDrawer() {
+// Mobile pass: the drawer is opened from the phone navigation's More tab
+// (WorldMobileNav.vue), which replaced the floating hamburger -- one bar, not a
+// bar plus a launcher. Focus goes back to whatever opened it.
+let mobileDrawerOpener: HTMLElement | null = null
+
+function openMobileDrawer(opener?: HTMLElement) {
+  mobileDrawerOpener = opener ?? null
   mobileDrawerOpen.value = true
 }
 
 function closeMobileDrawer() {
   if (!mobileDrawerOpen.value) return
   mobileDrawerOpen.value = false
-  hamburgerButtonRef.value?.focus()
+  mobileDrawerOpener?.focus()
+  mobileDrawerOpener = null
 }
 
 watch(() => route.path, () => {
@@ -196,6 +212,21 @@ watch(
 )
 
 const canBuild = computed(() => Array.isArray(world.value?.capabilities) && world.value.capabilities.includes('world.entity.edit'))
+
+// The phone navigation's More label and section matching read the same gated
+// destination list the sidebar renders.
+const { isAdmin } = useAuth()
+const mobileNavItems = computed(() => worldNavItems(worldId.value, {
+  isPlatformAdmin: isAdmin.value,
+  capabilities: Array.isArray(world.value?.capabilities) ? world.value.capabilities : []
+}))
+
+// Marks the document while the phone navigation can show, which is what sets
+// `--eldra-mobile-nav-h` (eldra-mobile.css) to the bar's height below `md`.
+// Fixed surfaces anywhere on the page (sheets, the inspector, floating windows)
+// end above the bar by reading that variable. Rendered on the server too, so
+// the first paint already leaves room.
+useHead({ htmlAttrs: { 'data-eldra-mobile-nav': '' } })
 
 watch(canBuild, (allowed) => {
   if (!allowed && mode.value === 'build') {
@@ -460,7 +491,7 @@ watch(showBackgroundActive, (active) => {
 </script>
 
 <template>
-  <div class="eldra-workspace-ground h-screen w-screen overflow-hidden text-eldra-text">
+  <div class="eldra-workspace-ground h-dvh w-screen overflow-hidden text-eldra-text">
     <!-- `[grid-template-rows:minmax(0,1fr)]` (Character Creator V3 scroll/navigation repair --
          ACTUAL ROOT CAUSE of "scrolling does not work," confirmed by walking this element's own
          ancestor chain in the running app): this grid declared columns but never rows, so its one
@@ -556,24 +587,8 @@ watch(showBackgroundActive, (active) => {
         </button>
       </div>
 
-      <!-- Hamburger trigger: shell-owned, floats over page content, hidden
-           at `md`+. Content pages are untouched, so this is the only new
-           control surface Phase 0 introduces into the visible page. -->
-      <button
-        v-if="!mobileDrawerOpen"
-        ref="hamburgerButtonRef"
-        type="button"
-        class="fixed left-3 z-[90] inline-flex h-11 w-11 items-center justify-center rounded-none border border-eldra-accent/32 bg-eldra-panel/86 text-eldra-text shadow-[0_8px_24px_rgba(0,0,0,0.4)] backdrop-blur transition hover:border-eldra-accent/55 md:hidden"
-        style="top: calc(0.75rem + env(safe-area-inset-top));"
-        aria-label="Open navigation"
-        aria-haspopup="dialog"
-        :aria-expanded="mobileDrawerOpen"
-        @click="openMobileDrawer"
-      >
-        <UIcon name="i-lucide-menu" class="h-5 w-5" />
-      </button>
 
-      <div class="min-w-0 overflow-hidden relative" :class="mapInsetClass">
+      <div class="relative min-w-0 overflow-hidden max-md:pb-[var(--eldra-mobile-nav-h,0px)]" :class="mapInsetClass">
         <div
           class="relative h-full w-full overflow-hidden motion-safe:transition-opacity motion-safe:duration-300 motion-reduce:transition-none"
           :class="showBackgroundActive ? 'pointer-events-none opacity-0' : 'opacity-100'"
@@ -603,7 +618,7 @@ watch(showBackgroundActive, (active) => {
           type="button"
           data-show-background-toggle
           class="absolute z-[90] inline-flex h-11 w-11 items-center justify-center rounded-none border border-eldra-accent/32 bg-eldra-panel/86 text-eldra-text shadow-[0_8px_24px_rgba(0,0,0,0.4)] backdrop-blur transition hover:border-eldra-accent/55 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright"
-          style="bottom: calc(0.75rem + env(safe-area-inset-bottom)); left: calc(0.75rem + env(safe-area-inset-left));"
+          style="bottom: calc(0.75rem + max(var(--eldra-mobile-nav-h, 0px), env(safe-area-inset-bottom))); left: calc(0.75rem + env(safe-area-inset-left));"
           :aria-pressed="showBackgroundActive"
           :aria-label="showBackgroundActive ? 'Restore content' : 'Show background'"
           :title="showBackgroundActive ? 'Restore content' : 'Show background'"
@@ -613,6 +628,15 @@ watch(showBackgroundActive, (active) => {
         </button>
       </div>
     </div>
+
+    <WorldMobileNav
+      v-if="worldId"
+      :world-id="worldId"
+      :items="mobileNavItems"
+      :is-map-page="isFullBleedMap"
+      :more-open="mobileDrawerOpen"
+      @open-more="openMobileDrawer"
+    />
 
     <WorldDiceOverlay />
     <!-- GM-directed "Bring Players to Map": reaches the viewer on any page of this World. -->

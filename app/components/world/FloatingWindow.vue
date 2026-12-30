@@ -15,6 +15,11 @@ const props = defineProps<{
   // Themed translucent glass (the character sheet, whose own surfaces are glass
   // over the map) instead of the opaque ink slab.
   glass?: boolean
+  // Phone layout (mobile pass): the host lays the window out as a full-width
+  // panel above the phone navigation, or as a bar when folded away. `dockStyle`
+  // is that placement; dragging, resizing and arrow-key nudging do not apply.
+  docked?: boolean
+  dockStyle?: Record<string, string>
 }>()
 
 const emit = defineEmits<{
@@ -29,16 +34,16 @@ function viewport() {
   return { width: window.innerWidth, height: window.innerHeight }
 }
 
-const style = computed(() => ({
+const style = computed(() => props.docked && props.dockStyle ? { ...props.dockStyle, zIndex: 70 + props.order } : {
   left: `${props.rect.x}px`,
   top: `${props.rect.y}px`,
   width: `${props.rect.width}px`,
   height: props.minimized ? `${MINIMIZED_WINDOW_HEIGHT}px` : `${props.rect.height}px`,
   zIndex: 70 + props.order
-}))
+})
 
 function startGesture(event: PointerEvent, mode: 'move' | 'resize') {
-  if (event.button !== 0) return
+  if (props.docked || event.button !== 0) return
   if (mode === 'move' && (event.target as HTMLElement).closest('button')) return
   emit('focus')
   event.preventDefault()
@@ -66,7 +71,7 @@ function startGesture(event: PointerEvent, mode: 'move' | 'resize') {
 }
 
 function onHeaderKeydown(event: KeyboardEvent) {
-  if ((event.target as HTMLElement).closest('button')) return
+  if (props.docked || (event.target as HTMLElement).closest('button')) return
   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
   event.preventDefault()
   emit('update:rect', nudgeWindowRect(props.rect, event.key as NudgeKey, event.shiftKey && !props.minimized, viewport()))
@@ -84,6 +89,12 @@ function onWindowKeydown(event: KeyboardEvent) {
     emit('minimize', true)
   }
 }
+
+// A docked window folded into a bar opens again from a tap anywhere on its bar.
+function onHeaderClick(event: MouseEvent) {
+  if (!props.docked || !props.minimized || (event.target as HTMLElement).closest('button')) return
+  emit('minimize', false)
+}
 </script>
 
 <template>
@@ -99,21 +110,23 @@ function onWindowKeydown(event: KeyboardEvent) {
     @keydown="onWindowKeydown"
   >
     <header
-      class="flex h-10 shrink-0 cursor-move touch-none select-none items-center gap-2 border-b border-eldra-accent/20 px-3 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent"
-      :class="props.glass ? 'eldra-floating-window-title' : 'bg-eldra-panel'"
-      tabindex="0"
-      aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Shift+ArrowLeft Shift+ArrowRight Shift+ArrowUp Shift+ArrowDown"
-      :title="'Drag to move. With this bar focused, arrow keys move and Shift+arrow keys resize.'"
+      class="flex shrink-0 select-none items-center gap-2 border-b border-eldra-accent/20 px-3 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent"
+      :class="[props.glass ? 'eldra-floating-window-title' : 'bg-eldra-panel', props.docked ? 'h-11 cursor-pointer' : 'h-10 cursor-move touch-none']"
+      :tabindex="props.docked ? undefined : 0"
+      :aria-keyshortcuts="props.docked ? undefined : 'ArrowLeft ArrowRight ArrowUp ArrowDown Shift+ArrowLeft Shift+ArrowRight Shift+ArrowUp Shift+ArrowDown'"
+      :title="props.docked ? undefined : 'Drag to move. With this bar focused, arrow keys move and Shift+arrow keys resize.'"
       data-floating-window-header
       @pointerdown="startGesture($event, 'move')"
       @keydown="onHeaderKeydown"
+      @click="onHeaderClick"
     >
       <h2 class="min-w-0 flex-1 truncate text-sm font-semibold text-eldra-text-strong">
         {{ title }}
       </h2>
       <button
         type="button"
-        class="grid size-7 place-items-center text-eldra-text-muted hover:bg-white/[0.08] hover:text-eldra-text-strong"
+        class="grid place-items-center text-eldra-text-muted hover:bg-white/[0.08] hover:text-eldra-text-strong"
+        :class="props.docked ? 'size-11 -mr-1' : 'size-7 pointer-coarse:size-10'"
         :aria-label="minimized ? `Restore ${title}` : `Minimize ${title}`"
         :aria-expanded="!minimized"
         data-floating-window-minimize
@@ -126,7 +139,8 @@ function onWindowKeydown(event: KeyboardEvent) {
       </button>
       <button
         type="button"
-        class="grid size-7 place-items-center text-eldra-text-muted hover:bg-white/[0.08] hover:text-eldra-text-strong"
+        class="grid place-items-center text-eldra-text-muted hover:bg-white/[0.08] hover:text-eldra-text-strong"
+        :class="props.docked ? 'size-11 -mr-2' : 'size-7 pointer-coarse:size-10'"
         :aria-label="`Close ${title}`"
         data-floating-window-close
         @click="emit('close')"
@@ -148,7 +162,7 @@ function onWindowKeydown(event: KeyboardEvent) {
     </div>
 
     <div
-      v-show="!minimized"
+      v-show="!minimized && !props.docked"
       class="absolute bottom-0 right-0 size-4 cursor-nwse-resize touch-none border-b-2 border-r-2 border-eldra-accent/55"
       aria-hidden="true"
       data-floating-window-resize

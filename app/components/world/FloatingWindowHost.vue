@@ -110,6 +110,42 @@ onBeforeUnmount(() => {
 function onRect(id: string, rect: WindowRect) {
   registry.setRect(id, rect)
 }
+
+// ---- Phone layout (mobile pass) -------------------------------------------------
+// Desktop window geometry does not survive a phone: a 440px sheet window on a
+// 390px screen is a panel you cannot move out of the way. Below `md` the SAME
+// windows (same registry, same identities, same content) are laid out instead:
+// the frontmost open one fills the screen above the phone navigation, and every
+// other one is folded into a bar stacked just above the navigation -- tap a bar
+// to bring that window forward. Nothing about the registry's own state changes
+// (a window behind the front one is shown as a bar, not minimized), so going
+// back to a wide screen restores every window exactly where it was.
+const isPhone = usePhoneLayout()
+const PHONE_BAR_HEIGHT = 44
+
+const frontId = computed(() => [...registry.windows.value].reverse().find(entry => !entry.minimized)?.id ?? null)
+
+function shownMinimized(entry: { id: string, minimized: boolean }): boolean {
+  return entry.minimized || (isPhone.value && entry.id !== frontId.value)
+}
+
+const phoneBars = computed(() => (isPhone.value ? registry.windows.value.filter(shownMinimized).map(entry => entry.id) : []))
+
+function dockStyle(id: string): Record<string, string> | undefined {
+  if (!isPhone.value) return undefined
+  const nav = 'var(--eldra-mobile-nav-h, 0px)'
+  const bar = phoneBars.value.indexOf(id)
+  if (bar >= 0) {
+    return { left: '0px', right: '0px', top: 'auto', bottom: `calc(${nav} + ${bar * PHONE_BAR_HEIGHT}px)`, width: 'auto', height: `${PHONE_BAR_HEIGHT}px` }
+  }
+  return { left: '0px', right: '0px', top: 'env(safe-area-inset-top)', bottom: `calc(${nav} + ${phoneBars.value.length * PHONE_BAR_HEIGHT}px)`, width: 'auto', height: 'auto' }
+}
+
+function onMinimize(id: string, minimized: boolean) {
+  registry.setMinimized(id, minimized)
+  // On a phone, opening a bar also brings that window to the front.
+  if (!minimized && isPhone.value) registry.raise(id)
+}
 </script>
 
 <template>
@@ -119,12 +155,14 @@ function onRect(id: string, rect: WindowRect) {
       :key="entry.id"
       :title="entry.title"
       :rect="entry.rect"
-      :minimized="entry.minimized"
+      :minimized="shownMinimized(entry)"
       :order="order"
       :glass="entry.kind === 'character-sheet'"
+      :docked="isPhone"
+      :dock-style="dockStyle(entry.id)"
       @update:rect="onRect(entry.id, $event)"
       @gesture-end="registry.persist(entry.id)"
-      @minimize="registry.setMinimized(entry.id, $event)"
+      @minimize="onMinimize(entry.id, $event)"
       @focus="registry.raise(entry.id)"
       @close="registry.close(entry.id)"
     >

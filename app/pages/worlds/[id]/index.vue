@@ -8,7 +8,6 @@ import { useBringPlayers } from '~/composables/useBringPlayers'
 import MapToolRibbon, { type MapRibbonControl } from '~/components/world/map/MapToolRibbon.vue'
 import MapMyCharacterPicker, { type MyCharacterOption } from '~/components/world/map/MapMyCharacterPicker.vue'
 import { ribbonControls, splitRibbonForNarrow, toolPanelTransition, type MapRibbonControlId, type MapRibbonFacts, type MapToolPanel } from '~/lib/eldra/map-tool-panels'
-import { OWNABLE_CHARACTER_ENTITY_TYPES, isOwnableCharacterEntityType } from '~/lib/characters/ownable-entity-types'
 import { useWorkInProgressGuard } from '~/composables/useWorkInProgressGuard'
 import MapBringPlayersPanel from '~/components/world/map/MapBringPlayersPanel.vue'
 import FloatingWindowHost from '~/components/world/FloatingWindowHost.vue'
@@ -58,6 +57,7 @@ import {
 // above: a genuinely NEW import should not add to the pre-existing
 // "imports after definePageMeta" debt count.
 import MapObjectOverlapChooser, { type OverlapCandidate } from '~/components/world/map/MapObjectOverlapChooser.vue'
+import { mapViewMemoryKey } from '~/components/world/worldMapViewport'
 import MapPartyRail from '~/components/world/map/MapPartyRail.vue'
 import MapAddTokenPanel from '~/components/world/map/MapAddTokenPanel.vue'
 import MapTokenControls from '~/components/world/map/MapTokenControls.vue'
@@ -115,6 +115,8 @@ const route = useRoute()
 const router = useRouter()
 const worldId = computed(() => String(route.params.id || ''))
 const selectedMapSlug = computed(() => String(route.query.map || ''))
+// Below `md`: the phone layout (see "Phone layout (mobile pass)" further down).
+const isPhone = usePhoneLayout()
 
 // Universal Move tool -- 'move' is a genuinely new tool (image-editor-style:
 // pointerdown on an object selects it, drag previews/commits a translation,
@@ -2898,7 +2900,9 @@ const inspectorOpen = computed(() => Boolean(
 // How far the rail must stand off the right edge to clear whatever is open.
 const rightPanelWidth = computed(() => {
   if (showPinEditor.value || showImageOverlayEditor.value || selectedRoad.value || editingLabelDraft.value) return 420
-  return inspectorOpen.value ? 380 : 0
+  // On a phone the inspector is a bottom sheet (WorldEntityContextDrawer), so it
+  // takes no width from the right edge.
+  return inspectorOpen.value && !isPhone.value ? 380 : 0
 })
 
 const selectedPinReadMoreUrl = computed(() => {
@@ -3045,38 +3049,23 @@ watch(switchPrompt, async (prompt) => {
 // widens it. Needs no Party, Campaign placement or token; the sheet opens in the
 // floating-window system, keyed by character, so the shortcut, a token and the
 // Party rail all raise the same window.
-const myCharacters = ref<MyCharacterOption[]>([])
-const myCharactersStatus = ref<'loading' | 'ready' | 'error'>('loading')
-let myCharactersRead = 0
-
-async function loadMyCharacters(): Promise<MyCharacterOption[] | null> {
-  const read = ++myCharactersRead
-  myCharactersStatus.value = 'loading'
-  const accountId = encounterAuth.state.value.accountId ? String(encounterAuth.state.value.accountId) : ''
-  try {
-    type CharacterRow = { id: string | number; title?: string; entity_type?: string; entityType?: string; owner_account_id?: string | null; ownerAccountId?: string | null; imageUrl?: string | null; image_url?: string | null }
-    const rows = await $fetch<CharacterRow[]>(`/api/worlds/${worldId.value}/entities`, {
-      query: { summary: 1, type: OWNABLE_CHARACTER_ENTITY_TYPES.join(',') },
-    })
-    if (read !== myCharactersRead) return null
-    const mine = (Array.isArray(rows) ? rows : [])
-      .filter((row) => accountId
-        && isOwnableCharacterEntityType(row?.entity_type ?? row?.entityType)
-        && String(row?.owner_account_id ?? row?.ownerAccountId ?? '') === accountId)
-      .map((row) => ({ id: String(row.id), name: String(row.title || 'Character'), imageUrl: (row.imageUrl || row.image_url || null) as string | null }))
-      .sort((a, b) => a.name.localeCompare(b.name))
-    myCharacters.value = mine
-    myCharactersStatus.value = 'ready'
-    return mine
-  } catch {
-    if (read === myCharactersRead) myCharactersStatus.value = 'error'
-    return null
-  }
-}
+// The list itself (and its stale-read guard) is useMyCharacters, shared with the
+// phone navigation's My Character tab.
+const myCharacterList = useMyCharacters(worldId)
+const myCharacters = myCharacterList.characters
+const myCharactersStatus = computed<'loading' | 'ready' | 'error'>(() => {
+  const value = myCharacterList.status.value
+  return value === 'idle' ? 'loading' : value
+})
+const loadMyCharacters = myCharacterList.load
 
 async function openMyCharacter(rect: DOMRect) {
+  return openMyCharacterAt(rect.left, rect.bottom + 4)
+}
+
+async function openMyCharacterAt(x: number, y: number) {
   if (!claimToolPanel('my-character')) return
-  myCharacterAnchor.value = { x: rect.left, y: rect.bottom + 4 }
+  myCharacterAnchor.value = { x, y }
   const mine = await loadMyCharacters()
   // Exactly one: straight to its sheet. Otherwise the picker stays open with the
   // list, the empty state or the failure.
@@ -3091,6 +3080,29 @@ function chooseMyCharacter(character: MyCharacterOption) {
   openEncounterSheet(character.id, character.name)
 }
 
+// ---- Phone layout (mobile pass) --------------------------------------------------
+// Below `md` the World workspace's phone navigation (WorldMobileNav.vue) owns My
+// Character: over this page it asks here, so the same flow runs (one character
+// opens its sheet, otherwise the picker, anchored just above the tab), and the
+// sheet opens in the same keyed window a token or the Party rail raises. The
+// ribbon then leaves out its own My Character button rather than offer two.
+const myCharacterRequest = useState<{ nonce: number; x: number; y: number } | null>('world-map-my-character-request', () => null)
+watch(() => myCharacterRequest.value?.nonce, (nonce) => {
+  const request = myCharacterRequest.value
+  if (!nonce || !request) return
+  void openMyCharacterAt(request.x, request.y)
+})
+onBeforeUnmount(() => {
+  myCharacterRequest.value = null
+})
+
+// The map being shown (with its `?map=`), for the phone navigation's Map tab to
+// come back to from anywhere else in this World.
+const lastMapRoute = useState<string | null>('world-last-map-route', () => null)
+watch(() => route.fullPath, (path) => {
+  if (route.path.replace(/\/+$/, '') === `/worlds/${worldId.value}`) lastMapRoute.value = path
+}, { immediate: true })
+
 // ---- Ribbon controls -----------------------------------------------------------
 // The floating-window registry's own shared state (useFloatingWindows).
 const floatingWindows = useState<Array<{ kind: string }>>('eldra-floating-windows', () => [])
@@ -3098,7 +3110,7 @@ const managerRosterOpen = computed(() => floatingWindows.value.some((entry) => e
 
 const ribbonControlList = computed<MapRibbonControl[]>(() => {
   const invocation = contextMenu.value?.invocation
-  return ribbonIds.value.map((id): MapRibbonControl => {
+  return ribbonIds.value.filter((id) => !(isPhone.value && id === 'my-character')).map((id): MapRibbonControl => {
     switch (id) {
       case 'layers': return { id, label: 'Layers', icon: 'i-lucide-layers-3', pressed: showLayerPanel.value }
       case 'measure': return { id, label: 'Measure', icon: 'i-lucide-ruler', pressed: measure.open, attrs: { 'data-map-measure-button': '' } }
@@ -3176,7 +3188,7 @@ function toggleToolsMenu() {
 watch(() => encounterAuth.state.value.accountId, (next, previous) => {
   if (next === previous || previous === undefined) return
   myCharacterAnchor.value = null
-  myCharacters.value = []
+  myCharacterList.reset()
   mapTokens.resetRail()
   void mapTokens.loadRail()
 })
@@ -4431,7 +4443,7 @@ watch(pendingSearchSelection, async (selection) => {
       class="absolute top-32 left-[calc(var(--eldra-map-inset-left,0px)+1rem)] z-[1150] flex items-center gap-3 rounded-lg border border-eldra-accent/30 bg-eldra-panel/95 px-3 py-2 text-sm text-white shadow-xl backdrop-blur max-md:bottom-24 max-md:top-auto"
       role="status"
     >
-      <span>Click the map to place the {{ areaPicking }}.</span>
+      <span>{{ isPhone ? 'Tap' : 'Click' }} the map to place the {{ areaPicking }}.</span>
       <button type="button" data-area-pick-cancel class="rounded border border-white/20 px-2 py-0.5 hover:bg-white/10" @click="cancelAreaFlow">Cancel</button>
     </div>
 
@@ -4493,6 +4505,7 @@ watch(pendingSearchSelection, async (selection) => {
         :pick-mode="Boolean(areaPicking)"
         :label-interactive="mode === 'build'"
         :viewport-insets="mapViewportInsets"
+        :view-memory-key="mapViewMemoryKey(worldId, selectedMapSlug)"
         :focus-request="focusRequest"
         @select-pin="guardedSelectPin"
         @select-road="guardedSelectRoad"
@@ -4674,6 +4687,7 @@ watch(pendingSearchSelection, async (selection) => {
       :status="myCharactersStatus"
       :characters="myCharacters"
       pass-through="[data-map-ribbon]"
+      :create-to="`/worlds/${worldId}/characters/create-v2`"
       @choose="chooseMyCharacter"
       @retry="loadMyCharacters"
       @close="myCharacterAnchor = null"
@@ -4753,7 +4767,7 @@ watch(pendingSearchSelection, async (selection) => {
       aria-live="polite"
     >
       <span v-if="mapTokens.notice.value">{{ mapTokens.notice.value }}</span>
-      <span v-else>Click the map to place {{ placing?.name }}</span>
+      <span v-else>{{ isPhone ? 'Tap' : 'Click' }} the map to place {{ placing?.name }}</span>
       <button
         type="button"
         class="text-xs uppercase tracking-wider text-eldra-text-faint hover:text-eldra-text"

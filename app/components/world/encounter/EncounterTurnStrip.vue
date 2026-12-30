@@ -209,14 +209,14 @@ function initial(name: string) {
         </button>
       </span>
     </div>
-    <div v-else-if="model.state === 'resolving'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full border border-eldra-accent/30 bg-black/60 px-4 py-2 backdrop-blur-sm" data-testid="turn-strip-resolving" role="status">
-      <span class="font-semibold text-eldra-text-strong">GM resolving actions</span>
+    <div v-else-if="model.state === 'resolving'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full max-sm:shrink border border-eldra-accent/30 bg-black/60 px-4 py-2 backdrop-blur-sm" data-testid="turn-strip-resolving" role="status">
+      <span class="min-w-0 truncate font-semibold text-eldra-text-strong">GM resolving actions</span>
     </div>
     <div v-else-if="model.state === 'ended'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full border border-eldra-accent/30 bg-black/60 px-4 py-2 text-eldra-text-muted backdrop-blur-sm" data-testid="turn-strip-ended">
       Encounter ended
     </div>
-    <div v-else-if="model.state === 'preparing'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full border border-eldra-accent/30 bg-black/60 px-4 py-2 text-eldra-text-muted backdrop-blur-sm" data-testid="turn-strip-preparing">
-      <span class="max-w-[12rem] truncate">{{ model.waiting ? `${model.waiting} waiting for initiative` : 'Waiting for the GM to start' }}</span>
+    <div v-else-if="model.state === 'preparing'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full max-sm:shrink border border-eldra-accent/30 bg-black/60 px-4 py-2 text-eldra-text-muted backdrop-blur-sm" data-testid="turn-strip-preparing">
+      <span class="min-w-0 max-w-[12rem] truncate">{{ model.waiting ? `${model.waiting} waiting for initiative` : 'Waiting for the GM to start' }}</span>
     </div>
     <div v-else-if="model.state === 'paused'" class="pointer-events-auto flex min-w-0 shrink-0 items-center rounded-full border border-eldra-accent/30 bg-black/60 px-4 py-2 text-eldra-text-muted backdrop-blur-sm" data-testid="turn-strip-paused">
       Paused

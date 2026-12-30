@@ -29,6 +29,17 @@ export function clampWindowRect(rect: WindowRect, viewport: ViewportSize, margin
   return { x, y, width, height }
 }
 
+// A minimized window is only its title bar, so it may sit anywhere that bar
+// fits -- even where the whole window would not. Without this a phone held
+// sideways (about 390px tall, shorter than a sheet window) pins every folded
+// window to the top edge, over the map's top row. The restored size is kept;
+// restoring clamps the whole window again.
+export function clampFoldedWindowRect(rect: WindowRect, viewport: ViewportSize, margin = WINDOW_MARGIN): WindowRect {
+  const clamped = clampWindowRect(rect, viewport, margin)
+  const y = Math.min(Math.max(finite(rect.y, margin), margin), Math.max(margin, viewport.height - MINIMIZED_WINDOW_HEIGHT - margin))
+  return { ...clamped, y }
+}
+
 // Where a new window opens: cascaded from the top right so several do not
 // stack exactly on top of each other.
 export function defaultWindowRect(index: number, viewport: ViewportSize, size = { width: 420, height: 560 }): WindowRect {

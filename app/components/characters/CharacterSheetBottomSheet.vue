@@ -85,10 +85,14 @@ function onGripEnd() {
 .eldra-bottom-sheet {
   display: none;
   position: fixed;
-  inset: auto 0 0;
+  /* Ends above the World workspace's phone navigation when it is showing
+     (--eldra-mobile-nav-h, eldra-mobile.css; 0 otherwise), which already
+     covers the safe area -- only without it does the sheet pad for it. */
+  inset: auto 0 var(--eldra-mobile-nav-h, 0px);
   z-index: 61;
   height: min(85dvh, 44rem);
-  padding-bottom: env(safe-area-inset-bottom);
+  max-height: calc(100dvh - var(--eldra-mobile-nav-h, 0px) - env(safe-area-inset-top));
+  padding-bottom: max(0px, calc(env(safe-area-inset-bottom) - var(--eldra-mobile-nav-h, 0px)));
 }
 
 .eldra-bottom-sheet__scrim.is-contained,
@@ -97,7 +101,9 @@ function onGripEnd() {
 }
 
 .eldra-bottom-sheet.is-contained {
+  bottom: 0;
   height: min(85%, 44rem);
+  max-height: none;
   padding-bottom: 0;
 }
 

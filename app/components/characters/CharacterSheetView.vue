@@ -1342,7 +1342,7 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
          needs to resist scrolling with `sticky` -- it is just an ordinary flex sibling at `h-full`,
          default `stretch` (no `items-start` on this row, also matching the Creator's row, which
          sets none either) alongside the content column. -->
-    <div class="flex h-full min-w-0">
+    <div class="flex h-full min-w-0 max-md:flex-col-reverse">
       <!-- Roll Tray rail -- FIRST flex child, matching CreationStageRail.vue's own placement
            relative to the global nav. A sheet-specific component (CharacterSheetRollRail.vue),
            not WorldRollTray.vue with a sidebar mode -- see that component's own header for why.
@@ -1382,7 +1382,7 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
         </template>
       </CharacterSheetRollRail>
 
-      <div class="@container/sheet mx-auto min-h-0 min-w-0 max-w-[1880px] flex-1 overflow-y-auto px-3 pb-10 pt-3 sm:px-6 sm:pt-6">
+      <div class="@container/sheet mx-auto min-h-0 min-w-0 max-w-[1880px] flex-1 max-md:w-full overflow-y-auto px-3 pb-10 pt-3 sm:px-6 sm:pt-6">
       <div
         v-if="pending"
         class="text-sm text-eldra-text-faint"
@@ -1436,7 +1436,7 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
              Name, HP (still the HP control's target -- tapping it scrolls
              back up to the full header), and the first summary value. -->
         <template #condensed>
-          <div class="eldra-glass-surface flex h-full items-center gap-3 border px-3 max-md:pl-16">
+          <div class="eldra-glass-surface flex h-full items-center gap-3 border px-3">
             <span class="eldra-display min-w-0 flex-1 truncate text-base text-eldra-text-strong">
               {{ identity.characterTitle || 'Character' }}
             </span>
@@ -1456,7 +1456,6 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
 
         <template #header>
           <CharacterSheetHeader
-            class="max-md:pl-16"
             :presentation="presentation"
             :world-id="worldId"
             :character-title="identity.characterTitle"

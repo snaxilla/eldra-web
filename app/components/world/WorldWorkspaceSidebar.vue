@@ -2,6 +2,7 @@
 import WorldSearchControl from '~/components/world/WorldSearchControl.vue'
 import { buildCardThumbnailUrl } from '~/lib/media/thumbnail-url'
 import { useAuth } from '~/composables/useAuth'
+import { worldNavItems } from '~/lib/eldra/world-nav'
 
 const props = defineProps<{
   world: any
@@ -89,15 +90,10 @@ const worldId = computed(() => String(props.world?.id || ''))
 //   calls have no auth check of their own at all (a separate,
 //   pre-existing gap, out of scope here), but they expose no World data
 //   and nothing is saved without this capability.
-const { isAdmin } = useAuth()
-
-function hasWorldCapability(capability: string): boolean {
-  return Array.isArray(props.world?.capabilities) && props.world.capabilities.includes(capability)
-}
-
-const canSeeGameAdmin = computed(() => isAdmin.value)
-const canSeeMediaGallery = computed(() => hasWorldCapability('world.entity.edit'))
-const canSeeImporter = computed(() => hasWorldCapability('world.content.bind_pack'))
+const { isAdmin, displayName, logout } = useAuth()
+// The phone account row names the account only when one is known ("Guest
+// User" is useAuth's no-profile fallback, never true of a signed-in viewer).
+const accountName = computed(() => (displayName.value === 'Guest User' ? '' : displayName.value))
 
 // World-first sidebar header + custom World banner pass. `world.banner_image_url`
 // (server/api/worlds/[id]/index.get.ts) is the ORIGINAL asset URL -- never
@@ -110,31 +106,13 @@ const bannerImageUrl = computed(() => {
   return raw ? buildCardThumbnailUrl(raw) : ''
 })
 
-const navItems = computed(() => [
-  { label: 'World Map', icon: 'i-lucide-map', to: `/worlds/${worldId.value}` },
-  { label: 'Overview', icon: 'i-lucide-file-text', to: `/worlds/${worldId.value}/overview` },
-  ...(canSeeGameAdmin.value ? [{ label: 'Game Admin', icon: 'i-lucide-crown', to: `/worlds/${worldId.value}/admin` }] : []),
-  { label: 'Characters', icon: 'i-lucide-users', to: `/worlds/${worldId.value}/characters` },
-  // Campaigns & Parties foundation -- visible to every World member, not
-  // capability-gated here: a Player's own read access is "do I belong to
-  // at least one Campaign," a membership fact the page itself resolves
-  // (GET /api/worlds/:id/campaigns already scopes the list -- see that
-  // route's own header), not something this sidebar can know in advance
-  // without an extra fetch. Owner/GM reach full management from the same
-  // destination.
-  { label: 'Campaigns', icon: 'i-lucide-swords', to: `/worlds/${worldId.value}/campaigns` },
-  { label: 'Locations', icon: 'i-lucide-map-pin', to: `/worlds/${worldId.value}/locations` },
-  { label: 'Spells', icon: 'i-lucide-sparkles', to: `/worlds/${worldId.value}/spells` },
-  { label: 'Species', icon: 'i-lucide-dna', to: `/worlds/${worldId.value}/species` },
-  { label: 'Items', icon: 'i-lucide-package', to: `/worlds/${worldId.value}/items` },
-  { label: 'Enemies', icon: 'i-lucide-skull', to: `/worlds/${worldId.value}/enemies` },
-  { label: 'Classes', icon: 'i-lucide-shield', to: `/worlds/${worldId.value}/classes` },
-    { label: 'Feats', icon: 'i-lucide-badge-plus', to: `/worlds/${worldId.value}/feats` },
-  { label: 'Maps', icon: 'i-lucide-map', to: `/worlds/${worldId.value}/maps` },
-  { label: 'Timelines', icon: 'i-lucide-git-commit-horizontal', to: `/worlds/${worldId.value}/timelines` },
-  ...(canSeeMediaGallery.value ? [{ label: 'Media Gallery', icon: 'i-lucide-images', to: `/worlds/${worldId.value}/media` }] : []),
-  ...(canSeeImporter.value ? [{ label: 'Importer', icon: 'i-lucide-download', to: `/worlds/${worldId.value}/importer` }] : []),
-])
+// The destination list itself lives in lib/eldra/world-nav.ts, shared with
+// the phone navigation (WorldMobileNav.vue) so both render the same gated
+// set. The gating reasons are the comment block above.
+const navItems = computed(() => worldNavItems(worldId.value, {
+  isPlatformAdmin: isAdmin.value,
+  capabilities: Array.isArray(props.world?.capabilities) ? props.world.capabilities : []
+}))
 </script>
 
 <template>
@@ -390,6 +368,23 @@ const navItems = computed(() => [
           <UIcon name="i-lucide-arrow-left-right" class="h-4 w-4" />
           <span>Switch World</span>
         </NuxtLink>
+
+        <!-- Mobile pass: the account, reachable from the phone drawer (More).
+             Desktop keeps its existing footer; this row is phone-only. -->
+        <div class="flex items-center gap-2 md:hidden" data-sidebar-account>
+          <span class="min-w-0 flex-1 truncate text-xs text-eldra-text-faint">
+            <template v-if="accountName">Signed in as <span class="text-eldra-text-soft">{{ accountName }}</span></template>
+            <template v-else>Signed in</template>
+          </span>
+          <button
+            type="button"
+            class="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-none border border-eldra-accent/24 px-3 text-sm text-eldra-text-soft transition hover:bg-eldra-accent/10 hover:text-eldra-text-strong focus-visible:outline-2 focus-visible:outline-eldra-accent-bright"
+            @click="logout"
+          >
+            <UIcon name="i-lucide-log-out" class="h-4 w-4" />
+            <span>Sign Out</span>
+          </button>
+        </div>
       </div>
     </template>
   </aside>

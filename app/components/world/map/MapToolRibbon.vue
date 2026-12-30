@@ -250,7 +250,7 @@ function onToolsKeydown(event: KeyboardEvent) {
       <div
         v-if="props.toolsOpen"
         ref="toolsMenu"
-        class="eldra-map-dock absolute right-0 top-full z-40 mt-1 w-56 max-w-[calc(100vw-1.5rem)] !flex-col gap-0.5 p-1"
+        class="eldra-map-dock absolute right-0 top-full z-40 mt-1 w-56 !max-w-[calc(100vw-1.5rem)] !flex-col gap-0.5 p-1"
         role="menu"
         aria-label="Tools"
         data-ribbon-tools-menu

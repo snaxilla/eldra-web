@@ -13,6 +13,8 @@ const props = defineProps<{
   status: 'loading' | 'ready' | 'error'
   characters: MyCharacterOption[]
   passThrough?: string
+  /** Where "Create a Character" goes from the empty state; omitted, no link. */
+  createTo?: string
 }>()
 
 const emit = defineEmits<{
@@ -149,14 +151,25 @@ function onKeydown(event: KeyboardEvent) {
             Retry
           </button>
         </div>
-        <p
+        <div
           v-else-if="!characters.length"
-          class="px-2 py-2 text-xs leading-relaxed text-eldra-text-soft"
-          role="status"
+          class="flex flex-col gap-2 px-2 py-2 text-xs leading-relaxed text-eldra-text-soft"
           data-my-character-empty
         >
-          You don't have a character in this World yet. Create one from Characters, or ask your GM to assign one to you.
-        </p>
+          <p role="status">
+            You don't have a character in this World yet. Create one, or ask your GM to assign one to you.
+          </p>
+          <NuxtLink
+            v-if="createTo"
+            :to="createTo"
+            role="menuitem"
+            class="eldra-button inline-flex min-h-9 items-center justify-center rounded-none px-3 text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent-bright [@media(pointer:coarse)]:min-h-11"
+            data-my-character-create
+            @click="emit('close')"
+          >
+            Create a Character
+          </NuxtLink>
+        </div>
         <div
           v-else
           class="min-h-0 overflow-y-auto"

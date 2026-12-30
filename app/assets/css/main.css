@@ -33,6 +33,7 @@
 
 @import "./themes/surfaces.css";
 @import "./themes/nuxt-ui.css";
+@import "./eldra-mobile.css";
 @import "./themes/accessibility.css";
 
 @theme static {

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DIRECTUS_URL="http://YOUR-DIRECTUS-URL"
-DIRECTUS_TOKEN="YOUR_ADMIN_TOKEN"
+# Connection settings come from the environment; nothing is hard-coded here.
+# Example: DIRECTUS_URL=http://localhost:8055 DIRECTUS_TOKEN=<admin token> ./create_block_instances_schema.sh
+DIRECTUS_URL="${DIRECTUS_URL:?DIRECTUS_URL is not set. Export the Directus base URL, e.g. http://localhost:8055}"
+DIRECTUS_TOKEN="${DIRECTUS_TOKEN:?DIRECTUS_TOKEN is not set. Export a Directus admin token for the instance at DIRECTUS_URL}"
 
 auth_header="Authorization: Bearer ${DIRECTUS_TOKEN}"
 json_header="Content-Type: application/json"

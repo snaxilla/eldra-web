@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -u
 
-DIRECTUS_URL="http://ledouxvps-directus-269351-187-77-194-11.traefik.me"
-DIRECTUS_TOKEN="7cdKmMbWeSelf1lDKwibPokHoo61HTlb"
+# Connection settings come from the environment; nothing is hard-coded here.
+# Example: DIRECTUS_URL=http://localhost:8055 DIRECTUS_TOKEN=<admin token> ./create_worlds_only.sh
+DIRECTUS_URL="${DIRECTUS_URL:?DIRECTUS_URL is not set. Export the Directus base URL, e.g. http://localhost:8055}"
+DIRECTUS_TOKEN="${DIRECTUS_TOKEN:?DIRECTUS_TOKEN is not set. Export a Directus admin token for the instance at DIRECTUS_URL}"
 
 
 post() {

@@ -104,7 +104,7 @@ function isFutureSubclassFeature(feature: any) {
         <article
           v-for="feature in currentClassFeatureCards"
           :key="`class-feature-${feature.id}`"
-          class="min-w-0 overflow-hidden rounded-none border border-[rgba(65,82,103,0.62)] bg-[rgba(8,17,27,0.68)] p-3"
+          class="relative min-w-0 overflow-hidden rounded-none border border-[rgba(65,82,103,0.62)] bg-[rgba(8,17,27,0.68)] p-3"
         >
           <div class="flex min-w-0 items-start justify-between gap-3">
             <div class="min-w-0">
@@ -116,7 +116,7 @@ function isFutureSubclassFeature(feature: any) {
 
             <button
               type="button"
-              class="shrink-0 rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] px-2 py-1 text-xs text-[#f5e7bd]"
+              class="eldra-info-control shrink-0 rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] px-2 py-1 text-xs text-[#f5e7bd] after:absolute after:inset-0 after:cursor-pointer after:content-['']"
               @click.stop="openFeature(feature)"
             >
               Details
@@ -178,7 +178,7 @@ function isFutureSubclassFeature(feature: any) {
 
             <button
               type="button"
-              class="shrink-0 rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] px-2 py-1 text-xs text-[#f5e7bd]"
+              class="eldra-info-control shrink-0 rounded-none border border-[rgba(201,164,90,0.22)] bg-[rgba(20,17,12,0.72)] px-2 py-1 text-xs text-[#f5e7bd] after:absolute after:inset-0 after:cursor-pointer after:content-['']"
               @click.stop="openFeature(feature)"
             >
               Details
@@ -252,7 +252,7 @@ function isFutureSubclassFeature(feature: any) {
           <article
             v-for="(feature, index) in resolvedSubclassFeatureCards"
             :key="`sheet-subclass-feature-${feature.title}-${feature.level}-${index}`"
-            class="min-w-0 overflow-hidden rounded-none border border-[rgba(65,82,103,0.62)] bg-[rgba(8,17,27,0.68)] p-3"
+            class="relative min-w-0 overflow-hidden rounded-none border border-[rgba(65,82,103,0.62)] bg-[rgba(8,17,27,0.68)] p-3"
             :class="isFutureSubclassFeature(feature) ? 'opacity-70' : ''"
           >
             <button
@@ -327,7 +327,7 @@ function isFutureSubclassFeature(feature: any) {
         <article
           v-for="trait in speciesTraitCards"
           :key="trait.id"
-          class="min-w-0 overflow-hidden rounded-none border border-[rgba(65,82,103,0.62)] bg-[rgba(8,17,27,0.68)] p-3"
+          class="relative min-w-0 overflow-hidden rounded-none border border-[rgba(65,82,103,0.62)] bg-[rgba(8,17,27,0.68)] p-3"
         >
           <div class="flex min-w-0 items-start justify-between gap-3">
             <div class="min-w-0">

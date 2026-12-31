@@ -195,7 +195,7 @@ function openChat() {
       v-if="narrow"
       ref="rollBar"
       type="button"
-      class="flex h-12 w-full items-center gap-3 border-t border-eldra-accent/20 bg-eldra-ink/80 px-3 text-left text-eldra-text-soft backdrop-blur-md focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright"
+      class="eldra-phone-opaque flex h-12 w-full items-center gap-3 border-t border-eldra-accent/20 bg-eldra-ink/80 px-3 text-left text-eldra-text-soft backdrop-blur-md focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright"
       :aria-expanded="!collapsed"
       :aria-label="latestRoll ? `Open Roll Tray. Latest roll: ${latestRoll.label}, ${latestRoll.total}` : 'Open Roll Tray'"
       data-roll-bar
@@ -241,7 +241,7 @@ function openChat() {
     <nav
       ref="trayNav"
       aria-label="Roll Tray"
-      class="eldra-roll-rail flex flex-col border-eldra-accent/20 bg-eldra-ink/80 backdrop-blur-md"
+      class="eldra-roll-rail eldra-phone-opaque flex flex-col border-eldra-accent/20 bg-eldra-ink/80 backdrop-blur-md"
       :class="narrow
         ? 'relative h-full w-full bg-eldra-ink/95'
         : ['absolute inset-y-0 left-0 h-full border-r transition-[width] duration-200 motion-reduce:transition-none', collapsed ? 'w-14' : 'w-80']"

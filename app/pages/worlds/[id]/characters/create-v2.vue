@@ -869,13 +869,6 @@ async function createCharacter() {
               :class="compact ? 'flex-col' : ''"
             >
               <div class="flex min-h-full min-w-0 flex-1 flex-col">
-                <!-- Phone: leave the top of the frame to the artwork. -->
-                <div
-                  v-if="compact && ['identity', 'class', 'background'].includes(activeStep)"
-                  aria-hidden="true"
-                  class="-order-2 h-[16vh] shrink-0"
-                />
-
                 <!-- ============ IDENTITY: name + species roster | species hero ============ -->
                 <div
                   v-if="activeStep === 'identity'"
@@ -884,16 +877,19 @@ async function createCharacter() {
                 >
                   <div
                     class="shrink-0"
-                    :class="compact ? 'order-2 w-full' : 'w-64 xl:w-72'"
+                    :class="compact ? 'order-1 w-full' : 'w-64 xl:w-72'"
                   >
-                    <h2 class="mb-2 text-[0.7rem] font-semibold uppercase tracking-[0.22em] text-eldra-accent-text">
+                    <h2
+                      class="mb-2 text-[0.7rem] font-semibold uppercase tracking-[0.22em] text-eldra-accent-text"
+                      :class="compact ? 'sr-only' : ''"
+                    >
                       Species
                     </h2>
                     <div :class="compact ? '' : 'max-h-[calc(100dvh-20rem)] overflow-y-auto pr-1'">
                       <CharacterBuilderOptionPicker
                         label="Species"
                         name="builder-species"
-                        variant="list"
+                        :variant="compact ? 'strip' : 'list'"
                         :options="optionsFor.species"
                         :model-value="selectedKeys.species"
                         :compact="compact"
@@ -903,7 +899,7 @@ async function createCharacter() {
                   </div>
 
                   <CreationHero
-                    :class="compact ? 'order-1' : ''"
+                    :class="compact ? 'order-2' : ''"
                     kicker="Species"
                     :entry="draft.species?.presentation"
                     empty-title="Who are you?"
@@ -960,16 +956,19 @@ async function createCharacter() {
                 >
                   <div
                     class="shrink-0"
-                    :class="compact ? 'order-2 w-full' : 'w-64 xl:w-72'"
+                    :class="compact ? 'order-1 w-full' : 'w-64 xl:w-72'"
                   >
-                    <h2 class="mb-2 text-[0.7rem] font-semibold uppercase tracking-[0.22em] text-eldra-accent-text">
+                    <h2
+                      class="mb-2 text-[0.7rem] font-semibold uppercase tracking-[0.22em] text-eldra-accent-text"
+                      :class="compact ? 'sr-only' : ''"
+                    >
                       Background
                     </h2>
                     <div :class="compact ? '' : 'max-h-[calc(100dvh-14rem)] overflow-y-auto pr-1'">
                       <CharacterBuilderOptionPicker
                         label="Background"
                         name="builder-background"
-                        variant="list"
+                        :variant="compact ? 'strip' : 'list'"
                         :options="optionsFor.background"
                         :model-value="selectedKeys.background"
                         :compact="compact"
@@ -979,7 +978,7 @@ async function createCharacter() {
                   </div>
 
                   <CreationHero
-                    :class="compact ? 'order-1' : ''"
+                    :class="compact ? 'order-2' : ''"
                     kicker="Background"
                     :entry="draft.background?.presentation"
                     empty-title="Where do you come from?"
@@ -1022,7 +1021,10 @@ async function createCharacter() {
                   class="flex min-h-0 min-w-0 flex-1 flex-col"
                 >
                   <div class="shrink-0 border-b border-eldra-accent/25 bg-eldra-ink/60 px-2 pb-3 backdrop-blur-md">
-                    <h2 class="mb-2 text-[0.7rem] font-semibold uppercase tracking-[0.22em] text-eldra-accent-text">
+                    <h2
+                      class="mb-2 text-[0.7rem] font-semibold uppercase tracking-[0.22em] text-eldra-accent-text"
+                      :class="compact ? 'sr-only' : ''"
+                    >
                       Class
                     </h2>
                     <CharacterBuilderOptionPicker
@@ -1078,7 +1080,10 @@ async function createCharacter() {
                   v-else
                   class="min-w-0 max-w-5xl py-2"
                 >
-                  <p class="eldra-kicker text-xs tracking-[0.34em]">
+                  <p
+                    class="eldra-kicker text-xs tracking-[0.34em]"
+                    :class="compact ? 'hidden' : ''"
+                  >
                     Step {{ activeStepPosition }} of {{ steps.length }}
                   </p>
                   <h2 class="mt-1 font-serif text-4xl font-semibold leading-[1.05] text-eldra-text-strong [text-shadow:0_2px_24px_rgb(0_0_0/0.85)] sm:text-5xl">
@@ -1233,7 +1238,7 @@ async function createCharacter() {
                      field is found before the species list rather than after all of it. -->
                 <div
                   class="xl:hidden"
-                  :class="compact && activeStep === 'identity' ? '-order-1 mb-5' : 'mt-5'"
+                  :class="compact ? '-order-1 mb-3' : 'mt-5'"
                   data-creator-summary-strip
                 >
                   <CharacterPreviewPanel

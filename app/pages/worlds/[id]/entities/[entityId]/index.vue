@@ -1780,7 +1780,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
         <article
           v-for="section in detailSections"
           :key="section.title"
-          class="rounded-none border border-stone-500/20 bg-[linear-gradient(to_bottom,rgba(24,28,34,0.38),rgba(12,16,22,0.26))] p-6 backdrop-blur-xl shadow-[0_18px_55px_rgba(0,0,0,0.16)]"
+          class="rounded-none border border-stone-500/20 bg-[linear-gradient(to_bottom,rgba(24,28,34,0.38),rgba(12,16,22,0.26))] p-6 max-md:p-3 backdrop-blur-xl shadow-[0_18px_55px_rgba(0,0,0,0.16)] max-md:p-3"
         >
           <div class="text-xs uppercase tracking-[0.3em] text-[#9f9278]">
             {{ section.title }}
@@ -1800,7 +1800,7 @@ async function onArticleImageSelected(file: { id?: string | number } | null) {
 
 <section
         :class="articleSectionClass"
-        class="mt-6 rounded-none border p-7 shadow-[0_22px_70px_rgba(0,0,0,0.20)]"
+        class="mt-6 rounded-none border p-7 max-md:p-3 shadow-[0_22px_70px_rgba(0,0,0,0.20)]"
       >
         <div class="flex flex-wrap items-start justify-between gap-4">
           <div>

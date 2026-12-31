@@ -38,11 +38,12 @@ function reset() {
     <button
       type="button"
       class="flex items-center justify-center gap-2 rounded-none border border-eldra-accent/24 bg-eldra-panel/72 text-sm text-eldra-text-soft transition hover:bg-eldra-accent/10 hover:text-eldra-text-strong"
-      :class="compact ? ['h-10', fill ? 'w-full' : 'w-10'] : 'w-full px-3 py-2'"
+      :class="compact ? ['h-10', fill ? 'w-full' : 'w-10'] : 'w-full px-3 py-2 max-md:min-h-14 max-md:flex-col max-md:gap-1 max-md:px-1 max-md:py-2 max-md:text-xs'"
       aria-label="Display and accessibility settings"
     >
       <UIcon name="i-lucide-accessibility" class="h-4 w-4" />
-      <span v-if="!compact">Display &amp; Accessibility</span>
+      <span v-if="!compact" class="max-md:hidden">Display &amp; Accessibility</span>
+      <span v-if="!compact" class="md:hidden">Display</span>
     </button>
 
     <template #content>

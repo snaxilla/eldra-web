@@ -21,8 +21,8 @@ describe('character creator on a phone', () => {
     expect(creator).toMatch(/watch\(activeStep, \(\) => \{\n\s+if \(stageScroller\.value\) stageScroller\.value\.scrollTop = 0/)
   })
 
-  it('leads the phone Identity stage with the name field', () => {
-    expect(creator).toContain(":class=\"compact && activeStep === 'identity' ? '-order-1 mb-5' : 'mt-5'\"")
+  it('leads every phone stage with the name/summary card', () => {
+    expect(creator).toContain(":class=\"compact ? '-order-1 mb-3' : 'mt-5'\"")
   })
 })
 
@@ -57,7 +57,8 @@ describe('phone navigation', () => {
     const sidebar = read('app/components/world/WorldWorkspaceSidebar.vue')
     expect(sidebar).toContain('data-sidebar-account')
     expect(sidebar).toContain('@click="logout"')
-    expect(sidebar).toContain('<span>Switch World</span>')
+    expect(sidebar).toContain('aria-label="Switch World"')
+    expect(sidebar).toContain('aria-label="Sign Out"')
   })
 
   it('offers character creation from an empty My Character picker', () => {
@@ -70,7 +71,42 @@ describe('phone navigation', () => {
 describe('phone surfaces', () => {
   it('lets the context bottom sheet span the screen over the rail\'s !important width', () => {
     const css = read('app/assets/css/eldra-mobile.css')
-    expect(css).toMatch(/html \[data-world-context-rail\] \{\s+width: 100% !important;\s+max-width: none !important;/)
+    expect(css).toMatch(/html body \[data-world-context-rail\]\.eldra-phone-fullscreen,[\s\S]*?width: 100% !important;\s+max-width: none !important;/)
+  })
+
+  it('makes phone inspectors full-screen, scroll-locked and grip-free', () => {
+    const drawer = read('app/components/world/WorldEntityContextDrawer.vue')
+    expect(drawer).toContain('eldra-phone-fullscreen')
+    expect(drawer).toContain('useBodyScrollLock(')
+    expect(drawer).not.toContain('data-context-grip')
+    expect(drawer).toContain('height: 100dvh')
+    const sheet = read('app/components/characters/CharacterSheetBottomSheet.vue')
+    expect(sheet).toContain('useBodyScrollLock(')
+    expect(sheet).toContain('height: 100dvh')
+    expect(read('app/composables/useBodyScrollLock.ts')).toContain('eldra-scroll-locked')
+    expect(read('app/assets/css/eldra-mobile.css')).toContain('html.eldra-scroll-locked')
+  })
+
+  it('gives the phone Roll Tray an opaque surface and lifts the dice above overlays', () => {
+    expect(read('app/assets/css/eldra-mobile.css')).toMatch(/\.eldra-phone-opaque\.eldra-phone-opaque\.eldra-phone-opaque \{\s+background: rgb\(var\(--eldra-panel-rgb\)\) !important;/)
+    expect(read('app/components/characters/CharacterSheetRollRail.vue')).toContain('eldra-roll-rail eldra-phone-opaque')
+    expect(read('app/components/world/WorldRollTray.vue')).toContain('eldra-phone-opaque')
+    expect(read('app/components/world/WorldDicePresentationStage.vue')).toContain('max-md:z-[67]')
+  })
+
+  it('makes the whole spell card open details without nesting buttons', () => {
+    const panel = read('app/components/characters/CharacterSpellcastingPanel.vue')
+    expect(panel).toContain("after:absolute after:inset-0")
+    expect(panel).toContain('eldra-info-control')
+    expect(read('app/assets/css/eldra-mobile.css')).toMatch(/\.eldra-info-control \{[\s\S]*?min-width: 44px;/)
+  })
+
+  it('orders the phone creator: stages, summary card, selector, details', () => {
+    const creator = read('app/pages/worlds/[id]/characters/create-v2.vue')
+    expect(creator).toContain(":class=\"compact ? '-order-1 mb-3' : 'mt-5'\"")
+    expect(creator).toContain(":variant=\"compact ? 'strip' : 'list'\"")
+    expect(creator).not.toContain('h-[16vh]')
+    expect(read('app/components/characters/builder/CharacterBuilderOptionPicker.vue')).toContain('revealSelectedInStrip')
   })
 
   it('lets the ribbon Tools menu be wider than its dock group', () => {

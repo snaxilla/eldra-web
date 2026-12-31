@@ -188,7 +188,7 @@ const rows = computed<(CharacterSkillRow & { error: string | null })[]>(() =>
                  component always sent. -->
             <button
               type="button"
-              class="flex items-center justify-center rounded-none text-eldra-text-ghost transition hover:text-eldra-text-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent pointer-coarse:min-h-11"
+              class="eldra-info-control flex items-center justify-center rounded-none text-eldra-text-ghost transition hover:text-eldra-text-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent pointer-coarse:min-h-11"
               :aria-label="`View ${row.label} details`"
               @click="emit('select', row)"
             >

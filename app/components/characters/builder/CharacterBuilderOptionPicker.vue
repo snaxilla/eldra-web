@@ -128,6 +128,21 @@ onBeforeUnmount(() => {
 // firing its own `scroll` event, so re-check whenever what's rendered could have changed.
 watch(() => [props.options.length, query.value], () => nextTick(updateStripScrollState))
 
+// Bring the chosen medallion into view inside the strip (strip only, and only the
+// strip's own horizontal scroll -- never the page) so a returning step or a pick made
+// elsewhere never leaves the selection off-screen.
+function revealSelectedInStrip() {
+  const el = stripRef.value
+  if (!el || props.variant !== 'strip') return
+  const selected = el.querySelector<HTMLElement>('input:checked')?.parentElement
+  if (!selected) return
+  const left = selected.offsetLeft - (el.clientWidth - selected.offsetWidth) / 2
+  el.scrollTo({ left: Math.max(0, left), behavior: 'auto' })
+  updateStripScrollState()
+}
+watch(() => props.modelValue, () => nextTick(revealSelectedInStrip))
+onMounted(() => nextTick(revealSelectedInStrip))
+
 const visibleOptions = computed(() => filterOptions(props.options, query.value))
 const ambiguous = computed(() => hasAmbiguousTitles(props.options))
 const selectedEntry = computed(() => findOptionByKey(props.options, props.modelValue))

@@ -389,7 +389,7 @@ const groupedSpells = computed<SpellGroup[]>(() => {
             <article
               v-for="entry in group.entries"
               :key="entry.instanceId"
-              class="min-w-0 rounded-none p-3 text-sm text-eldra-text-soft"
+              class="relative min-w-0 rounded-none p-3 text-sm text-eldra-text-soft"
               :class="entry.status === 'missing'
                 ? 'border border-red-900/60 bg-red-950/20'
                 : 'eldra-well'"
@@ -398,7 +398,7 @@ const groupedSpells = computed<SpellGroup[]>(() => {
                 <div class="min-w-0">
                   <button
                     type="button"
-                    class="block w-full truncate text-left font-semibold text-eldra-text-strong underline-offset-4 transition hover:underline"
+                    class="block w-full truncate text-left font-semibold text-eldra-text-strong underline-offset-4 transition after:absolute after:inset-0 after:cursor-pointer after:content-[''] hover:underline focus-visible:after:outline focus-visible:after:outline-2 focus-visible:after:outline-eldra-accent"
                     :aria-label="`${entry.title} — open details`"
                     @click="emit('select', entry)"
                   >
@@ -416,14 +416,29 @@ const groupedSpells = computed<SpellGroup[]>(() => {
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  class="min-h-11 shrink-0 rounded-none border border-eldra-accent/24 px-3 text-xs font-semibold text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65 disabled:opacity-50"
-                  :disabled="saving"
-                  @click="emit('remove', entry.instanceId)"
-                >
-                  Remove
-                </button>
+                <!-- Independent controls sit ABOVE the card-wide details hit
+                     area (the title button's stretched ::after): tapping them
+                     never opens details and never fires twice. Info is the
+                     explicit, visible phone affordance for the same action. -->
+                <div class="relative z-10 flex shrink-0 items-start gap-2">
+                  <button
+                    type="button"
+                    class="eldra-info-control hidden items-center justify-center rounded-none focus-visible:ring-2 focus-visible:ring-eldra-accent/65 max-md:flex"
+                    :aria-label="`View ${entry.title} details`"
+                    @click="emit('select', entry)"
+                  >
+                    <UIcon name="i-lucide-info" class="h-3.5 w-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
+                    class="min-h-11 shrink-0 rounded-none border border-eldra-accent/24 px-3 text-xs font-semibold text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65 disabled:opacity-50"
+                    :disabled="saving"
+                    @click="emit('remove', entry.instanceId)"
+                  >
+                    Remove
+                  </button>
+                </div>
               </div>
 
               <p
@@ -433,7 +448,7 @@ const groupedSpells = computed<SpellGroup[]>(() => {
                 {{ entry.reason || 'This spell is no longer published by any Content Pack bound to this World.' }}
               </p>
 
-              <div class="mt-3 flex flex-wrap items-center gap-2">
+              <div class="relative z-10 mt-3 flex flex-wrap items-center gap-2">
                 <label
                   v-for="flag in (['known', 'prepared'] as const)"
                   :key="flag"

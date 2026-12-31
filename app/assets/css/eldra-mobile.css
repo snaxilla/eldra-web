@@ -66,14 +66,67 @@ html {
   }
 }
 
-/* The workspace context drawer is a full-width bottom sheet on phones
-   (WorldEntityContextDrawer.vue's scoped styles); eldra-shell.css pins its
-   desktop rail width with !important and loads after this file, so the phone
-   width matches its !important with a more specific selector. */
+/* Full-screen phone overlays (the context inspector, the sheet's detail panel):
+   full width only. The surface stays the theme's own glass (and the viewer's
+   reduce-transparency / high-contrast preferences still apply); only the Roll
+   Tray below is forced opaque. The selector is deliberately heavy:
+   eldra-shell.css pins the rail's width with !important. */
 @media (max-width: 767px) {
-  html [data-world-context-rail] {
+  html body [data-world-context-rail].eldra-phone-fullscreen,
+  html body .eldra-phone-fullscreen.eldra-phone-fullscreen.eldra-phone-fullscreen {
     width: 100% !important;
     max-width: none !important;
+  }
+
+  /* Roll Tray (phone): the same opaque theme surface, so the sheet or map never
+     shows through the tray or its header/bar. Scoped to the tray only. */
+  html body .eldra-phone-opaque.eldra-phone-opaque.eldra-phone-opaque {
+    background: rgb(var(--eldra-panel-rgb)) !important;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  /* While a full-screen overlay is open its glass must not show the panels
+     beneath as overlapping text. Those panels are only hidden (visibility keeps
+     their layout, state and scroll position), so closing returns to them
+     exactly. The map itself and the dice stage stay visible. */
+  html.eldra-scroll-locked [data-mobile-nav],
+  html.eldra-scroll-locked [data-map-ribbon],
+  html.eldra-scroll-locked [data-map-dock],
+  html.eldra-scroll-locked [data-map-measure-panel],
+  html.eldra-scroll-locked [data-map-character-summary],
+  html.eldra-scroll-locked :has(> .eldra-bottom-sheet.is-open) > :not(.eldra-bottom-sheet) {
+    visibility: hidden;
+  }
+
+  /* Background scrolling is locked while a full-screen overlay is open
+     (useBodyScrollLock). The page's own scroll position is untouched. */
+  html.eldra-scroll-locked,
+  html.eldra-scroll-locked body {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+}
+
+/* Information ("Info") controls on phones: bright, recognisable, and at least
+   44x44px. Desktop keeps its quiet ghost icon exactly as it was. Applied to the
+   sheet's spell, action, skill and feature info buttons. */
+@media (max-width: 767px) {
+  .eldra-info-control {
+    min-width: 44px;
+    min-height: 44px;
+    color: rgb(var(--eldra-accent-bright-rgb));
+    background: rgb(var(--eldra-accent-rgb) / 0.14);
+    border: 1px solid rgb(var(--eldra-accent-rgb) / 0.5);
+  }
+
+  .eldra-info-control:active {
+    background: rgb(var(--eldra-accent-rgb) / 0.28);
+  }
+
+  .eldra-info-control [class*="i-lucide"] {
+    width: 1.25rem;
+    height: 1.25rem;
   }
 }
 

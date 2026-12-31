@@ -56,7 +56,7 @@
 
 <template>
   <div
-    class="pointer-events-none fixed inset-x-0 bottom-40 z-40 flex justify-center sm:inset-x-auto sm:bottom-6 sm:right-[calc(1.5rem+24rem+1rem)] sm:justify-end"
+    class="pointer-events-none fixed inset-x-0 bottom-40 z-40 max-md:z-[67] flex justify-center sm:inset-x-auto sm:bottom-6 sm:right-[calc(1.5rem+24rem+1rem)] sm:justify-end"
   >
     <div class="pointer-events-none relative h-56 w-56 sm:h-72 sm:w-72">
       <slot />

@@ -866,7 +866,7 @@ function resolvedDamageText(action: CharacterAction): string {
             <div class="flex w-full items-center gap-1.5 @[38rem]:w-auto">
               <button
                 type="button"
-                class="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-none text-eldra-text-ghost transition hover:text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65"
+                class="eldra-info-control flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-none text-eldra-text-ghost transition hover:text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65"
                 :aria-label="`View ${action.name} details`"
                 @click="emit('select', action)"
               >
@@ -936,7 +936,7 @@ function resolvedDamageText(action: CharacterAction): string {
             <div class="flex w-full items-center gap-1.5 @[38rem]:w-auto">
               <button
                 type="button"
-                class="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-none text-eldra-text-ghost transition hover:text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65"
+                class="eldra-info-control flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-none text-eldra-text-ghost transition hover:text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65"
                 :aria-label="`View ${action.name} details`"
                 @click="emit('select', action)"
               >

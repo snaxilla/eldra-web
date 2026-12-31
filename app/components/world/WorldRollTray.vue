@@ -166,7 +166,7 @@ const latestRoll = computed(() => props.rolls[0] ?? null)
         <button
           v-if="collapsed"
           type="button"
-          class="eldra-ornate-panel eldra-frame-corners flex w-full items-center gap-3 rounded-none border px-4 py-2.5 text-left backdrop-blur sm:ml-auto sm:w-auto"
+          class="eldra-ornate-panel eldra-phone-opaque eldra-frame-corners flex w-full items-center gap-3 rounded-none border px-4 py-2.5 text-left backdrop-blur sm:ml-auto sm:w-auto"
           aria-label="Expand Roll Tray"
           @click="collapsed = false"
         >
@@ -191,7 +191,7 @@ const latestRoll = computed(() => props.rolls[0] ?? null)
       >
         <div
           v-if="!collapsed"
-          class="eldra-ornate-panel eldra-frame-corners flex max-h-[70vh] w-full flex-col rounded-none border backdrop-blur sm:max-h-[32rem]"
+          class="eldra-ornate-panel eldra-phone-opaque eldra-frame-corners flex max-h-[70vh] w-full flex-col rounded-none border backdrop-blur sm:max-h-[32rem]"
         >
           <header class="flex shrink-0 items-center justify-between gap-2 border-b border-[rgba(201,164,90,0.14)] px-4 py-2.5">
             <div class="flex items-center gap-2">

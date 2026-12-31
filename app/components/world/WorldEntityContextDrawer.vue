@@ -72,8 +72,9 @@ const contextRailVariant = computed(() =>
 const isInline = computed(() => props.placement === 'inline')
 
 const contextRailClass = computed(() => isInline.value
-  ? 'eldra-ornate-panel eldra-glass-surface isolate relative h-full w-full border'
+  ? 'eldra-ornate-panel eldra-glass-surface eldra-phone-fullscreen isolate relative h-full w-full border'
   : [
+      'eldra-phone-fullscreen',
       // Theming Phase 3A: shared darkglass + theme ornaments (surfaces.css).
       // Above the floating Chat launcher (z-60): its default spot is the bottom-right
       // corner, exactly where this panel's action row (Read More / Open Map) sits, so
@@ -83,14 +84,13 @@ const contextRailClass = computed(() => isInline.value
       contextRailVariant.value === 'sheet'
         ? 'w-full max-w-[440px]'
         : 'w-[380px] max-w-[calc(100vw-1rem)]',
-      phoneExpanded.value ? 'is-expanded' : ''
     ])
 
-// Mobile pass: below `md` the overlay drawer is a bottom sheet (see the
-// scoped style below) that opens at a peek height, leaving the map or page
-// above it usable, and expands to the full height on request. The state is
-// per opening: a new subject or closing returns it to the peek height.
-const phoneExpanded = ref(false)
+// Mobile pass: below `md` the overlay drawer is a FULL-SCREEN overlay (see the
+// scoped style below): it never leaves a strip of the map or page above it, and
+// the page behind is scroll-locked while it is open.
+const isPhone = usePhoneLayout()
+useBodyScrollLock(computed(() => props.open && isPhone.value && !isInline.value))
 
 const emit = defineEmits<{
   close: []
@@ -112,7 +112,6 @@ watch(
   () => {
     nestedContextEntity.value = null
     contextHistory.value = []
-    phoneExpanded.value = false
   }
 )
 
@@ -122,8 +121,7 @@ watch(
     if (!open) {
       nestedContextEntity.value = null
       contextHistory.value = []
-      phoneExpanded.value = false
-    }
+      }
   }
 )
 
@@ -404,23 +402,9 @@ function readMore() {
       <span class="eldra-ornament-frame" aria-hidden="true" />
 
       <div class="flex h-full flex-col">
-        <!-- Phone only: the sheet's grip, a real button (never a drag-only
-             gesture) that switches between the peek and full heights. -->
-        <button
-          v-if="!isInline"
-          type="button"
-          class="eldra-context-grip relative z-[1] hidden h-11 w-full shrink-0 items-center justify-center gap-2 text-[0.65rem] font-semibold uppercase tracking-[0.18em] text-eldra-text-faint focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-eldra-accent-bright max-md:flex"
-          :aria-expanded="phoneExpanded"
-          :aria-label="phoneExpanded ? 'Show less of these details' : 'Show all of these details'"
-          data-context-grip
-          @click="phoneExpanded = !phoneExpanded"
-        >
-          <span class="h-1 w-10 rounded-full bg-eldra-accent/45" aria-hidden="true" />
-          <UIcon :name="phoneExpanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-up'" class="size-4" aria-hidden="true" />
-        </button>
         <div
           class="relative flex items-start justify-between gap-3"
-          :class="isInline ? 'px-5 pb-4 pt-5' : 'px-6 pb-5 pt-6 max-md:px-4 max-md:pb-3 max-md:pt-0'"
+          :class="isInline ? 'px-5 pb-4 pt-5' : 'px-6 pb-5 pt-6 max-md:pb-4 max-md:pt-8'"
         >
           <div class="min-w-0">
             <button
@@ -443,20 +427,21 @@ function readMore() {
           </div>
 
           <button
-            class="flex shrink-0 items-center justify-center text-eldra-text-faint transition hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent pointer-coarse:size-11"
+            class="flex shrink-0 items-center justify-center gap-2 text-eldra-text-faint transition hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-eldra-accent max-md:min-h-11 max-md:min-w-11 max-md:border max-md:border-eldra-accent/40 max-md:px-3 max-md:text-eldra-text md:pointer-coarse:size-11"
             type="button"
             aria-label="Close details"
             data-context-close
             @click="close"
           >
             <UIcon name="i-lucide-x" class="h-5 w-5" />
+            <span class="hidden text-xs font-semibold uppercase tracking-[0.18em] max-md:inline">Close</span>
           </button>
 
           <span class="eldra-ornament-divider absolute inset-x-6 bottom-0" aria-hidden="true" />
         </div>
 
         <div
-          class="flex-1 overflow-y-auto"
+          class="eldra-context-body min-h-0 flex-1 overflow-y-auto overscroll-contain"
           :class="isInline ? 'px-5 pb-5 pt-1' : 'p-5'"
         >
           <!-- Inline hosts (the V2 sheet) put their primary actions -- Roll
@@ -519,13 +504,13 @@ function readMore() {
               v-if="entitySummary && isEntityContent"
               :world-id="drawerWorldId || 0"
               :markdown="entitySummary"
-              class="mt-3 text-sm leading-7 text-eldra-text-soft"
+              class="mt-3 text-sm leading-7 text-eldra-text-soft max-md:[overflow-wrap:anywhere]"
               @open-mention="openNestedMention"
             />
 
             <p
               v-else-if="entitySummary"
-              class="mt-3 whitespace-pre-wrap text-sm leading-7 text-eldra-text-soft"
+              class="mt-3 whitespace-pre-wrap text-sm leading-7 text-eldra-text-soft max-md:[overflow-wrap:anywhere]"
             >
               {{ entitySummary }}
             </p>
@@ -719,32 +704,37 @@ function readMore() {
 
 <style scoped>
 /* Mobile pass: below `md` the overlay drawer (every caller that does not ask
-   for `inline`) becomes a bottom sheet above the phone navigation instead of a
-   full-height right rail -- on a phone that rail covered the whole map. It
-   opens at a peek height and the grip button expands it. Unlayered, so these
-   win over the rail's own utility classes; desktop is untouched. */
+   for `inline`) is a FULL-SCREEN overlay -- edge to edge over the map or page,
+   above the phone navigation, with no strip of context left above it. Closing
+   it returns to the exact page underneath (nothing here moves or reloads it).
+   Dynamic viewport height (`dvh`) follows the browser's collapsing toolbar, and
+   safe-area padding keeps the header and the footer actions off the notch and
+   the home indicator. Unlayered, so these win over the rail's own utility
+   classes; desktop is untouched. */
 @media (max-width: 767px) {
   .eldra-context-overlay {
-    top: auto;
-    left: 0;
-    right: 0;
-    bottom: var(--eldra-mobile-nav-h, 0px);
+    inset: 0;
     width: 100%;
     max-width: none;
-    height: min(58dvh, 34rem);
-    border-left-width: 0;
-    border-top-width: 1px;
-    padding-bottom: max(0px, calc(env(safe-area-inset-bottom) - var(--eldra-mobile-nav-h, 0px)));
-    transition-property: translate, opacity, height;
-  }
-
-  .eldra-context-overlay.is-expanded {
-    height: calc(100dvh - var(--eldra-mobile-nav-h, 0px) - env(safe-area-inset-top));
+    height: 100vh;
+    height: 100dvh;
+    z-index: 66;
+    border-width: 0;
+    padding:
+      env(safe-area-inset-top)
+      env(safe-area-inset-right)
+      env(safe-area-inset-bottom)
+      env(safe-area-inset-left);
+    transition-property: translate, opacity;
   }
 
   /* The slide-in comes up from the bottom instead of in from the right. */
   .eldra-context-overlay.translate-x-full {
     translate: 0 100%;
+  }
+
+  .eldra-context-body {
+    -webkit-overflow-scrolling: touch;
   }
 }
 

@@ -211,12 +211,12 @@ function spellPrepared(spell: any) {
         <article
           v-for="spell in availableSpellCards"
           :key="spell.id"
-          class="rounded-none border border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.52)] p-4 text-sm text-[#d8ceb8]"
+          class="relative rounded-none border border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.52)] p-4 text-sm text-[#d8ceb8]"
         >
           <div class="flex items-start justify-between gap-3">
             <button
               type="button"
-              class="min-w-0 flex-1 text-left transition hover:text-[#fff7df]"
+              class="min-w-0 flex-1 text-left transition hover:text-[#fff7df] after:absolute after:inset-0 after:cursor-pointer after:content-['']"
               @click.stop="emit('open-spell', spell)"
             >
               <div class="font-medium text-white">{{ spell.title }}</div>
@@ -225,14 +225,14 @@ function spellPrepared(spell: any) {
 
             <button
               type="button"
-              class="eldra-button shrink-0 rounded-none px-3 py-1.5 text-xs"
+              class="eldra-info-control eldra-button relative z-10 shrink-0 rounded-none px-3 py-1.5 text-xs"
               @click.stop="emit('open-spell', spell)"
             >
               Details
             </button>
           </div>
 
-          <div class="mt-3 flex flex-wrap gap-2">
+          <div class="relative z-10 mt-3 flex flex-wrap gap-2">
             <button
               type="button"
               class="eldra-button rounded-none px-3 py-2 text-xs"
@@ -288,12 +288,12 @@ function spellPrepared(spell: any) {
           <div
             v-for="spell in preparedSpellCards"
             :key="spell.id"
-            class="rounded-none border border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.52)] p-3 text-sm text-[#d8ceb8]"
+            class="relative rounded-none border border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.52)] p-3 text-sm text-[#d8ceb8]"
           >
             <div class="flex items-start justify-between gap-3">
               <button
                 type="button"
-                class="min-w-0 flex-1 text-left transition hover:text-[#fff7df]"
+                class="min-w-0 flex-1 text-left transition hover:text-[#fff7df] after:absolute after:inset-0 after:cursor-pointer after:content-['']"
                 @click.stop="emit('open-spell', spell)"
               >
                 <div class="font-medium text-white">{{ spell.title }}</div>
@@ -303,7 +303,7 @@ function spellPrepared(spell: any) {
               <button
                 v-if="mode === 'build'"
                 type="button"
-                class="shrink-0 rounded-none border border-red-500/20 bg-red-500/10 px-2 py-1 text-xs text-red-200 transition hover:bg-red-500/20"
+                class="relative z-10 shrink-0 rounded-none border border-red-500/20 bg-red-500/10 px-2 py-1 text-xs text-red-200 transition hover:bg-red-500/20"
                 @click="emit('remove-prepared', spell)"
               >
                 Unprepare
@@ -349,12 +349,12 @@ function spellPrepared(spell: any) {
           <div
             v-for="spell in knownSpellCards"
             :key="spell.id"
-            class="rounded-none border border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.52)] p-3 text-sm text-[#d8ceb8]"
+            class="relative rounded-none border border-[rgba(201,164,90,0.18)] bg-[rgba(20,17,12,0.52)] p-3 text-sm text-[#d8ceb8]"
           >
             <div class="flex items-start justify-between gap-3">
               <button
                 type="button"
-                class="min-w-0 flex-1 text-left transition hover:text-[#fff7df]"
+                class="min-w-0 flex-1 text-left transition hover:text-[#fff7df] after:absolute after:inset-0 after:cursor-pointer after:content-['']"
                 @click.stop="emit('open-spell', spell)"
               >
                 <div class="font-medium text-white">{{ spell.title }}</div>
@@ -363,7 +363,7 @@ function spellPrepared(spell: any) {
 
               <div
                 v-if="mode === 'build'"
-                class="flex shrink-0 flex-col gap-2"
+                class="relative z-10 flex shrink-0 flex-col gap-2"
               >
                 <button
                   v-if="!spellPrepared(spell)"

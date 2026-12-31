@@ -276,7 +276,7 @@ const navItems = computed(() => worldNavItems(worldId.value, {
           </div>
 
           <button
-            class="shrink-0 rounded-none border p-2 transition"
+            class="shrink-0 rounded-none border p-2 transition max-md:hidden"
             :class="bannerImageUrl
               ? 'border-white/30 text-white/80 hover:bg-white/10 hover:text-white'
               : 'border-eldra-accent/24 text-eldra-text-dim hover:bg-eldra-accent/10 hover:text-eldra-text-strong'"
@@ -358,32 +358,40 @@ const navItems = computed(() => worldNavItems(worldId.value, {
           </div>
         </div>
 
-        <EldraAccessibilityMenu />
         <AppInstallMenu />
 
-        <NuxtLink
-          to="/"
-          class="eldra-sidebar-switch flex items-center justify-center gap-2 rounded-none border border-eldra-accent/24 bg-eldra-panel/72 px-3 py-2 text-sm text-eldra-text-soft transition hover:bg-eldra-accent/10 hover:text-eldra-text-strong"
-        >
-          <UIcon name="i-lucide-arrow-left-right" class="h-4 w-4" />
-          <span>Switch World</span>
-        </NuxtLink>
-
-        <!-- Mobile pass: the account, reachable from the phone drawer (More).
-             Desktop keeps its existing footer; this row is phone-only. -->
-        <div class="flex items-center gap-2 md:hidden" data-sidebar-account>
-          <span class="min-w-0 flex-1 truncate text-xs text-eldra-text-faint">
+        <!-- Phone: Display, Switch World and Sign Out collapse into one compact
+             row of labelled icon controls (>=44px tall). Desktop keeps its
+             stacked footer exactly as it was. -->
+        <div class="md:space-y-4">
+          <div class="mb-2 truncate text-xs text-eldra-text-faint md:hidden" data-sidebar-account>
             <template v-if="accountName">Signed in as <span class="text-eldra-text-soft">{{ accountName }}</span></template>
             <template v-else>Signed in</template>
-          </span>
-          <button
-            type="button"
-            class="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-none border border-eldra-accent/24 px-3 text-sm text-eldra-text-soft transition hover:bg-eldra-accent/10 hover:text-eldra-text-strong focus-visible:outline-2 focus-visible:outline-eldra-accent-bright"
-            @click="logout"
-          >
-            <UIcon name="i-lucide-log-out" class="h-4 w-4" />
-            <span>Sign Out</span>
-          </button>
+          </div>
+
+          <div class="max-md:grid max-md:grid-cols-3 max-md:gap-2 md:space-y-4">
+            <EldraAccessibilityMenu />
+
+            <NuxtLink
+              to="/"
+              class="eldra-sidebar-switch flex items-center justify-center gap-2 rounded-none border border-eldra-accent/24 bg-eldra-panel/72 px-3 py-2 text-sm text-eldra-text-soft transition hover:bg-eldra-accent/10 hover:text-eldra-text-strong max-md:min-h-14 max-md:flex-col max-md:gap-1 max-md:px-1 max-md:text-xs"
+              aria-label="Switch World"
+            >
+              <UIcon name="i-lucide-arrow-left-right" class="h-4 w-4" />
+              <span class="max-md:hidden">Switch World</span>
+              <span class="md:hidden">Worlds</span>
+            </NuxtLink>
+
+            <button
+              type="button"
+              class="inline-flex min-h-14 flex-col items-center justify-center gap-1 rounded-none border border-eldra-accent/24 px-1 py-2 text-xs text-eldra-text-soft transition hover:bg-eldra-accent/10 hover:text-eldra-text-strong focus-visible:outline-2 focus-visible:outline-eldra-accent-bright md:hidden"
+              aria-label="Sign Out"
+              @click="logout"
+            >
+              <UIcon name="i-lucide-log-out" class="h-4 w-4" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </div>
     </template>

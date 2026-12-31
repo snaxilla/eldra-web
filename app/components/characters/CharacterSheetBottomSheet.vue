@@ -10,13 +10,6 @@
 // touched), and a grip that closes the sheet when swiped down. What goes
 // inside is the host's slot -- WorldEntityContextDrawer in its `inline`
 // placement. Escape and focus handling stay with CharacterSheetShell.
-withDefaults(defineProps<{
-  open: boolean
-  label?: string
-}>(), {
-  label: 'Details'
-})
-
 // Inside a floating sheet window the scrim and sheet lay over the WINDOW, not
 // the browser viewport (provided by CharacterSheetView when `embedded`).
 const contained = inject<boolean>('eldra-character-sheet-contained', false)
@@ -24,6 +17,12 @@ const contained = inject<boolean>('eldra-character-sheet-contained', false)
 const emit = defineEmits<{
   close: []
 }>()
+
+// Below `md` the inspector is a FULL-SCREEN overlay (see the style block): no
+// scrim, no peek height, and the page behind is scroll-locked while it is open.
+const isPhone = usePhoneLayout()
+const props = withDefaults(defineProps<{ open: boolean, label?: string }>(), { label: 'Details' })
+useBodyScrollLock(computed(() => props.open && isPhone.value))
 
 const dragOffset = ref(0)
 let dragStartY: number | null = null
@@ -156,6 +155,39 @@ function onGripEnd() {
     width: min(44rem, calc(100vw - 2rem));
     transform: translateX(-50%);
     height: min(70dvh, 40rem);
+  }
+}
+
+/* Phone: a full-screen overlay (the grip and scrim of the old peek sheet are
+   gone). Above the phone navigation (z 65) so the last content and the footer
+   actions are never covered by it; safe areas keep them off the notch and the
+   home indicator. Contained sheets (inside a floating window) are included:
+   on a phone the inspector is the whole screen, not a window-sized strip. */
+@media (max-width: 767px) {
+  .eldra-bottom-sheet__scrim {
+    display: none;
+  }
+
+  .eldra-bottom-sheet,
+  .eldra-bottom-sheet.is-contained {
+    position: fixed;
+    inset: 0;
+    z-index: 66;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    transform: none;
+    translate: none;
+    padding:
+      env(safe-area-inset-top)
+      env(safe-area-inset-right)
+      env(safe-area-inset-bottom)
+      env(safe-area-inset-left);
+  }
+
+  .eldra-bottom-sheet__grip {
+    display: none;
   }
 }
 </style>

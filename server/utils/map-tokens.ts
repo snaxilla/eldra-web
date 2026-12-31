@@ -9,6 +9,7 @@ import { isOwnableCharacterEntityType } from './character-ownership'
 import { getEffectiveCharacterPlacement, listActivePlacementsForCampaign } from './character-campaign-placements'
 import { listActiveCampaignMembershipsForAccount, listCampaignsForWorld } from './campaigns'
 import { listPartiesForCampaign } from './parties'
+import { resolveDisplayNames } from './world-memberships'
 import { getCatalogueBackedEnemyRows } from './catalogue-entity-bridge'
 import { directusServiceRequest } from './directus'
 import type { DirectusListResponse, DirectusRow } from './directus-row'
@@ -475,6 +476,11 @@ export async function getPartyRail(principal: Principal | null, worldId: string,
   if (selected) {
     const roster = (rosters.get(selected.campaignId) ?? []).filter(character => (character.partyId ?? null) === selected.partyId)
     const sources = await loadEntitySources(worldId, roster.map(character => String(character.entityId)))
+    // Names are resolved for Owner/GM only: a Player's roster never carries
+    // another Account's identity.
+    const ownerNames = manager
+      ? await resolveDisplayNames([...new Set([...sources.values()].map(source => source.ownerAccountId).filter((id): id is string => Boolean(id)))])
+      : new Map<string, string>()
     for (const character of roster) {
       const source = sources.get(String(character.entityId))
       if (!source || source.type !== 'character') continue
@@ -485,7 +491,10 @@ export async function getPartyRail(principal: Principal | null, worldId: string,
         name: source.title,
         imageUrl: source.imageUrl,
         summary: source.summary,
-        canPlace: manager || canControlCharacter(principal, { worldId, entityType: source.entityType, ownerAccountId: source.ownerAccountId })
+        canPlace: manager || canControlCharacter(principal, { worldId, entityType: source.entityType, ownerAccountId: source.ownerAccountId }),
+        ...(manager
+          ? { owner: source.ownerAccountId ? { accountId: source.ownerAccountId, displayName: ownerNames.get(source.ownerAccountId) || 'Unknown member' } : null }
+          : {})
       })
     }
     members.sort((a, b) => a.name.localeCompare(b.name))

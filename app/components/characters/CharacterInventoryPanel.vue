@@ -84,7 +84,10 @@ const props = withDefaults(defineProps<{
   optionsLoading?: boolean
   saving?: boolean
   errorMessage?: string
+  // Show "Offer…" on items (a V2 character the viewer controls).
+  canTrade?: boolean
 }>(), {
+  canTrade: false,
   options: () => [],
   optionsLoading: false,
   saving: false,
@@ -102,6 +105,8 @@ const emit = defineEmits<{
   // other emit here. Quantity, equip, attune, add, and remove are all
   // untouched.
   select: [(typeof props.items)[number]]
+  // Trade: the page opens the offer form for this item.
+  offer: [(typeof props.items)[number]]
 }>()
 
 // Read straight off the SAME `item.entry.rulesFacet` prop this component
@@ -438,14 +443,27 @@ function submitAdd() {
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  class="min-h-11 shrink-0 rounded-none border border-eldra-accent/24 px-3 text-xs font-semibold text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65 disabled:opacity-50"
-                  :disabled="saving"
-                  @click.stop="emit('remove', item.instanceId)"
-                >
-                  Remove
-                </button>
+                <div class="flex shrink-0 flex-col gap-1">
+                  <button
+                    v-if="canTrade"
+                    type="button"
+                    class="min-h-11 rounded-none border border-eldra-accent/24 px-3 text-xs font-semibold text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65 disabled:opacity-50"
+                    :disabled="saving || item.equipped || item.attuned"
+                    :title="item.equipped || item.attuned ? 'Unequip this item before offering it.' : undefined"
+                    data-testid="offer-item"
+                    @click.stop="emit('offer', item)"
+                  >
+                    Offer…
+                  </button>
+                  <button
+                    type="button"
+                    class="min-h-11 shrink-0 rounded-none border border-eldra-accent/24 px-3 text-xs font-semibold text-eldra-text-soft focus-visible:ring-2 focus-visible:ring-eldra-accent/65 disabled:opacity-50"
+                    :disabled="saving"
+                    @click.stop="emit('remove', item.instanceId)"
+                  >
+                    Remove
+                  </button>
+                </div>
               </div>
 
               <!-- A reference whose Content Pack is gone is stated, never hidden. -->

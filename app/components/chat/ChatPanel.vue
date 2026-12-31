@@ -20,6 +20,18 @@ const showPeople = ref(false)
 const showNewMessages = ref(false)
 const inviteId = ref('')
 const scroller = shallowRef<HTMLElement | null>(null)
+const composer = shallowRef<HTMLTextAreaElement | null>(null)
+
+// "Send Message…" from the map asks for the cursor in the composer.
+async function focusComposerIfAsked() {
+  if (!state.value.composePending) return
+  await nextTick()
+  if (!composer.value) return
+  composer.value.focus()
+  state.value.composePending = false
+}
+watch(() => [state.value.composePending, composer.value], focusComposerIfAsked)
+onMounted(focusComposerIfAsked)
 
 const groups = computed(() => {
   const campaigns = new Map<string, { name: string, items: ChatConversation[] }>()
@@ -413,6 +425,7 @@ function timeLabel(value: string) {
         </p>
         <div class="flex items-end gap-2">
           <textarea
+            ref="composer"
             :value="draft"
             rows="2"
             :maxlength="CHAT_BODY_MAX_LENGTH"

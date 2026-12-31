@@ -1,6 +1,8 @@
 import { directusServiceRequest } from '../../../../utils/directus'
 import { requireCapability } from '../../../../utils/authorization'
 import { broadcastInventoryTransferRealtimeEvent } from '../../../../utils/inventory-transfer-realtime-bridge'
+import { grantToV2Character, resolveHoldingsModel } from '../../../../utils/character-v2-holdings'
+import { currencyDenominationsForSystem } from '../../../../../app/lib/characters/holdings'
 import {
   createInventoryItemForSheet,
   loadActiveCharacterSheet,
@@ -200,6 +202,31 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 401, statusMessage: 'Authentication required' })
   }
   requireCapability(principal, 'world.grant.issue', { kind: 'world', worldId })
+
+  // V2 characters (no character_sheets row) are granted through the V2 holdings
+  // service, which writes the same `inventory`/`currency` blocks the V2 sheet
+  // reads. Legacy characters continue below, unchanged.
+  const holder = await resolveHoldingsModel(worldId, targetEntityId)
+  if (holder.model === 'v2') {
+    const notes = clean(body?.notes || 'Granted by Game Admin')
+    if (action === 'currency' || body?.denominationId) {
+      const amount = positiveInt(body?.amount || body?.quantity, 1)
+      const denominationId = clean(body?.denominationId)
+      const denomination = currencyDenominationsForSystem(holder.systemKey).find(candidate => candidate.id === denominationId)
+      const result = await grantToV2Character(worldId, holder, { kind: 'currency', denominationId, amount }, { operationKey: clean(body?.requestId), label: denomination?.label || denominationId, notes })
+      return { ...result, targetEntityId, denominationId, amount }
+    }
+    const ref = body?.itemRef && typeof body.itemRef === 'object'
+      ? { packageId: clean(body.itemRef.packageId), slug: clean(body.itemRef.slug) }
+      : null
+    const name = clean(body?.name || body?.itemName)
+    if (!ref?.packageId && !name) {
+      throw createError({ statusCode: 400, statusMessage: 'Grant item requires a catalogue item or a custom item name' })
+    }
+    const quantity = positiveInt(body?.quantity, 1)
+    const result = await grantToV2Character(worldId, holder, { kind: 'item', ...(ref?.packageId && ref.slug ? { ref } : { name }), quantity, notes }, { operationKey: clean(body?.requestId), label: name || ref?.slug || 'Granted Item', notes })
+    return { ...result, targetEntityId, name: name || ref?.slug, quantity }
+  }
 
   const targetSheet = await loadActiveCharacterSheet(worldId, targetEntityId)
 

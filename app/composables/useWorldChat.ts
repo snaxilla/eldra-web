@@ -37,6 +37,8 @@ type ChatState = {
   rect: ChatWindowRect | null
   // Where the collapsed Chat button was dragged to; null is the default corner.
   launcher: ChatPoint | null
+  // Asks the chat panel to put the cursor in the composer (cleared once done).
+  composePending: boolean
 }
 
 function emptyState(): ChatState {
@@ -52,7 +54,8 @@ function emptyState(): ChatState {
     drafts: {},
     sends: {},
     rect: null,
-    launcher: null
+    launcher: null,
+    composePending: false
   }
 }
 
@@ -300,6 +303,20 @@ export function useWorldChat() {
     if (open && state.value.selectedKey) void catchUp(state.value.selectedKey)
   }
 
+  // Opens the private conversation with one Account, ready to compose. The
+  // person must be in the server-provided overview (a World member who can be
+  // messaged); nothing is created or sent, and the thread is the one the key
+  // already names, so an existing conversation is reused.
+  async function openDirect(accountId: string): Promise<boolean> {
+    await refresh()
+    const overview = state.value.overview
+    if (!overview || !overview.people.some(person => person.accountId === accountId)) return false
+    select(directConversationKey(state.value.worldId, overview.accountId, accountId))
+    setOpen(true)
+    state.value.composePending = true
+    return true
+  }
+
   function setMinimized(minimized: boolean) {
     state.value.minimized = minimized
     persist()
@@ -456,6 +473,7 @@ export function useWorldChat() {
     reset,
     refresh,
     select,
+    openDirect,
     setOpen,
     setMinimized,
     setRect,

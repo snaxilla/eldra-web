@@ -39,6 +39,8 @@ export type MapMenuActionId =
   | 'remove-token'
   | 'locate'
   | 'place-portrait'
+  | 'send-message'
+  | 'grant-rewards'
   | 'measure'
   | 'add-quick-overlay'
   | 'edit-area'
@@ -83,7 +85,9 @@ export type MapMenuFacts = {
   // For an area-template target.
   areaTemplate?: { canManage: boolean, visibility?: 'world' | 'private' }
   // For a portrait target.
-  portrait?: { canPlace: boolean, placed: boolean, hasCharacterSheet?: boolean }
+  // `manager` is present only for an Owner/GM: who a private message would
+  // reach (null = none) and the portrait's own reason when it cannot.
+  portrait?: { canPlace: boolean, placed: boolean, hasCharacterSheet?: boolean, manager?: { recipientName: string | null, messageUnavailable?: string } }
 }
 
 const MAP_OBJECT_KINDS: readonly string[] = ['pin', 'label', 'road', 'overlay', 'token', 'area-template']
@@ -259,6 +263,15 @@ function portraitActions(facts: MapMenuFacts): MapMenuAction[] {
   if (facts.portrait?.hasCharacterSheet) actions.splice(1, 0, { id: 'open-character-sheet', label: 'Open Character Sheet' })
   if (facts.portrait?.canPlace) {
     actions.push({ id: 'place-portrait', label: facts.portrait.placed ? 'Reposition on Map' : 'Place on Map' })
+  }
+  // Manager shortcuts into the existing private chat and the existing grant
+  // workflow. Offering them is a convenience; both re-check on the server.
+  const manager = facts.portrait?.manager
+  if (facts.isManager && manager) {
+    actions.push(
+      { id: 'send-message', label: 'Send Message…', ...(manager.messageUnavailable ? { disabledReason: manager.messageUnavailable } : {}) },
+      { id: 'grant-rewards', label: 'Grant Items or Currency…' }
+    )
   }
   return actions
 }

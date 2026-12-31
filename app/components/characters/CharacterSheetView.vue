@@ -317,6 +317,7 @@
 // split exists.
 
 import CharacterInventoryPanel from '~/components/characters/CharacterInventoryPanel.vue'
+import CharacterHoldingsTrade from '~/components/characters/CharacterHoldingsTrade.vue'
 import CharacterNotesPanel from '~/components/characters/CharacterNotesPanel.vue'
 import CharacterSpellcastingPanel from '~/components/characters/CharacterSpellcastingPanel.vue'
 import CharacterDerivedPanel from '~/components/characters/CharacterDerivedPanel.vue'
@@ -694,6 +695,7 @@ const {
   spellcastingSaveDc,
   spellcastingAttackBonus,
   inventoryItems,
+  currencyAmounts,
   inventoryOptions,
   catalogueOptionsLoading,
   noteDraft,
@@ -746,6 +748,10 @@ const actionsCharacterResources = computed(() =>
 // ownership service itself recognizes (character-ownership.ts's
 // `OWNABLE_CHARACTER_ENTITY_TYPES`), not a narrower 'pc'-only check.
 const canManageCharacterOwnership = computed(() => Boolean(assembly.value?.permissions?.canManage))
+// Whether the viewer controls THIS character (its owner, or an Owner/GM): the
+// server's per-character hint, not the World-wide edit-any capability. The
+// trade routes enforce it again.
+const canTradeCharacter = computed(() => Boolean(assembly.value?.permissions?.canEdit))
 
 function ownershipErrorMessage(err: unknown, fallback: string): string {
   if (typeof err === 'object' && err !== null) {
@@ -1170,6 +1176,18 @@ function openSpellContext(spell: AssembledSpellEntry) {
     summary,
     tags: spell.prepared ? ['Prepared'] : []
   })
+}
+
+// Trading (see CharacterHoldingsTrade.vue): "Offer…" on an item opens its form;
+// the sheet's own live-sync re-read is the token that refreshes pending offers.
+const itemOffer = ref<{ instanceId: string, title: string, max: number } | null>(null)
+const assemblyReadToken = computed(() => sheet.assembly.value)
+const characterSystemKey = computed(() => {
+  const species = sheet.blueprint.value?.species
+  return species && species.status === 'resolved' ? species.entry.systemKey : 'dnd5e'
+})
+function startItemOffer(item: AssembledInventoryItem) {
+  itemOffer.value = { instanceId: item.instanceId, title: item.title || item.name || 'Item', max: item.quantity }
 }
 
 function openItemContext(item: AssembledInventoryItem) {
@@ -1616,11 +1634,24 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
               :options-loading="catalogueOptionsLoading"
               :saving="mutations.inventory.saving"
               :error-message="mutations.inventory.error"
+              :can-trade="canTradeCharacter"
+              @offer="startItemOffer"
               @add="mutations.inventory.add"
               @remove="mutations.inventory.remove"
               @change-quantity="mutations.inventory.changeQuantity"
               @toggle-flag="mutations.inventory.toggleFlag"
               @select="openItemContext"
+            />
+            <CharacterHoldingsTrade
+              :world-id="worldId"
+              :character-id="characterId"
+              :currency="currencyAmounts"
+              :system-key="characterSystemKey"
+              :can-trade="canTradeCharacter"
+              :item-offer="itemOffer"
+              :refresh-token="assemblyReadToken"
+              @changed="sheet.sync.refresh()"
+              @clear-item-offer="itemOffer = null"
             />
           </section>
 

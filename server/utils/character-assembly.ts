@@ -109,6 +109,7 @@ import { normalizeStoredAbilityScores, type StoredAbilityScores } from '../../ap
 import { normalizeStoredProgression, type StoredCharacterProgression } from '../../app/lib/characters/progression'
 import { normalizeStoredResources, type StoredCharacterResources } from '../../app/lib/characters/resources'
 import { readCharacterResourcesAtomic } from './character-resource-atomic'
+import { readCharacterHoldings } from './character-holdings-atomic'
 import type { WorldContentPackResolution } from './world-content-runtime'
 
 const CATALOGUE_SELECTION_BLOCK_KEY = 'catalogue_selection'
@@ -637,8 +638,14 @@ export async function assembleCharacterWithCatalogue(
     }
   })
   const resourcesReadPromise = readCharacterResourcesAtomic({ worldId, characterId })
+  // Inventory and currency are written straight to Postgres by grants and
+  // trades (character-holdings-atomic.ts), so they are read from Postgres too;
+  // a cached Directus response must never show the pre-reward state. If that
+  // read is unavailable the Directus copy below is used (same data, possibly
+  // cache-stale), never an error.
+  const holdingsReadPromise = readCharacterHoldings(characterId).catch(() => null)
 
-  const [blockRes, resourcesRead] = await Promise.all([blocksPromise, resourcesReadPromise])
+  const [blockRes, resourcesRead, holdings] = await Promise.all([blocksPromise, resourcesReadPromise, holdingsReadPromise])
   const tAfterBlocksAndResources = verbose ? performance.now() : 0
 
   const blocks: any[] = Array.isArray(blockRes?.data) ? blockRes.data : []
@@ -653,8 +660,12 @@ export async function assembleCharacterWithCatalogue(
   // choice that no longer resolves.
   const abilityScores = normalizeStoredAbilityScores(findBlock(ABILITY_SCORES_BLOCK_KEY)?.data ?? null)
   const rulesChoices = normalizeStoredRulesChoices(findBlock(RULES_CHOICES_BLOCK_KEY)?.data ?? null)
-  const storedInventory = normalizeStoredInventory(findBlock(INVENTORY_BLOCK_KEY)?.data ?? null)
-  const currency = normalizeStoredCurrency(findBlock(CURRENCY_BLOCK_KEY)?.data ?? null)
+  const storedInventory = holdings
+    ? holdings.inventory
+    : normalizeStoredInventory(findBlock(INVENTORY_BLOCK_KEY)?.data ?? null)
+  const currency = holdings
+    ? holdings.currency
+    : normalizeStoredCurrency(findBlock(CURRENCY_BLOCK_KEY)?.data ?? null)
   const notes = normalizeStoredCharacterNotes(findBlock(CHARACTER_NOTES_BLOCK_KEY)?.data ?? null)
   const health = normalizeStoredCharacterHealth(findBlock(CHARACTER_HEALTH_BLOCK_KEY)?.data ?? null)
   const spellcasting = normalizeStoredSpellcasting(findBlock(CHARACTER_SPELLCASTING_BLOCK_KEY)?.data ?? null)

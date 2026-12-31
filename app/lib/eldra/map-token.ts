@@ -58,6 +58,10 @@ export type PartyMember = {
   imageUrl: string
   summary: string
   canPlace: boolean
+  // Owner/GM only: the Player who currently owns this character, so the map
+  // menu can name who a private message goes to. Absent for everyone else,
+  // and null when the character has no owner. Chat re-checks eligibility.
+  owner?: { accountId: string, displayName: string } | null
 }
 
 export function isTokenSourceType(value: unknown): value is TokenSourceType {

@@ -125,6 +125,36 @@ describe('object menus', () => {
   })
 })
 
+describe('portrait manager shortcuts', () => {
+  const portrait = { kind: 'portrait', id: 'c', name: 'Yani' } as const
+  const manager = { canPlace: true, placed: false, manager: { recipientName: 'Pip' } }
+
+  it('an Owner/GM is offered Send Message and Grant on a Party portrait', () => {
+    const actions = mapMenuActions(portrait, facts({ isManager: true, portrait: manager }))
+    expect(actions.filter(a => ['send-message', 'grant-rewards'].includes(a.id)).map(a => [a.id, a.label, a.disabledReason])).toEqual([
+      ['send-message', 'Send Message…', undefined],
+      ['grant-rewards', 'Grant Items or Currency…', undefined]
+    ])
+  })
+
+  it('a character with no owner shows Send Message unavailable, with the reason', () => {
+    const actions = mapMenuActions(portrait, facts({ isManager: true, portrait: { ...manager, manager: { recipientName: null, messageUnavailable: 'No Player owns this character yet.' } } }))
+    expect(actions.find(a => a.id === 'send-message')?.disabledReason).toBe('No Player owns this character yet.')
+    expect(actions.find(a => a.id === 'grant-rewards')?.disabledReason).toBeUndefined()
+  })
+
+  it('Players never see either shortcut, even if manager facts leaked in', () => {
+    expect(ids(mapMenuActions(portrait, facts({ isManager: false, portrait: manager })))).toEqual(['inspect', 'locate', 'place-portrait'])
+  })
+
+  it('enemy tokens never get these shortcuts', () => {
+    const token = { kind: 'token', id: 't', name: 'Goblin' } as const
+    const actions = ids(mapMenuActions(token, facts({ isManager: true, token: { canMove: true, canManage: true, hasSheet: false, hasArticle: false } })))
+    expect(actions).not.toContain('send-message')
+    expect(actions).not.toContain('grant-rewards')
+  })
+})
+
 describe('what a right-click targets', () => {
   const candidate = (kind: ContextCandidate['kind'], objectId: string, stackRank: number, distancePx = 0): ContextCandidate => ({ kind, objectId, label: objectId, distancePx, stackRank })
 

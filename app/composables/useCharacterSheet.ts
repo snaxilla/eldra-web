@@ -97,6 +97,9 @@ export type AssemblyBlueprint = {
   background: AssemblySlot
   abilityScores: StoredAbilityScores | null
   inventory: AssembledInventoryItem[]
+  // What the character carries as money: an amount per denomination the
+  // ruleset declares (assembly relays the stored `currency` block).
+  currency?: { amounts: Record<string, number> } | null
   notes: StoredCharacterNotes | null
   health: StoredCharacterHealth | null
   spells: AssembledSpellEntry[]
@@ -493,6 +496,7 @@ export async function useCharacterSheet(worldId: Ref<string>, characterId: Ref<s
     { immediate: true }
   )
 
+  const currencyAmounts = computed(() => blueprint.value?.currency?.amounts ?? {})
   const inventoryOptions = computed(() => catalogue.value?.items ?? [])
   const spellOptions = computed(() => catalogue.value?.spells ?? [])
 
@@ -747,6 +751,7 @@ export async function useCharacterSheet(worldId: Ref<string>, characterId: Ref<s
     spellcastingSaveDc,
     spellcastingAttackBonus,
     inventoryItems,
+    currencyAmounts,
     inventoryOptions,
     // Inventory bug-fix pass -- same `pending` ref for both forms, since
     // both options lists come off the identical lazy catalogue fetch.

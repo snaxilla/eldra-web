@@ -32,8 +32,7 @@
 import { defineCharacterWriteHandler } from '../../../../../utils/character-change-scope'
 import { createError, getRouterParam, readBody } from 'h3'
 import { requireCharacterControlById } from '../../../../../utils/character-authorization'
-import { loadCharacterInventory, saveCharacterInventory } from '../../../../../utils/character-inventory'
-import { inventoryLockKey, withCharacterLock } from '../../../../../utils/character-write-lock'
+import { runHoldingsTransaction } from '../../../../../utils/character-holdings-atomic'
 import { readBaseField, staleWriteConflict } from '../../../../../utils/character-stale-write'
 import { mergeKeyedList } from '../../../../../../app/lib/characters/stale-merge'
 import { normalizeStoredInventory } from '../../../../../../app/lib/characters/inventory'
@@ -61,17 +60,20 @@ export default defineCharacterWriteHandler(async (event) => {
 
   const base = readBaseField(body, normalizeStoredInventory)
 
-  const saved = await withCharacterLock(inventoryLockKey(characterId), async () => {
+  // The save runs in the same locked transaction grants and trades use, so a
+  // sheet save made from an older copy is merged with (never over) a reward or
+  // trade that landed since: items the sheet has not seen are kept.
+  const saved = await runHoldingsTransaction({ worldId, characterIds: [characterId] }, async (tx) => {
     if (!base) {
-      await saveCharacterInventory(characterId, stored)
+      await tx.setInventory(characterId, stored)
       return stored
     }
 
-    const server = (await loadCharacterInventory(characterId)) ?? base
+    const server = await tx.inventory(characterId)
     const merged = mergeKeyedList(base.items, stored.items, server.items, 'items')
     if (!merged.ok) throw staleWriteConflict(merged.conflicts, server)
     const next = { ...stored, items: merged.merged }
-    await saveCharacterInventory(characterId, next)
+    await tx.setInventory(characterId, next)
     return next
   })
 

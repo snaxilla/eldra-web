@@ -63,6 +63,7 @@ import MapAddTokenPanel from '~/components/world/map/MapAddTokenPanel.vue'
 import MapTokenControls from '~/components/world/map/MapTokenControls.vue'
 import MapContextMenu, { type MapMenuPicker } from '~/components/world/map/MapContextMenu.vue'
 import MapPinRevealDialog from '~/components/world/map/MapPinRevealDialog.vue'
+import MapGrantDialog from '~/components/world/map/MapGrantDialog.vue'
 import {
   LOCATE_UNAVAILABLE_MESSAGE,
   centerRectAt,
@@ -2529,7 +2530,15 @@ const menuFacts = computed<MapMenuFacts>(() => {
   if (menu?.target.kind === 'portrait') {
     const id = menu.target.id
     const member = rail.members.find((item) => item.entityId === id)
-    facts.portrait = { canPlace: Boolean(member?.canPlace), placed: placedCharacterIds.value.includes(id), hasCharacterSheet: Boolean(member?.canPlace) }
+    facts.portrait = {
+      canPlace: Boolean(member?.canPlace),
+      placed: placedCharacterIds.value.includes(id),
+      hasCharacterSheet: Boolean(member?.canPlace),
+      // Owner/GM only (the roster carries the owner for no one else).
+      ...(rail.isManager
+        ? { manager: { recipientName: member?.owner?.displayName ?? null, ...(member?.owner ? {} : { messageUnavailable: 'No Player owns this character yet.' }) } }
+        : {})
+    }
   }
   return facts
 })
@@ -2769,6 +2778,13 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
       if (selectedTokenId.value === target.id) clearTokenSelection()
       void mapTokens.remove(target.id)
       return
+    case 'send-message':
+      if (target.kind === 'portrait') void messageCharacterOwner(target.id, target.name)
+      return
+    case 'grant-rewards':
+      // The character is captured here, before the menu's own state is gone.
+      if (target.kind === 'portrait') grantTarget.value = { entityId: target.id, name: target.name }
+      return
     case 'place-portrait': {
       if (target.kind !== 'portrait') return
       placing.value = { sourceType: 'character', sourceRef: target.id, name: target.name }
@@ -2776,6 +2792,25 @@ function runMenuAction(id: MapMenuActionId, itemId = '') {
       return
     }
   }
+}
+
+// ---- Party portrait manager shortcuts ---------------------------------------
+// "Send Message…" opens the existing private chat with the character's current
+// owner; "Grant Items or Currency…" opens the existing grant workflow. Neither
+// owns any state beyond which character was chosen. The roster is re-read first
+// so ownership is current, chat's own overview decides who may be messaged, and
+// the grant endpoint re-checks the grant capability.
+const worldChat = useWorldChat()
+const grantTarget = ref<{ entityId: string, name: string } | null>(null)
+
+async function messageCharacterOwner(characterId: string, characterName: string) {
+  await mapTokens.loadRail()
+  const owner = mapTokens.rail.value.members.find((member) => member.entityId === characterId)?.owner
+  if (!owner) return menuNotice(`No Player owns ${characterName} yet, so there is no one to message.`)
+  const opened = await worldChat.openDirect(owner.accountId)
+  menuNotice(opened
+    ? `Private message to ${owner.displayName}, who plays ${characterName}. Nothing is sent until you press Send.`
+    : `${owner.displayName}, who plays ${characterName}, cannot receive private messages in this World.`)
 }
 
 // Brings a character's token into view on THIS map. Camera only: it never
@@ -4963,6 +4998,13 @@ watch(pendingSearchSelection, async (selection) => {
       :client-y="overlapChooserPosition.y"
       @choose="chooseOverlapCandidate"
       @close="closeOverlapChooser"
+    />
+
+    <MapGrantDialog
+      v-if="grantTarget"
+      :world-id="worldId"
+      :character="grantTarget"
+      @close="grantTarget = null"
     />
 
     <MapPinRevealDialog

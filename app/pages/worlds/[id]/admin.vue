@@ -95,12 +95,45 @@ const itemGrantQuantity = ref('1')
 const itemGrantNotes = ref('Granted by Game Admin')
 
 const currencyTargetEntityId = ref('')
-const currencyType = ref('Gold')
+const currencyType = ref('')
+// What the chosen character can receive (model + the ruleset's own currencies).
+const currencyOptions = ref<{ model: 'legacy' | 'v2', currencies: Array<{ id: string, label: string, unit: string }> } | null>(null)
+const itemGrantModel = ref<'legacy' | 'v2'>('legacy')
 const currencyAmount = ref('1')
 const currencyNotes = ref('Granted by Game Admin')
 const grantSaving = ref(false)
 const grantError = ref('')
 const grantSuccess = ref('')
+
+const grants = useWorldGrants(worldId)
+
+// The grant forms follow the chosen character: its inventory model decides
+// which item search applies, and its ruleset decides which currencies exist.
+watch(currencyTargetEntityId, async (entityId) => {
+  currencyOptions.value = null
+  currencyType.value = ''
+  if (!entityId) return
+  try {
+    const options = await grants.loadOptions(entityId)
+    if (currencyTargetEntityId.value !== entityId) return
+    currencyOptions.value = options
+    currencyType.value = options.currencies[0]?.id ?? ''
+  } catch (error) {
+    grantError.value = grantErrorMessage(error, 'Could not load what this character can receive.')
+  }
+})
+watch(grantTargetEntityId, async (entityId) => {
+  selectedItem.value = null
+  itemResults.value = []
+  itemGrantModel.value = 'legacy'
+  if (!entityId) return
+  try {
+    const options = await grants.loadOptions(entityId)
+    if (grantTargetEntityId.value === entityId) itemGrantModel.value = options.model
+  } catch {
+    // The grant itself still resolves the model on the server.
+  }
+})
 
 let itemSearchTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -507,16 +540,7 @@ async function searchItems() {
   itemSearchPending.value = true
 
   try {
-    const res: any = await $fetch(`/api/worlds/${worldId.value}/items/normalized`, {
-      query: {
-        q,
-        limit: 12
-      }
-    })
-
-    itemResults.value = Array.isArray(res?.items) ? res.items : []
-  } catch {
-    itemResults.value = []
+    itemResults.value = await grants.searchItems(q, itemGrantModel.value)
   } finally {
     itemSearchPending.value = false
   }
@@ -539,19 +563,14 @@ async function grantItem() {
 
   try {
     const targetEntityId = grantTargetEntityId.value
-    const itemEntityId = selectedItem.value?.id ? String(selectedItem.value.id) : ''
     const name = customItemName.value.trim() || selectedItem.value?.title || selectedItem.value?.profile?.name || ''
 
-    await $fetch(`/api/worlds/${worldId.value}/admin/grants`, {
-      method: 'POST',
-      body: {
-        action: 'item',
-        targetEntityId,
-        itemEntityId: itemEntityId || null,
-        name,
-        quantity: itemGrantQuantity.value,
-        notes: itemGrantNotes.value
-      }
+    await grants.grantItem({
+      targetEntityId,
+      item: customItemName.value.trim() ? null : selectedItem.value,
+      name,
+      quantity: itemGrantQuantity.value,
+      notes: itemGrantNotes.value
     })
 
     grantSuccess.value = `Granted ${name || 'item'}.`
@@ -575,18 +594,15 @@ async function grantCurrency() {
   grantSaving.value = true
 
   try {
-    await $fetch(`/api/worlds/${worldId.value}/admin/grants`, {
-      method: 'POST',
-      body: {
-        action: 'currency',
-        targetEntityId: currencyTargetEntityId.value,
-        currency: currencyType.value,
-        amount: currencyAmount.value,
-        notes: currencyNotes.value
-      }
+    await grants.grantCurrency({
+      targetEntityId: currencyTargetEntityId.value,
+      currencyId: currencyType.value,
+      model: currencyOptions.value?.model ?? 'legacy',
+      amount: currencyAmount.value,
+      notes: currencyNotes.value
     })
 
-    grantSuccess.value = `Granted ${currencyAmount.value} ${currencyType.value}.`
+    grantSuccess.value = `Granted ${currencyAmount.value} ${currencyOptions.value?.currencies.find((item) => item.id === currencyType.value)?.label ?? currencyType.value}.`
     currencyAmount.value = '1'
     await refreshTransfers()
   } catch (error: any) {
@@ -1170,16 +1186,27 @@ async function refreshAdmin() {
                 </select>
               </label>
 
-              <div class="grid gap-4 md:grid-cols-2">
+              <p
+                v-if="currencyOptions && !currencyOptions.currencies.length"
+                class="rounded-none border border-dashed border-[rgba(201,164,90,0.18)] p-3 text-sm text-[#d8ceb8]"
+              >
+                This character's ruleset does not define currency, so there is nothing to grant.
+              </p>
+              <div v-else class="grid gap-4 md:grid-cols-2">
                 <label>
                   <span class="mb-2 block text-xs uppercase tracking-[0.2em] text-[#9f9278]">Currency</span>
                   <select
                     v-model="currencyType"
                     class="eldra-input w-full rounded-none px-3 py-3 text-sm text-white"
                   >
-                    <option value="Gold" class="bg-[#090909] text-[#f5e7bd]">Gold</option>
-                    <option value="Silver" class="bg-[#090909] text-[#f5e7bd]">Silver</option>
-                    <option value="Copper" class="bg-[#090909] text-[#f5e7bd]">Copper</option>
+                    <option
+                      v-for="denomination in currencyOptions?.currencies ?? []"
+                      :key="denomination.id"
+                      :value="denomination.id"
+                      class="bg-[#090909] text-[#f5e7bd]"
+                    >
+                      {{ denomination.label }}
+                    </option>
                   </select>
                 </label>
 
@@ -1204,7 +1231,7 @@ async function refreshAdmin() {
               <button
                 type="button"
                 class="eldra-button rounded-none px-4 py-3 text-sm font-semibold disabled:opacity-50"
-                :disabled="grantSaving || !currencyTargetEntityId || !currencyAmount"
+                :disabled="grantSaving || !currencyTargetEntityId || !currencyType || !currencyAmount"
                 @click="grantCurrency"
               >
                 {{ grantSaving ? 'Granting...' : 'Grant Currency' }}

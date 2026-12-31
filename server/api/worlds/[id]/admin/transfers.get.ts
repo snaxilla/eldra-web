@@ -61,8 +61,10 @@ function normalizeTransfer(row: any, entities: Map<string, any>) {
   return {
     id: row?.id,
     worldId: row?.world_id,
-    sourceSheetId: row?.source_sheet_id,
-    targetSheetId: row?.target_sheet_id,
+    // 'v2' rows are keyed by character entity (no sheet ids); anything else is a character_sheets-based row.
+    model: row?.ledger_model === 'v2' ? 'v2' : 'legacy',
+    sourceSheetId: row?.source_sheet_id ?? null,
+    targetSheetId: row?.target_sheet_id ?? null,
     sourceEntityId,
     targetEntityId,
     source: entities.get(sourceEntityId) || null,

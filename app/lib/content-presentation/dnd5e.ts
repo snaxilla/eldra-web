@@ -103,6 +103,16 @@ export function formatDnd5eCopperAmount(copper: number): string {
   return parts.join(' ') || '0 cp'
 }
 
+// The display units the D&D 2024 package presents its ONE stored currency in. The stored
+// balance stays a single total of the base denomination (copper, DND5E_2024_CURRENCY_DENOMINATION);
+// these are whole-number multiples of it (1 gp = 10 sp = 100 cp), applied only for presentation
+// and for turning "200 gp" typed into a grant/trade into that stored total. Listed largest first.
+export const DND5E_2024_CURRENCY_UNITS: readonly { unit: string, label: string, factor: number }[] = [
+  { unit: 'gp', label: 'Gold', factor: 100 },
+  { unit: 'sp', label: 'Silver', factor: 10 },
+  { unit: 'cp', label: 'Copper', factor: 1 }
+]
+
 // Re-exported so a caller never needs to import BOTH modules to tell whether this formatter
 // recognizes a given denomination id.
 export { DND5E_2024_CURRENCY_DENOMINATION }

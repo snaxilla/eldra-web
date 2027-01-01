@@ -104,6 +104,7 @@ function newMessageId(): string {
 
 export function useWorldChat() {
   const state = useState<ChatState>('eldra-chat', emptyState)
+  const notices = useHoldingsNotices()
 
   const conversations = computed(() => state.value.overview?.conversations ?? [])
   const unread = computed(() => totalUnread(conversations.value))
@@ -442,6 +443,10 @@ export function useWorldChat() {
       if (nudgeTimer) clearTimeout(nudgeTimer)
       nudgeTimer = setTimeout(sync, 150)
     })
+    // Private reward notices ride the same connection.
+    source.addEventListener('notice', (event) => {
+      void notices.handle(worldId, (event as MessageEvent).data)
+    })
     // A dropped connection is retried by the browser (readyState CONNECTING).
     // A non-200 answer, such as a proxy's 502 while the app restarts, closes
     // the source for good, so that case is retried here.
@@ -456,7 +461,10 @@ export function useWorldChat() {
     if (!import.meta.client) return
     if (state.value.worldId === worldId && eventSource) return
     deactivate()
-    if (state.value.worldId !== worldId) state.value = { ...emptyState(), worldId }
+    if (state.value.worldId !== worldId) {
+      state.value = { ...emptyState(), worldId }
+      notices.forget()
+    }
     connect(worldId)
     refreshTimer = setInterval(sync, REFRESH_MS)
     document.addEventListener('visibilitychange', onVisibility)

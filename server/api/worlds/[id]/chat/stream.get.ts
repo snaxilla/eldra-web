@@ -24,7 +24,7 @@ export default defineEventHandler(async (event) => {
   const unregister = registerChatClient({
     worldId,
     accountKeys: viewer.accountKeys,
-    send: payload => write(`event: chat\ndata: ${JSON.stringify(payload)}\n\n`)
+    send: payload => write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`)
   })
   write('retry: 2000\n: connected\n\n')
 

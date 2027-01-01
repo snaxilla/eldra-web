@@ -17,6 +17,9 @@ import { Client, Pool } from 'pg'
 
 type Row = Record<string, any>
 const entityRows = new Map<number, Row>()
+// Entities with an active legacy character_sheets row, and with a V2 `catalogue_selection` block.
+const sheetRows = new Set<number>()
+const v2Marked = new Set<number>()
 
 function matches(row: Row, filter: any): boolean {
   if (!filter) return true
@@ -33,7 +36,8 @@ function matches(row: Row, filter: any): boolean {
 vi.mock('../../server/utils/directus', () => ({
   directusServiceRequest: async (path: string, options: any = {}) => {
     if (path.startsWith('/items/entities')) return { data: [...entityRows.values()].filter(row => matches(row, options.query?.filter)) }
-    if (path.startsWith('/items/character_sheets')) return { data: [] }
+    if (path.startsWith('/items/block_instances')) return { data: [...v2Marked].map(entity_id => ({ entity_id, block_key: 'catalogue_selection' })).filter(row => matches(row, options.query?.filter)) }
+    if (path.startsWith('/items/character_sheets')) return { data: [...sheetRows].map(entity_id => ({ id: entity_id, entity_id, world_id: 501, is_active: true })).filter(row => matches(row, options.query?.filter)) }
     throw new Error(`unexpected directus call ${options.method ?? 'GET'} ${path} (the ledger must go through Postgres)`)
   }
 }))
@@ -114,6 +118,8 @@ beforeEach(async () => {
   await admin.query('DROP TRIGGER IF EXISTS fail_completed ON character_sheet_inventory_transfers')
   await admin.query('TRUNCATE block_instances, entities, character_sheet_inventory_transfers RESTART IDENTITY')
   entityRows.clear()
+  sheetRows.clear()
+  v2Marked.clear()
   commitMode = 'normal'
   a = await addCharacter(501, 'Aria')
   b = await addCharacter(501, 'Brann')
@@ -174,7 +180,7 @@ describe('grant bookkeeping', () => {
     await grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 250 }, { label: 'Copper pieces', notes: 'Quest reward' })
     const rows = await ledgerRows()
     expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({ ledger_model: 'v2', status: 'granted', source_sheet_id: null, target_sheet_id: null, source_entity_id: null, target_entity_id: Number(a), quantity: 250, item_name: 'Copper pieces', message: 'Quest reward' })
+    expect(rows[0]).toMatchObject({ ledger_model: 'v2', status: 'granted', source_sheet_id: null, target_sheet_id: null, source_entity_id: null, target_entity_id: Number(a), quantity: 250, item_name: 'Copper', message: 'Quest reward' })
     expect(rows[0]!.item_snapshot).toMatchObject({ v2: true, denominationId: COPPER })
   })
 
@@ -212,6 +218,61 @@ describe('grant bookkeeping', () => {
     await grantTo(await holder(b), { kind: 'item', name: 'Gem', quantity: 1 }, { operationKey: 'k' })
     expect(await inventoryOf(a)).toHaveLength(1)
     expect(await inventoryOf(b)).toHaveLength(1)
+  })
+})
+
+describe('which workflow serves a character', () => {
+  it('a V2 character that a legacy sheet route gave a stub sheet row is still V2 (its rewards must reach the V2 blocks)', async () => {
+    v2Marked.add(Number(a))
+    sheetRows.add(Number(a))
+    expect((await holder(a)).model).toBe('v2')
+    await grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 200, unit: 'gp' })
+    expect(await copperOf(a)).toBe(20000)
+  })
+
+  it('a character without the V2 block but with a sheet row is legacy; with neither it is V2', async () => {
+    sheetRows.add(Number(b))
+    expect((await holder(b)).model).toBe('legacy')
+    expect((await holder(c)).model).toBe('v2')
+  })
+})
+
+describe('currency units', () => {
+  it('grants "200 gp" into the ONE canonical balance and records the unit in the ledger', async () => {
+    const result = await grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 200, unit: 'gp' }, { grantedByAccountId: 'gm-1' })
+    await grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 3, unit: 'sp' })
+    expect(await copperOf(a)).toBe(20030)
+    expect(Object.keys((await readCharacterHoldings(a)).currency!.amounts)).toEqual([COPPER])
+    const [row] = await ledgerRows()
+    expect(row).toMatchObject({ id: result.ledgerId, item_name: 'Gold', quantity: 20000 })
+    expect(row!.item_snapshot).toMatchObject({ unit: 'gp', unitAmount: 200, grantedByAccountId: 'gm-1' })
+  })
+
+  it('refuses an unknown unit or a non-whole amount and changes nothing', async () => {
+    await expect(grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 5, unit: 'pp' })).rejects.toMatchObject({ statusCode: 400 })
+    await expect(grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 1.5, unit: 'gp' })).rejects.toMatchObject({ statusCode: 400 })
+    expect(await copperOf(a)).toBe(0)
+    expect(await ledgerRows()).toHaveLength(0)
+  })
+
+  it('a replayed grant reports the SAME ledger id (what a notice points at) and credits once', async () => {
+    const first = await grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 5, unit: 'gp' }, { operationKey: 'once' })
+    const again = await grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 5, unit: 'gp' }, { operationKey: 'once' })
+    expect(again).toMatchObject({ replayed: true, ledgerId: first.ledgerId })
+    expect(await copperOf(a)).toBe(500)
+    const second = await grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 5, unit: 'gp' }, { operationKey: 'twice' })
+    expect(second.ledgerId).not.toBe(first.ledgerId)
+    expect(await copperOf(a)).toBe(1000)
+  })
+
+  it('trades coin typed in a unit move the exact stored total', async () => {
+    await grantTo(await holder(a), { kind: 'currency', denominationId: COPPER, amount: 10, unit: 'gp' })
+    await offerV2Transfer(WORLD, await holder(a), { targetEntityId: b, kind: 'currency', denominationId: COPPER, unit: 'gp', amount: 4 })
+    const [, offer] = await ledgerRows()
+    expect(offer).toMatchObject({ quantity: 400, item_name: 'Gold' })
+    await acceptV2Transfer(WORLD, await holder(b), Number(offer!.id))
+    expect([await copperOf(a), await copperOf(b)]).toEqual([600, 400])
+    await expect(offerV2Transfer(WORLD, await holder(a), { targetEntityId: b, kind: 'currency', denominationId: COPPER, unit: 'gp', amount: 7 })).rejects.toMatchObject({ statusCode: 409 })
   })
 })
 

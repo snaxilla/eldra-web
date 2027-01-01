@@ -234,7 +234,7 @@ async function viewsFor(context: TokenContext, rows: MapTokenRow[]): Promise<Map
               title: source.title,
               summary: source.summary,
               articleUrl: source.isEntity ? `/worlds/${context.worldId}/entities/${source.ref}` : '',
-              sheetUrl: source.type === 'character' ? `/worlds/${context.worldId}/entities/${source.ref}/sheet` : '',
+              sheetUrl: source.type === 'character' ? `/worlds/${context.worldId}/characters/${source.ref}/sheet` : '',
               detailLines: source.detailLines,
               ...(source.type === 'character'
                 ? { canEditSheet: canControlCharacter(context.principal, { worldId: context.worldId, entityType: source.entityType, ownerAccountId: source.ownerAccountId }) }

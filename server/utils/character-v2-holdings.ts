@@ -30,7 +30,7 @@
 import { createError } from 'h3'
 import { directusServiceRequest } from './directus'
 import { HoldingsRejected, runHoldingsTransaction, readV2Ledger, clearV2LedgerHistory, type LedgerRecord } from './character-holdings-atomic'
-import { receiveCurrency, receiveItems, spendCurrency, takeItems, currencyDenominationsForSystem, type HoldingsFailure } from '../../app/lib/characters/holdings'
+import { currencyUnitsToBase, receiveCurrency, receiveItems, spendCurrency, takeItems, currencyDenominationsForSystem, type HoldingsFailure } from '../../app/lib/characters/holdings'
 import type { InventoryItemRef, StoredInventoryItem } from '../../app/lib/characters/inventory'
 
 const CHARACTER_TYPES = ['character', 'npc', 'npc_sheet', 'pc', 'player_character']
@@ -50,8 +50,23 @@ const rejected = (failure: HoldingsFailure) => new HoldingsRejected(failure.reas
 
 export type HoldingsModel = { model: 'v2' | 'legacy', entityId: string, name: string, systemKey: string }
 
-// Which workflow serves this character. Legacy = has an active character_sheets
-// row. Anything else that is a live character in this World is V2.
+// Which workflow serves this character.
+//
+// A character made by the current creator carries a `catalogue_selection` block
+// (the same signal Character Assembly uses for `available`), and that wins: the
+// legacy sheet routes (`GET .../entities/:id/sheet`) create a `character_sheets`
+// stub for ANY character they are asked about, so a V2 character opened through
+// a legacy link used to flip to "legacy" here and have its rewards written to
+// legacy inventory rows its V2 sheet never reads. Only a character WITHOUT that
+// block and WITH an active sheet row is legacy; anything else live is V2.
+async function v2CharacterIds(entityIds: Array<string | number>): Promise<Set<string>> {
+  if (!entityIds.length) return new Set()
+  const rows = await listItems<{ entity_id: number }>('block_instances', {
+    filter: { _and: [{ entity_id: { _in: entityIds.map(Number) } }, { block_key: { _eq: 'catalogue_selection' } }] }, limit: -1, fields: 'entity_id'
+  })
+  return new Set(rows.map(row => String(row.entity_id)))
+}
+
 export async function resolveHoldingsModel(worldId: string, entityId: string): Promise<HoldingsModel> {
   const [entity] = await listItems<EntityRow & { entity_type?: string, system_key?: string }>('entities', {
     filter: { _and: [{ id: { _eq: Number(entityId) } }, { world_id: { _eq: Number(worldId) } }] }, limit: 1, fields: 'id,title,entity_type,status,system_key'
@@ -63,7 +78,7 @@ export async function resolveHoldingsModel(worldId: string, entityId: string): P
   const sheets = await listItems<{ id: number }>('character_sheets', {
     filter: { _and: [{ world_id: { _eq: Number(worldId) } }, { entity_id: { _eq: Number(entityId) } }, { is_active: { _eq: true } }] }, limit: 1, fields: 'id'
   })
-  const hasSheet = sheets.length > 0
+  const hasSheet = sheets.length > 0 && !(await v2CharacterIds([entityId])).has(String(entityId))
   return { model: hasSheet ? 'legacy' : 'v2', entityId: String(entity.id), name: text(entity.title) || 'Character', systemKey: text(entity.system_key) || 'dnd5e' }
 }
 
@@ -71,7 +86,8 @@ export async function resolveHoldingsModel(worldId: string, entityId: string): P
 
 export type V2GrantInput =
   | { kind: 'item', ref?: InventoryItemRef, name?: string, quantity: number, notes?: string }
-  | { kind: 'currency', denominationId: string, amount: number }
+  // `amount` is in `unit` (a display unit the ruleset declares, e.g. gp); no unit = the base denomination.
+  | { kind: 'currency', denominationId: string, amount: number, unit?: string }
 
 export type V2GrantOptions = {
   // Identity of this grant attempt. A retry with the same key (after a timeout,
@@ -81,25 +97,34 @@ export type V2GrantOptions = {
   label: string
   notes?: string
   grantedBy?: string
+  // Who issued it, for the recipient's private notice (display name resolved when it is read).
+  grantedByAccountId?: string
 }
 
 const cleanKey = (value: unknown) => text(value).slice(0, 120)
 
 export async function grantToV2Character(worldId: string, target: HoldingsModel, input: V2GrantInput, options: V2GrantOptions) {
+  // Currency is stored as ONE base-denomination total; "200 gp" is converted here, exactly.
+  let currency: { denominationId: string, base: number, unit: string, unitAmount: number, label: string } | null = null
   if (input.kind === 'currency') {
     const supported = currencyDenominationsForSystem(target.systemKey)
-    if (!supported.some(denomination => denomination.id === input.denominationId)) {
+    const denomination = supported.find(candidate => candidate.id === input.denominationId)
+    if (!denomination) {
       throw createError({ statusCode: 400, statusMessage: supported.length ? 'That currency is not part of this ruleset.' : 'This ruleset does not define currency.' })
     }
+    const base = currencyUnitsToBase(denomination, input.unit, input.amount)
+    if (!base.ok) throw createError({ statusCode: 400, statusMessage: base.message })
+    const unit = denomination.units.find(candidate => candidate.unit === (input.unit || denomination.unit))!
+    currency = { denominationId: denomination.id, base: base.value, unit: unit.unit, unitAmount: input.amount, label: unit.label }
   }
   const key = cleanKey(options.operationKey)
   const operationKey = key ? `grant:${target.entityId}:${key}` : null
   return runHoldingsTransaction({ worldId, characterIds: [target.entityId] }, async (tx) => {
     // Under the target's lock, so the same key cannot race itself.
-    if (operationKey && await tx.ledger.byOperationKey(operationKey)) {
-      return { granted: true, replayed: true, grantType: input.kind, inventory: await tx.inventory(target.entityId), currency: await tx.currency(target.entityId) }
+    const existing = operationKey ? await tx.ledger.byOperationKey(operationKey) : null
+    if (existing) {
+      return { granted: true, replayed: true, ledgerId: existing.id, grantType: input.kind, inventory: await tx.inventory(target.entityId), currency: await tx.currency(target.entityId) }
     }
-    const quantity = input.kind === 'item' ? input.quantity : input.amount
     let result: Record<string, unknown>
     if (input.kind === 'item') {
       const next = receiveItems(await tx.inventory(target.entityId), input)
@@ -107,20 +132,20 @@ export async function grantToV2Character(worldId: string, target: HoldingsModel,
       await tx.setInventory(target.entityId, next.value)
       result = { granted: true, grantType: 'item', inventory: next.value }
     } else {
-      const next = receiveCurrency(await tx.currency(target.entityId), input.denominationId, input.amount)
+      const next = receiveCurrency(await tx.currency(target.entityId), currency!.denominationId, currency!.base)
       if (!next.ok) throw rejected(next)
       await tx.setCurrency(target.entityId, next.value)
       result = { granted: true, grantType: 'currency', currency: next.value }
     }
     const now = new Date().toISOString()
-    await tx.ledger.insert({
+    const row = await tx.ledger.insert({
       world_id: Number(worldId),
       source_sheet_id: null,
       source_entity_id: null,
       target_sheet_id: null,
       target_entity_id: Number(target.entityId),
-      item_name: options.label.slice(0, 255),
-      quantity,
+      item_name: (currency ? currency.label : options.label).slice(0, 255),
+      quantity: input.kind === 'item' ? input.quantity : currency!.base,
       status: 'granted',
       message: options.notes ?? '',
       ledger_model: 'v2',
@@ -129,16 +154,20 @@ export async function grantToV2Character(worldId: string, target: HoldingsModel,
         v2: true,
         kind: input.kind,
         sourceName: options.grantedBy || 'Game Admin',
+        ...(options.grantedByAccountId ? { grantedByAccountId: options.grantedByAccountId } : {}),
         targetName: target.name,
         grantType: input.kind,
-        ...(input.kind === 'currency' ? { denominationId: input.denominationId } : input.ref ? { ref: input.ref } : { name: input.name })
+        ...(currency
+          ? { denominationId: currency.denominationId, unit: currency.unit, unitAmount: currency.unitAmount }
+          : input.kind === 'item' && input.ref ? { ref: input.ref } : { name: input.kind === 'item' ? input.name : undefined }),
+        itemLabel: currency ? undefined : options.label
       },
       created_at: now,
       updated_at: now,
       accepted_at: now,
       completed_at: now
     })
-    return result
+    return { ...result, ledgerId: row.id }
   })
 }
 
@@ -151,6 +180,8 @@ type OfferSnapshot = {
   ref?: InventoryItemRef
   name?: string
   denominationId?: string
+  unit?: string
+  unitAmount?: number
   sourceName: string
   targetName: string
 }
@@ -222,7 +253,8 @@ export async function listV2TransferTargets(worldId: string, entityId: string) {
   const sheets = await listItems<{ entity_id: number }>('character_sheets', {
     filter: { _and: [{ world_id: { _eq: Number(worldId) } }, { is_active: { _eq: true } }] }, limit: -1, fields: 'entity_id'
   })
-  const legacy = new Set(sheets.map(row => String(row.entity_id)))
+  const created = await v2CharacterIds(sheets.map(row => row.entity_id))
+  const legacy = new Set(sheets.map(row => String(row.entity_id)).filter(id => !created.has(id)))
   return {
     model: 'v2' as const,
     targets: live.filter(row => !legacy.has(String(row.id))).map(row => ({ entityId: row.id, name: text(row.title) || 'Character' }))
@@ -237,8 +269,19 @@ export async function offerV2Transfer(worldId: string, source: HoldingsModel, bo
   if (target.model !== 'v2') throw createError({ statusCode: 400, statusMessage: 'Trades between this character and a legacy-sheet character are not supported.' })
 
   const kind = text(body?.kind) === 'currency' ? 'currency' : 'item'
-  const quantity = Math.floor(Number(kind === 'currency' ? body?.amount ?? body?.quantity : body?.quantity))
+  let quantity = Math.floor(Number(kind === 'currency' ? body?.amount ?? body?.quantity : body?.quantity))
   if (!Number.isFinite(quantity) || quantity < 1) throw createError({ statusCode: 400, statusMessage: 'Quantity must be a whole number of at least 1.' })
+  // Currency is offered in a display unit ("200 gp") and moves as the exact stored base total.
+  let unitChoice: { unit: string, unitAmount: number, label: string } | null = null
+  if (kind === 'currency') {
+    const denomination = currencyDenominationsForSystem(source.systemKey).find(candidate => candidate.id === text(body?.denominationId))
+    if (!denomination) throw createError({ statusCode: 400, statusMessage: 'That currency is not part of this ruleset.' })
+    const base = currencyUnitsToBase(denomination, text(body?.unit) || undefined, quantity)
+    if (!base.ok) throw createError({ statusCode: 400, statusMessage: base.message })
+    const unit = denomination.units.find(candidate => candidate.unit === (text(body?.unit) || denomination.unit))!
+    unitChoice = { unit: unit.unit, unitAmount: quantity, label: unit.label }
+    quantity = base.value
+  }
   const key = cleanKey(body?.requestId)
   const operationKey = key ? `offer:${source.entityId}:${key}` : null
 
@@ -258,8 +301,8 @@ export async function offerV2Transfer(worldId: string, source: HoldingsModel, bo
       if (!denomination) throw new HoldingsRejected(400, 'That currency is not part of this ruleset.')
       const check = spendCurrency(await tx.currency(source.entityId), denominationId, quantity)
       if (!check.ok) throw rejected(check)
-      itemName = denomination.label
-      snapshot = { v2: true, kind, denominationId, sourceName: source.name, targetName: target.name }
+      itemName = unitChoice?.label ?? denomination.label
+      snapshot = { v2: true, kind, denominationId, ...(unitChoice ? { unit: unitChoice.unit, unitAmount: unitChoice.unitAmount } : {}), sourceName: source.name, targetName: target.name }
     } else {
       const instanceId = text(body?.instanceId)
       const taken = takeItems(await tx.inventory(source.entityId), instanceId, quantity)

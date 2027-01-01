@@ -21,7 +21,7 @@ import {
   type StoredInventoryItem
 } from './inventory'
 import { clampAmount, type StoredCharacterCurrency } from './currency'
-import { DND5E_2024_CURRENCY_DENOMINATION, formatDnd5eCopperAmount } from '../content-presentation/dnd5e'
+import { DND5E_2024_CURRENCY_DENOMINATION, DND5E_2024_CURRENCY_UNITS, formatDnd5eCopperAmount } from '../content-presentation/dnd5e'
 
 export type HoldingsFailure = { ok: false, reason: 'invalid' | 'missing' | 'equipped' | 'insufficient' | 'overflow', message: string }
 export type HoldingsResult<T> = { ok: true, value: T } | HoldingsFailure
@@ -34,7 +34,10 @@ const fail = (reason: HoldingsFailure['reason'], message: string): HoldingsFailu
 // flat denomination, the copper base unit, and no conversion table. Nothing is
 // converted here; `format` is the presentation layer's existing display of
 // that amount. A ruleset that declares none returns an empty list.
-export type CurrencyDenomination = { id: string, label: string, unit: string, format: (amount: number) => string }
+// `units` are the whole-number multiples of the stored base denomination the ruleset presents it
+// in (largest first, the last one has factor 1). Nothing here is stored: a balance is ONE number.
+export type CurrencyUnit = { unit: string, label: string, factor: number }
+export type CurrencyDenomination = { id: string, label: string, unit: string, units: readonly CurrencyUnit[], format: (amount: number) => string }
 
 export function currencyDenominationsForSystem(systemKey: string | null | undefined): CurrencyDenomination[] {
   if (String(systemKey || 'dnd5e') !== 'dnd5e') return []
@@ -42,8 +45,30 @@ export function currencyDenominationsForSystem(systemKey: string | null | undefi
     id: DND5E_2024_CURRENCY_DENOMINATION,
     label: 'Copper pieces',
     unit: 'cp',
+    units: DND5E_2024_CURRENCY_UNITS,
     format: formatDnd5eCopperAmount
   }]
+}
+
+// A stored base amount as the ruleset's display units, largest first, zeros included
+// ("2 gp, 0 sp, 5 cp"). Exact integer division: the parts always sum back to `total`.
+export function breakdownCurrency(units: readonly CurrencyUnit[], total: number): Array<CurrencyUnit & { amount: number }> {
+  let rest = Number.isSafeInteger(total) && total > 0 ? total : 0
+  return units.map((unit) => {
+    const amount = Math.floor(rest / unit.factor)
+    rest -= amount * unit.factor
+    return { ...unit, amount }
+  })
+}
+
+// "200 gp" typed into a grant/trade -> the exact stored base total. No unit means the base unit.
+export function currencyUnitsToBase(denomination: CurrencyDenomination, unit: string | undefined, amount: number): HoldingsResult<number> {
+  const chosen = denomination.units.find(candidate => candidate.unit === (unit || denomination.unit))
+  if (!chosen) return fail('invalid', 'That currency unit is not part of this ruleset.')
+  if (!Number.isSafeInteger(amount) || amount < 1) return fail('invalid', 'Amount must be a whole number of at least 1.')
+  const total = amount * chosen.factor
+  if (!Number.isSafeInteger(total)) return fail('overflow', 'That amount is too large.')
+  return { ok: true, value: total }
 }
 
 // ---- items ------------------------------------------------------------------

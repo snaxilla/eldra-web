@@ -39,6 +39,40 @@ Schema changes are additive/relaxing and are never reverted: the previous app ve
 always writes `target_sheet_id`. V2 ledger rows already written stay in the table; the old
 version simply does not serve V2 grants/trades (as before this feature). The extra role grant is harmless.
 
+## Which workflow serves a character (stub legacy sheets)
+`resolveHoldingsModel`: a character with a `catalogue_selection` block (what Character Assembly
+calls `available`) is V2 **even if it has a `character_sheets` row**. The legacy sheet routes
+(`GET .../entities/:id/sheet`) create such a stub row for any character they are asked about, and
+the map's Party/token "Open sheet" links used to point at that legacy URL (now the canonical
+`/characters/:id/sheet` resolver). Before this fix a V2 character opened that way was treated as
+legacy: grants went to legacy "Currency: Gold" inventory rows its V2 sheet never reads (balance
+stayed 0) and the legacy item search (empty for V2 Worlds) found nothing. Existing stub rows are
+harmless now; any rewards already written to them are legacy rows and were not migrated.
+
+## Currency
+ONE stored total of the ruleset's base denomination (`currency:xphb.copper`). The package presents it
+in whole-number units (`DND5E_2024_CURRENCY_UNITS`: gp 100, sp 10, cp 1). `breakdownCurrency` /
+`currencyUnitsToBase` (app/lib/characters/holdings.ts) are the only conversions; grants and offers take
+`{ unit, amount }` and the server converts exactly. The header wallet (`CharacterWallet.vue`) shows
+gp/sp/cp including zeros; there is no Currency block in Inventory. Other rulesets declare no
+denominations and show no wallet. (V2 has no direct "edit balance" endpoint; coin moves only by grant or trade.)
+
+## Grant search
+`useGrantItemSearch` + `GrantItemSearch.vue`, shared by the map dialog and Game Admin: searches the World's
+enabled catalogue (`/catalogue`, the Add Item picker's source) with loading / empty / error states and
+newest-query-wins. Catalogue picks grant by `{ packageId, slug }` ref (mechanics resolve from the catalogue);
+custom names remain a separate field.
+
+## Recipient notices (live only)
+After a grant is confirmed committed (or found already committed on a retry), `announceV2Grant` sends a
+content-free `{type:'notice', id}` event (the grant's ledger id) over the recipient's existing World chat
+stream, addressed to the character's CURRENT owner only (never the grantor). The client reads
+`GET /api/worlds/:id/notices/:id`, which re-checks current ownership and returns the text
+("GM granted Bobbert Jr 200 gp."), and shows a toast with an Open action; it never navigates or focuses.
+Each id is shown once per session, so a retried grant is not announced twice, while distinct grants each
+notify. **Offline Players are not notified later**: there is no persistent notification inbox, none was added.
+Trades keep their existing behavior.
+
 ## Known limitation: Game Admin transfers list
 `admin/transfers.get.ts` reads the ledger through Directus REST. V2 rows are written with raw
 SQL, which does not purge Directus's response cache, so if Directus caching is enabled the list

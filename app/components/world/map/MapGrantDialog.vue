@@ -7,7 +7,8 @@
 //
 // The page captures the character before the menu closes and hands it in here;
 // the endpoint re-checks the viewer's grant capability on every submit.
-import { grantErrorMessage, useWorldGrants, type GrantItemOption, type GrantOptions } from '~/composables/useWorldGrants'
+import { grantErrorMessage, useGrantItemSearch, useWorldGrants, type GrantOptions } from '~/composables/useWorldGrants'
+import GrantItemSearch from '~/components/world/map/GrantItemSearch.vue'
 
 const props = defineProps<{
   worldId: string
@@ -20,14 +21,11 @@ const isPhone = usePhoneLayout()
 useBodyScrollLock(computed(() => isPhone.value))
 
 const kind = ref<'item' | 'currency'>('item')
-const search = ref('')
-const results = ref<GrantItemOption[]>([])
-const searching = ref(false)
-const selected = ref<GrantItemOption | null>(null)
 const customName = ref('')
 const quantity = ref('1')
 // What this character's ruleset and inventory model support, from the server.
 const options = ref<GrantOptions | null>(null)
+const unit = ref('')
 const optionsError = ref('')
 const currency = ref('')
 const amount = ref('1')
@@ -40,39 +38,16 @@ onMounted(async () => {
   try {
     options.value = await grants.loadOptions(props.character.entityId)
     currency.value = options.value.currencies[0]?.id ?? ''
+    unit.value = options.value.currencies[0]?.units?.[0]?.unit ?? ''
   } catch (failure) {
     optionsError.value = grantErrorMessage(failure, 'Could not load what this character can receive.')
   }
 })
-const model = computed(() => options.value?.model ?? 'legacy')
+const model = computed(() => options.value?.model ?? null)
+const itemSearch = useGrantItemSearch(grants, model)
 
-let searchTimer: ReturnType<typeof setTimeout> | null = null
-watch(search, (value) => {
-  if (searchTimer) clearTimeout(searchTimer)
-  if (selected.value && value === itemTitle(selected.value)) return
-  selected.value = null
-  searchTimer = setTimeout(async () => {
-    searching.value = true
-    try {
-      results.value = await grants.searchItems(value, model.value)
-    } finally {
-      searching.value = false
-    }
-  }, 250)
-})
-onBeforeUnmount(() => {
-  if (searchTimer) clearTimeout(searchTimer)
-})
-
-function itemTitle(item: GrantItemOption | null): string {
-  return String(item?.title || item?.profile?.name || '')
-}
-
-function pick(item: GrantItemOption) {
-  selected.value = item
-  search.value = itemTitle(item)
-  results.value = []
-}
+const selected = itemSearch.selected
+const itemTitle = itemSearch.titleOf
 
 const itemName = computed(() => customName.value.trim() || itemTitle(selected.value))
 const wholeNumber = (value: string) => /^\d+$/.test(value.trim()) && Number(value) >= 1
@@ -82,7 +57,16 @@ const canSubmit = computed(() => {
     ? Boolean(itemName.value) && wholeNumber(quantity.value)
     : Boolean(currency.value) && wholeNumber(amount.value)
 })
-const currencyLabel = computed(() => options.value?.currencies.find(item => item.id === currency.value)?.label ?? currency.value)
+const currencyOption = computed(() => options.value?.currencies.find(item => item.id === currency.value))
+const unitOptions = computed(() => currencyOption.value?.units ?? [])
+// "200 Gold" / "5 Copper pieces": what the grantor typed, in the ruleset's own words.
+const currencyLabel = computed(() => unitOptions.value.find(item => item.unit === unit.value)?.label ?? currencyOption.value?.label ?? currency.value)
+// The exact stored total this becomes, so the amount is never ambiguous.
+const baseHint = computed(() => {
+  const factor = unitOptions.value.find(item => item.unit === unit.value)?.factor
+  const base = currencyOption.value?.unit
+  return factor && factor !== 1 && wholeNumber(amount.value) && base ? `= ${Number(amount.value) * factor} ${base}` : ''
+})
 const summary = computed(() => kind.value === 'item'
   ? `${quantity.value || '?'} × ${itemName.value || 'an item'}`
   : `${amount.value || '?'} ${currencyLabel.value}`)
@@ -103,17 +87,16 @@ async function submit() {
         quantity: quantity.value,
         notes: notes.value
       })
-      selected.value = null
-      search.value = ''
+      itemSearch.reset()
       customName.value = ''
-      results.value = []
       quantity.value = '1'
     } else {
       await grants.grantCurrency({
         targetEntityId: props.character.entityId,
         currencyId: currency.value,
-        model: model.value,
+        model: model.value ?? 'legacy',
         amount: amount.value,
+        unit: unit.value || undefined,
         notes: notes.value
       })
       // Cleared so a second tap cannot grant the same amount again.
@@ -184,25 +167,7 @@ const label = 'mb-1 block text-xs uppercase tracking-[0.18em] text-eldra-text-fa
         </div>
 
         <div v-if="kind === 'item'" class="grid gap-3">
-          <label>
-            <span :class="label">Search Imported Items</span>
-            <input v-model="search" :class="field" placeholder="Longsword, healing potion, wand..." autocomplete="off">
-          </label>
-          <p v-if="searching" class="text-xs text-eldra-text-faint">Searching items...</p>
-          <div v-if="results.length" class="max-h-56 overflow-y-auto border border-eldra-accent/20">
-            <button
-              v-for="item in results"
-              :key="item.id"
-              type="button"
-              class="block min-h-11 w-full border-b border-eldra-accent/10 px-3 py-2 text-left last:border-b-0 hover:bg-eldra-accent/10"
-              @click="pick(item)"
-            >
-              <span class="block text-sm font-semibold text-eldra-text-strong">{{ itemTitle(item) }}</span>
-            </button>
-          </div>
-          <p v-if="selected" class="border border-emerald-300/20 bg-emerald-400/10 px-3 py-2 text-sm text-emerald-100">
-            Selected: {{ itemTitle(selected) }}
-          </p>
+          <GrantItemSearch :search="itemSearch" label="Search Items" />
           <label>
             <span :class="label">Custom Name</span>
             <input v-model="customName" :class="field" placeholder="Used instead of the selected item">
@@ -218,15 +183,22 @@ const label = 'mb-1 block text-xs uppercase tracking-[0.18em] text-eldra-text-fa
             {{ character.name }}'s ruleset does not define currency, so there is nothing to grant here.
           </p>
           <template v-else>
-            <label>
+            <label v-if="unitOptions.length">
+              <span :class="label">Coin</span>
+              <select v-model="unit" :class="field" data-testid="map-grant-unit">
+                <option v-for="option in unitOptions" :key="option.unit" :value="option.unit">{{ option.label }} ({{ option.unit }})</option>
+              </select>
+            </label>
+            <label v-else>
               <span :class="label">Currency</span>
               <select v-model="currency" :class="field">
-                <option v-for="denomination in options?.currencies ?? []" :key="denomination.id" :value="denomination.id">{{ denomination.label }} ({{ denomination.unit }})</option>
+                <option v-for="denomination in options?.currencies ?? []" :key="denomination.id" :value="denomination.id">{{ denomination.label }}<template v-if="denomination.unit !== denomination.label"> ({{ denomination.unit }})</template></option>
               </select>
             </label>
             <label>
               <span :class="label">Amount</span>
-              <input v-model="amount" :class="field" inputmode="numeric">
+              <input v-model="amount" :class="field" inputmode="numeric" data-testid="map-grant-amount">
+              <span v-if="baseHint" class="mt-1 block text-xs text-eldra-text-faint" data-testid="map-grant-base-hint">{{ baseHint }}</span>
             </label>
           </template>
         </div>

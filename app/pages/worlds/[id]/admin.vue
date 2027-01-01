@@ -31,6 +31,8 @@ import AdminInvitationsPanel from '~/components/admin/members/AdminInvitationsPa
 import AdminContentPacksPanel from '~/components/admin/content-packs/AdminContentPacksPanel.vue'
 import AdminProjectHealthPanel from '~/components/admin/health/AdminProjectHealthPanel.vue'
 import { GAME_ADMIN_SECTIONS, type GameAdminPanelKey } from '~/components/admin/gameAdminSections'
+import GrantItemSearch from '~/components/world/map/GrantItemSearch.vue'
+import type { GrantOptions } from '~/composables/useWorldGrants'
 
 const route = useRoute()
 const router = useRouter()
@@ -86,10 +88,6 @@ function onCharacterDeleted() {
 }
 
 const grantTargetEntityId = ref('')
-const itemSearch = ref('')
-const itemSearchPending = ref(false)
-const itemResults = ref<any[]>([])
-const selectedItem = ref<any | null>(null)
 const customItemName = ref('')
 const itemGrantQuantity = ref('1')
 const itemGrantNotes = ref('Granted by Game Admin')
@@ -97,8 +95,10 @@ const itemGrantNotes = ref('Granted by Game Admin')
 const currencyTargetEntityId = ref('')
 const currencyType = ref('')
 // What the chosen character can receive (model + the ruleset's own currencies).
-const currencyOptions = ref<{ model: 'legacy' | 'v2', currencies: Array<{ id: string, label: string, unit: string }> } | null>(null)
-const itemGrantModel = ref<'legacy' | 'v2'>('legacy')
+const currencyOptions = ref<Pick<GrantOptions, 'model' | 'currencies'> | null>(null)
+// null until the chosen character's inventory model is known: it decides which catalogue is searched.
+const itemGrantModel = ref<'legacy' | 'v2' | null>(null)
+const currencyUnit = ref('')
 const currencyAmount = ref('1')
 const currencyNotes = ref('Granted by Game Admin')
 const grantSaving = ref(false)
@@ -106,6 +106,8 @@ const grantError = ref('')
 const grantSuccess = ref('')
 
 const grants = useWorldGrants(worldId)
+const itemSearchState = useGrantItemSearch(grants, itemGrantModel)
+const selectedItem = itemSearchState.selected
 
 // The grant forms follow the chosen character: its inventory model decides
 // which item search applies, and its ruleset decides which currencies exist.
@@ -118,14 +120,14 @@ watch(currencyTargetEntityId, async (entityId) => {
     if (currencyTargetEntityId.value !== entityId) return
     currencyOptions.value = options
     currencyType.value = options.currencies[0]?.id ?? ''
+    currencyUnit.value = options.currencies[0]?.units?.[0]?.unit ?? ''
   } catch (error) {
     grantError.value = grantErrorMessage(error, 'Could not load what this character can receive.')
   }
 })
 watch(grantTargetEntityId, async (entityId) => {
-  selectedItem.value = null
-  itemResults.value = []
-  itemGrantModel.value = 'legacy'
+  itemSearchState.reset()
+  itemGrantModel.value = null
   if (!entityId) return
   try {
     const options = await grants.loadOptions(entityId)
@@ -134,8 +136,6 @@ watch(grantTargetEntityId, async (entityId) => {
     // The grant itself still resolves the model on the server.
   }
 })
-
-let itemSearchTimer: ReturnType<typeof setTimeout> | null = null
 
 const {
   data: partyPayload,
@@ -385,16 +385,7 @@ watch(
   { immediate: true }
 )
 
-watch(itemSearch, () => {
-  if (itemSearchTimer) clearTimeout(itemSearchTimer)
-
-  itemSearchTimer = setTimeout(() => {
-    void searchItems()
-  }, 180)
-})
-
 onBeforeUnmount(() => {
-  if (itemSearchTimer) clearTimeout(itemSearchTimer)
 })
 
 function entityId(entity: any) {
@@ -513,45 +504,6 @@ function transferPartyLine(transfer: any) {
   return `${source} -> ${target}`
 }
 
-function itemProfile(item: any) {
-  return item?.profile || {}
-}
-
-function itemTypeLine(item: any) {
-  const profile = itemProfile(item)
-
-  return [
-    profile.displayType,
-    profile.rarity,
-    profile.source
-  ]
-    .filter(Boolean)
-    .join(' / ')
-}
-
-async function searchItems() {
-  const q = itemSearch.value.trim()
-
-  if (!q || q.length < 2) {
-    itemResults.value = []
-    return
-  }
-
-  itemSearchPending.value = true
-
-  try {
-    itemResults.value = await grants.searchItems(q, itemGrantModel.value)
-  } finally {
-    itemSearchPending.value = false
-  }
-}
-
-function selectItem(item: any) {
-  selectedItem.value = item
-  itemSearch.value = item?.title || item?.profile?.name || ''
-  itemResults.value = []
-}
-
 function clearGrantMessages() {
   grantError.value = ''
   grantSuccess.value = ''
@@ -576,7 +528,7 @@ async function grantItem() {
     grantSuccess.value = `Granted ${name || 'item'}.`
     customItemName.value = ''
     itemGrantQuantity.value = '1'
-    selectedItem.value = null
+    itemSearchState.reset()
     await refreshTransfers()
   } catch (error: any) {
     grantError.value =
@@ -599,10 +551,12 @@ async function grantCurrency() {
       currencyId: currencyType.value,
       model: currencyOptions.value?.model ?? 'legacy',
       amount: currencyAmount.value,
+      unit: currencyUnit.value || undefined,
       notes: currencyNotes.value
     })
 
-    grantSuccess.value = `Granted ${currencyAmount.value} ${currencyOptions.value?.currencies.find((item) => item.id === currencyType.value)?.label ?? currencyType.value}.`
+    const coin = currencyOptions.value?.currencies.find((item) => item.id === currencyType.value)
+    grantSuccess.value = `Granted ${currencyAmount.value} ${coin?.units?.find((unit) => unit.unit === currencyUnit.value)?.label ?? coin?.label ?? currencyType.value}.`
     currencyAmount.value = '1'
     await refreshTransfers()
   } catch (error: any) {
@@ -1064,44 +1018,7 @@ async function refreshAdmin() {
                 </select>
               </label>
 
-              <label>
-                <span class="mb-2 block text-xs uppercase tracking-[0.2em] text-[#9f9278]">Search Imported Items</span>
-                <input
-                  v-model="itemSearch"
-                  class="eldra-input w-full rounded-none px-3 py-3 text-sm text-white"
-                  placeholder="Longsword, healing potion, wand..."
-                >
-              </label>
-
-              <div
-                v-if="itemSearchPending"
-                class="rounded-none border border-dashed border-[rgba(201,164,90,0.18)] p-3 text-xs text-[#9f9278]"
-              >
-                Searching items...
-              </div>
-
-              <div
-                v-if="itemResults.length"
-                class="max-h-80 overflow-y-auto rounded-none border border-[rgba(201,164,90,0.18)]"
-              >
-                <button
-                  v-for="item in itemResults"
-                  :key="item.id"
-                  type="button"
-                  class="block w-full border-b border-[rgba(201,164,90,0.10)] bg-[rgba(8,17,27,0.58)] px-3 py-3 text-left last:border-b-0 hover:bg-[rgba(201,164,90,0.08)]"
-                  @click="selectItem(item)"
-                >
-                  <span class="block text-sm font-semibold text-white">{{ item.title }}</span>
-                  <span class="mt-1 block text-xs text-[#9f9278]">{{ itemTypeLine(item) || 'Item' }}</span>
-                </button>
-              </div>
-
-              <div
-                v-if="selectedItem"
-                class="rounded-none border border-emerald-300/20 bg-emerald-400/10 p-3 text-sm text-emerald-100"
-              >
-                Selected imported item: {{ selectedItem.title }}
-              </div>
+              <GrantItemSearch :search="itemSearchState" label="Search Items" />
 
               <label>
                 <span class="mb-2 block text-xs uppercase tracking-[0.2em] text-[#9f9278]">Custom Name</span>
@@ -1193,7 +1110,23 @@ async function refreshAdmin() {
                 This character's ruleset does not define currency, so there is nothing to grant.
               </p>
               <div v-else class="grid gap-4 md:grid-cols-2">
-                <label>
+                <label v-if="currencyOptions?.currencies[0]?.units?.length">
+                  <span class="mb-2 block text-xs uppercase tracking-[0.2em] text-[#9f9278]">Coin</span>
+                  <select
+                    v-model="currencyUnit"
+                    class="eldra-input w-full rounded-none px-3 py-3 text-sm text-white"
+                  >
+                    <option
+                      v-for="unit in currencyOptions.currencies[0].units"
+                      :key="unit.unit"
+                      :value="unit.unit"
+                      class="bg-[#090909] text-[#f5e7bd]"
+                    >
+                      {{ unit.label }} ({{ unit.unit }})
+                    </option>
+                  </select>
+                </label>
+                <label v-else>
                   <span class="mb-2 block text-xs uppercase tracking-[0.2em] text-[#9f9278]">Currency</span>
                   <select
                     v-model="currencyType"

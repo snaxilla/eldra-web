@@ -96,7 +96,7 @@ export function useCharacterTrades(worldId: Ref<string>, characterId: Ref<string
     loadTargets,
     offerItem: (input: { targetEntityId: string, instanceId: string, itemName: string, quantity: number, message?: string }) =>
       offer({ action: 'offer', kind: 'item', ...input }, `Offered ${input.quantity} × ${input.itemName}.`),
-    offerCurrency: (input: { targetEntityId: string, denominationId: string, amount: number, message?: string }) =>
+    offerCurrency: (input: { targetEntityId: string, denominationId: string, unit?: string, amount: number, message?: string }) =>
       offer({ action: 'offer', kind: 'currency', ...input }, 'Offer sent.'),
     accept: (transfer: TradeView) => act({ action: 'accept', transferId: transfer.id }, `Accepted ${transfer.itemName}.`),
     decline: (transfer: TradeView) => act({ action: 'decline', transferId: transfer.id }, 'Offer declined.'),

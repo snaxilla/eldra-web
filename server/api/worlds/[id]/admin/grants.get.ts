@@ -30,6 +30,6 @@ export default defineEventHandler(async (event) => {
   return {
     model: 'v2',
     name: holder.name,
-    currencies: currencyDenominationsForSystem(holder.systemKey).map(({ id, label, unit }) => ({ id, label, unit }))
+    currencies: currencyDenominationsForSystem(holder.systemKey).map(({ id, label, unit, units }) => ({ id, label, unit, units }))
   }
 })

@@ -6,7 +6,10 @@
 // routes. The recipient list is computed by the caller from live membership
 // at the moment of delivery, never from what was true at subscribe time.
 
-export type ChatNudge = { type: 'chat', conversation: string }
+// `notice` is a private, content-free pointer to a durable record the recipient
+// then reads through its own authorized route (e.g. a reward they received). It
+// rides the same per-Account connection; only the addressed Accounts get it.
+export type ChatNudge = { type: 'chat', conversation: string } | { type: 'notice', id: number }
 
 type ChatClient = { worldId: string, accountKeys: readonly string[], send: (payload: ChatNudge) => void }
 
@@ -30,6 +33,17 @@ export function notifyChatAccounts(worldId: string, audience: ReadonlySet<string
     if (client.worldId !== worldId || !client.accountKeys.some(key => audience.has(key))) continue
     try {
       client.send({ type: 'chat', conversation })
+    } catch {
+      // One dead connection must not stop delivery to the others.
+    }
+  }
+}
+
+export function notifyNoticeAccounts(worldId: string, audience: ReadonlySet<string>, id: number): void {
+  for (const client of clients()) {
+    if (client.worldId !== worldId || !client.accountKeys.some(key => audience.has(key))) continue
+    try {
+      client.send({ type: 'notice', id })
     } catch {
       // One dead connection must not stop delivery to the others.
     }

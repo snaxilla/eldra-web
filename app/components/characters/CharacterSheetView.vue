@@ -1498,6 +1498,10 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
             :is-my-turn="isMyTurn"
             :round="encounter.view?.round ?? null"
             :rest-available="restAvailable"
+            :character-id="characterId"
+            :currency="currencyAmounts"
+            :system-key="characterSystemKey"
+            :can-trade="canTradeCharacter"
             :saving="vitalsSaving"
             :error="vitalsError"
             :recovery-saving="mutations.recovery.saving"
@@ -1513,6 +1517,7 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
             @clear-portrait="mutations.portrait.clear"
             @select-condition="openConditionContext"
             @select-resource="openResourceContext"
+            @wallet-changed="sheet.sync.refresh()"
           />
         </template>
 
@@ -1645,7 +1650,6 @@ function runContextRoll(roll: CharacterSheetContextRoll) {
             <CharacterHoldingsTrade
               :world-id="worldId"
               :character-id="characterId"
-              :currency="currencyAmounts"
               :system-key="characterSystemKey"
               :can-trade="canTradeCharacter"
               :item-offer="itemOffer"

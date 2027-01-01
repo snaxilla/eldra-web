@@ -2098,7 +2098,7 @@ const inspectorLinks = computed(() => {
   if (source) return { sheetUrl: source.sheetUrl, articleUrl: source.articleUrl }
   const id = inspectedMember.value?.entityId
   return id
-    ? { sheetUrl: `/worlds/${worldId.value}/entities/${id}/sheet`, articleUrl: `/worlds/${worldId.value}/entities/${id}` }
+    ? { sheetUrl: `/worlds/${worldId.value}/characters/${id}/sheet`, articleUrl: `/worlds/${worldId.value}/entities/${id}` }
     : { sheetUrl: '', articleUrl: '' }
 })
 

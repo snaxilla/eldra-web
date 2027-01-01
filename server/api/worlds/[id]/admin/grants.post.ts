@@ -2,7 +2,7 @@ import { directusServiceRequest } from '../../../../utils/directus'
 import { requireCapability } from '../../../../utils/authorization'
 import { broadcastInventoryTransferRealtimeEvent } from '../../../../utils/inventory-transfer-realtime-bridge'
 import { grantToV2Character, resolveHoldingsModel } from '../../../../utils/character-v2-holdings'
-import { currencyDenominationsForSystem } from '../../../../../app/lib/characters/holdings'
+import { announceV2Grant } from '../../../../utils/holdings-notices'
 import {
   createInventoryItemForSheet,
   loadActiveCharacterSheet,
@@ -212,9 +212,11 @@ export default defineEventHandler(async (event) => {
     if (action === 'currency' || body?.denominationId) {
       const amount = positiveInt(body?.amount || body?.quantity, 1)
       const denominationId = clean(body?.denominationId)
-      const denomination = currencyDenominationsForSystem(holder.systemKey).find(candidate => candidate.id === denominationId)
-      const result = await grantToV2Character(worldId, holder, { kind: 'currency', denominationId, amount }, { operationKey: clean(body?.requestId), label: denomination?.label || denominationId, notes })
-      return { ...result, targetEntityId, denominationId, amount }
+      const unit = clean(body?.unit) || undefined
+      const result = await grantToV2Character(worldId, holder, { kind: 'currency', denominationId, amount, unit }, { operationKey: clean(body?.requestId), label: denominationId, notes, grantedByAccountId: principal.accountId })
+      // After the commit only. A notice that cannot be delivered never fails the grant.
+      await announceV2Grant(worldId, result.ledgerId, principal.accountId)
+      return { ...result, targetEntityId, denominationId, amount, unit }
     }
     const ref = body?.itemRef && typeof body.itemRef === 'object'
       ? { packageId: clean(body.itemRef.packageId), slug: clean(body.itemRef.slug) }
@@ -224,7 +226,8 @@ export default defineEventHandler(async (event) => {
       throw createError({ statusCode: 400, statusMessage: 'Grant item requires a catalogue item or a custom item name' })
     }
     const quantity = positiveInt(body?.quantity, 1)
-    const result = await grantToV2Character(worldId, holder, { kind: 'item', ...(ref?.packageId && ref.slug ? { ref } : { name }), quantity, notes }, { operationKey: clean(body?.requestId), label: name || ref?.slug || 'Granted Item', notes })
+    const result = await grantToV2Character(worldId, holder, { kind: 'item', ...(ref?.packageId && ref.slug ? { ref } : { name }), quantity, notes }, { operationKey: clean(body?.requestId), label: name || ref?.slug || 'Granted Item', notes, grantedByAccountId: principal.accountId })
+    await announceV2Grant(worldId, result.ledgerId, principal.accountId)
     return { ...result, targetEntityId, name: name || ref?.slug, quantity }
   }
 

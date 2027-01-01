@@ -22,11 +22,13 @@
 // the summary values joining it once the sheet container reaches 880px.
 // The companion's condensed sticky bar is CharacterSheetCompanionLayout's.
 import type { EncounterConditionView } from '~/composables/useCharacterSheet'
+import { currencyDenominationsForSystem } from '~/lib/characters/holdings'
 import { isCharacterDeceasedFromDeathSaves, type StoredCharacterHealth } from '~/lib/characters/health'
 import CharacterPortrait from '~/components/characters/CharacterPortrait.vue'
 import CharacterSaveIndicator from '~/components/characters/CharacterSaveIndicator.vue'
 import CharacterHealthBar from '~/components/characters/CharacterHealthBar.vue'
 import CharacterHpAdjust from '~/components/characters/CharacterHpAdjust.vue'
+import CharacterWallet from '~/components/characters/CharacterWallet.vue'
 import CharacterRestActions from '~/components/characters/CharacterRestActions.vue'
 import CharacterDeathSaves from '~/components/characters/CharacterDeathSaves.vue'
 import CharacterResourceOrbs from '~/components/characters/CharacterResourceOrbs.vue'
@@ -76,6 +78,11 @@ const props = withDefaults(defineProps<{
   recoverySaving?: boolean
   recoveryError?: string
   removeCondition: (conditionInstanceId: string) => void
+  // The compact wallet (CharacterWallet): shown when the ruleset declares currency.
+  characterId?: string
+  currency?: Record<string, number>
+  systemKey?: string
+  canTrade?: boolean
 }>(), {
   presentation: 'desktop',
   imageUrl: null,
@@ -89,7 +96,11 @@ const props = withDefaults(defineProps<{
   spellSaving: false,
   restAvailable: true,
   recoverySaving: false,
-  recoveryError: ''
+  recoveryError: '',
+  characterId: '',
+  currency: () => ({}),
+  systemKey: 'dnd5e',
+  canTrade: false
 })
 
 const emit = defineEmits<{
@@ -103,9 +114,11 @@ const emit = defineEmits<{
   'clear-portrait': []
   'select-condition': [EncounterConditionView]
   'select-resource': [string]
+  'wallet-changed': []
 }>()
 
 const companion = computed(() => props.presentation === 'companion')
+const hasWallet = computed(() => Boolean(props.characterId) && currencyDenominationsForSystem(props.systemKey).length > 0)
 
 const isDeceased = computed(() => isCharacterDeceasedFromDeathSaves(props.health.deathSaves))
 const atZeroHp = computed(() => props.maxHp != null && props.health.currentHp <= 0)
@@ -400,7 +413,7 @@ function summaryText(entry: DerivedValue): string {
 
     <!-- Status: conditions, turn, resources, Rest. -->
     <div
-      v-if="conditions.length || inEncounter || hasResources || restAvailable"
+      v-if="conditions.length || inEncounter || hasResources || restAvailable || hasWallet"
       class="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-eldra-accent/12 pt-2.5"
     >
       <div
@@ -495,6 +508,19 @@ function summaryText(entry: DerivedValue): string {
         </div>
       </template>
 
+      <!-- WALLET -- currency is not an inventory item; it lives beside Rest. -->
+      <CharacterWallet
+        v-if="hasWallet"
+        class="ml-auto"
+        :world-id="worldId"
+        :character-id="characterId"
+        :currency="currency"
+        :system-key="systemKey"
+        :can-trade="canTrade"
+        :compact="companion"
+        @changed="emit('wallet-changed')"
+      />
+
       <!-- REST -- gameplay control, kept apart from management actions. -->
       <UPopover
         v-if="restAvailable"
@@ -502,7 +528,8 @@ function summaryText(entry: DerivedValue): string {
       >
         <button
           type="button"
-          class="eldra-button ml-auto inline-flex min-h-8 items-center gap-1.5 rounded-none px-2.5 text-xs font-semibold pointer-coarse:min-h-11"
+          class="eldra-button inline-flex min-h-8 items-center gap-1.5 rounded-none px-2.5 text-xs font-semibold pointer-coarse:min-h-11"
+          :class="hasWallet ? '' : 'ml-auto'"
           :disabled="recoverySaving"
           aria-haspopup="dialog"
         >
